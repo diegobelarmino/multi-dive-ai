@@ -1,6 +1,10 @@
 use base64::Engine as _;
 use mda_core::{Action, ActionKind, NormalizedPoint};
-use mda_ocm::{classify_args, redact_sensitive, OcmAccess, OcmBridge, OcmError, OcmOutput};
+use mda_ocm::{
+    build_ocm_mcp_preset, build_ocm_slash_command, classify_args, redact_sensitive,
+    resolve_project_dir, validate_mcp_token, OcmAccess, OcmAutomationProfile, OcmBridge, OcmError,
+    OcmOutput,
+};
 use mda_platform::{CaptureConfig, MonitorInfo, SecretKind, SecretStore};
 use mda_provider::{
     ChatMessage, DeepSeekAsyncClient, DeepSeekConfig, ProviderError, StreamAction, StreamChunk,
@@ -11,8 +15,11 @@ use mda_session::{
     build_dry_run_messages, run_dry_run_messages, DryRunOptions, DryRunStep, PlannerTransport,
     SessionError, StreamFlow, MAX_GOAL_CHARS,
 };
+use mda_win::hooks::{register_input_hook, InputHookGuard};
 use mda_win::hotkey::{register_global_stop_hotkey, GlobalStopHotkey, STOP_HOTKEY_LABEL};
-use mda_win::input::{execute_action, external_foreground_target, ExternalTarget, InputError};
+use mda_win::input::{
+    execute_action, execute_action_sequence, external_foreground_target, ExternalTarget, InputError,
+};
 use mda_win::pipeline::EmitReason;
 use mda_win::secret::{validate_api_key, WindowsSecretStore};
 use mda_win::uia::{execute_action_background, snapshot_target, AccessibilitySnapshot};
@@ -21,6 +28,7 @@ use mda_win::{
     WindowsCapture,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -75,6 +83,7 @@ impl ExecutionMode {
 struct PersistedSettings {
     excluded_processes: Vec<String>,
     auto_replan: bool,
+    onboarding_completed: bool,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -127,6 +136,7 @@ struct PrivacyState {
     private_mode: Mutex<bool>,
     excluded_processes: Mutex<Vec<String>>,
     auto_replan: Mutex<bool>,
+    onboarding_completed: Mutex<bool>,
     settings_path: PathBuf,
 }
 
@@ -138,6 +148,7 @@ impl Default for PrivacyState {
             private_mode: Mutex::new(false),
             excluded_processes: Mutex::new(persisted.excluded_processes),
             auto_replan: Mutex::new(persisted.auto_replan),
+            onboarding_completed: Mutex::new(persisted.onboarding_completed),
             settings_path,
         }
     }
@@ -154,11 +165,16 @@ impl PrivacyState {
             .auto_replan
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let onboarding_completed = *self
+            .onboarding_completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         save_settings_to_path(
             &self.settings_path,
             &PersistedSettings {
                 excluded_processes,
                 auto_replan,
+                onboarding_completed,
             },
         )
     }
@@ -271,6 +287,70 @@ fn is_private_mode(state: &AppState) -> bool {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Private mode blocks every capture/observation path (snapshot re-checked at
+/// the moment of capture).
+fn capture_blocked_by_private(state: &AppState) -> bool {
+    is_private_mode(state)
+}
+
+/// Whether the current external foreground app matches the excluded list.
+/// Unobservable process names are never treated as excluded.
+fn foreground_excluded(state: &AppState) -> bool {
+    let Some(target) = external_foreground_target() else {
+        return false;
+    };
+    let excluded = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    target_is_excluded(&target, &excluded)
+}
+
+fn should_suppress_target(private: bool, excluded: bool) -> bool {
+    private || excluded
+}
+
+fn observation_should_redact(private_mode: bool, excluded_foreground: bool) -> bool {
+    should_suppress_target(private_mode, excluded_foreground)
+}
+
+fn privacy_blocks_capture(private_mode: bool, excluded: bool) -> bool {
+    should_suppress_target(private_mode, excluded)
+}
+
+/// Pure gate for capture/perception against a `PrivacyState` snapshot and an
+/// optional raw foreground target (no OS queries here).
+fn capture_privacy_gate(
+    privacy: &PrivacyState,
+    raw_foreground: Option<&ExternalTarget>,
+) -> Result<(), &'static str> {
+    let private_mode = *privacy
+        .private_mode
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if private_mode {
+        return Err("Modo privado ativo: captura de tela bloqueada.");
+    }
+    let excluded = {
+        let excluded_processes = privacy
+            .excluded_processes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        raw_foreground.is_some_and(|target| target_is_excluded(target, &excluded_processes))
+    };
+    if excluded {
+        return Err(EXCLUDED_PREVIEW_ERROR);
+    }
+    Ok(())
+}
+
+const EXCLUDED_CAPTURE_ERROR: &str =
+    "Captura bloqueada: o app em foco está na lista de exclusões. Traga outra janela ou remova o app das exclusões.";
+const EXCLUDED_PREVIEW_ERROR: &str =
+    "Captura de tela bloqueada: o app em foco está na lista de exclusões.";
+
 fn privacy_status_of(state: &AppState) -> PrivacyStatus {
     let private_mode = is_private_mode(state);
     let excluded_processes = state
@@ -310,6 +390,10 @@ struct AppState {
     global_hotkey: Mutex<Option<GlobalStopHotkey>>,
     hotkey_ready: Mutex<bool>,
     hotkey_error: Mutex<Option<String>>,
+    input_hook: Mutex<Option<InputHookGuard>>,
+    hooks_ready: Mutex<bool>,
+    hooks_error: Mutex<Option<String>>,
+    mcp: Arc<McpState>,
 }
 
 impl Default for AppState {
@@ -326,6 +410,10 @@ impl Default for AppState {
             global_hotkey: Mutex::new(None),
             hotkey_ready: Mutex::new(false),
             hotkey_error: Mutex::new(None),
+            input_hook: Mutex::new(None),
+            hooks_ready: Mutex::new(false),
+            hooks_error: Mutex::new(None),
+            mcp: Arc::new(McpState::default()),
         }
     }
 }
@@ -360,6 +448,7 @@ fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> Pr
         if let Ok(mut plan) = state.execution.last_plan.lock() {
             *plan = None;
         };
+        clear_pending_profile(&state.ocm);
     }
     privacy_status_of(&state)
 }
@@ -436,6 +525,8 @@ fn trigger_global_stop(app: &AppHandle, reason: &str) {
         };
     }
     clear_overlay_state(&state, app);
+    clear_pending_profile(&state.ocm);
+    clear_pending_plan_confirmation(&state.execution);
     let _ = app.emit(
         "app://global-stop",
         GlobalStopPayload {
@@ -500,6 +591,7 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 struct OcmState {
     lock: Mutex<()>,
     pending: Mutex<Option<PendingOcmApproval>>,
+    pending_profile: Mutex<Option<PendingProfileApproval>>,
 }
 
 #[derive(Clone)]
@@ -509,7 +601,35 @@ struct PendingOcmApproval {
     expires_at_ms: u64,
 }
 
+/// Pending two-step confirmation for typing an OCM automation profile into the
+/// target window. Bound to the exact command, profile and target snapshot.
+#[derive(Clone)]
+struct PendingProfileApproval {
+    command: String,
+    profile: String,
+    nonce: String,
+    expires_at_ms: u64,
+    target: ExternalTarget,
+}
+
 const OCM_APPROVAL_TTL_MS: u64 = 10_000;
+const PROFILE_APPROVAL_TTL_MS: u64 = 5_000;
+
+fn clear_pending_profile(ocm: &OcmState) {
+    if let Ok(mut pending) = ocm.pending_profile.lock() {
+        *pending = None;
+    }
+}
+
+/// Clear any armed two-step confirmation on the current plan (emergency stop,
+/// mode change). Keeps the plan and its steps intact.
+fn clear_pending_plan_confirmation(execution: &ExecutionState) {
+    if let Ok(mut plan) = execution.last_plan.lock() {
+        if let Some(plan) = plan.as_mut() {
+            plan.pending_confirmation = None;
+        }
+    }
+}
 
 const PHASE_IDLE: u8 = 0;
 const PHASE_PLANNING: u8 = 1;
@@ -921,7 +1041,7 @@ struct FeatureView {
     id: &'static str,
     label: &'static str,
     status: &'static str,
-    detail: &'static str,
+    detail: String,
 }
 
 fn stored_deepseek_key() -> Option<String> {
@@ -1009,6 +1129,40 @@ fn get_secret_status() -> SecretStatus {
     secret_status()
 }
 
+fn hotkey_label_of(state: &AppState) -> String {
+    let hotkey_ready = *state
+        .hotkey_ready
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if hotkey_ready {
+        return STOP_HOTKEY_LABEL.to_string();
+    }
+    state
+        .hotkey_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        .unwrap_or_else(|| "indisponível".to_string())
+}
+
+/// Returns `(ready, detail)`: "ativos" when the low-level hooks are installed,
+/// otherwise the registration error (never a secret value).
+fn hooks_status_of(state: &AppState) -> (bool, String) {
+    let ready = *state
+        .hooks_ready
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ready {
+        return (true, "ativos".to_string());
+    }
+    let error = state
+        .hooks_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    (false, error.unwrap_or_else(|| "indisponíveis".to_string()))
+}
+
 #[tauri::command]
 fn get_app_info(state: State<AppState>) -> AppInfo {
     let (config, api_key_source) = resolve_deepseek_config();
@@ -1031,20 +1185,8 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let preview_only = !execution_mode.can_execute();
-    let hotkey_ready = *state
-        .hotkey_ready
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let hotkey_error = state
-        .hotkey_error
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let global_hotkey = if hotkey_ready {
-        STOP_HOTKEY_LABEL.to_string()
-    } else {
-        hotkey_error.unwrap_or_else(|| "indisponível".to_string())
-    };
+    let global_hotkey = hotkey_label_of(&state);
+    let (hooks_ready, hooks_detail) = hooks_status_of(&state);
 
     AppInfo {
         name: "MultiDive AI",
@@ -1065,41 +1207,156 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
                 id: "safety",
                 label: "Safety gate fail-closed",
                 status: "ready",
-                detail: "Regras de risco, bloqueio de comandos destrutivos e confirmação humana.",
+                detail: "Regras de risco, bloqueio de comandos destrutivos e confirmação humana."
+                    .to_string(),
             },
             FeatureView {
                 id: "provider",
                 label: "DeepSeek vision payload + SSE",
                 status: "ready",
                 detail:
-                    "Payload multimodal, thinking desligado e decoder SSE incremental testados.",
+                    "Payload multimodal, thinking desligado e decoder SSE incremental testados."
+                        .to_string(),
             },
             FeatureView {
                 id: "ocm",
                 label: "Ponte opencode-master",
                 status: "ready",
-                detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm.",
+                detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm."
+                    .to_string(),
             },
             FeatureView {
                 id: "capture",
                 label: "Captura WGC/D3D11 + loop change-gated",
                 status: "ready",
-                detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória.",
+                detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória.".to_string(),
             },
             FeatureView {
                 id: "input",
                 label: "Execução aprovada: Drive SendInput + Background UIA",
                 status: "ready",
-                detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide destaca o passo num overlay click-through sem executar nada.",
+                detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide destaca o passo num overlay click-through sem executar nada.".to_string(),
+            },
+            FeatureView {
+                id: "hooks",
+                label: "Hooks de entrada de baixo nível (observação)",
+                status: if hooks_ready { "ready" } else { "partial" },
+                detail: if hooks_ready {
+                    "Hooks WH_KEYBOARD_LL/WH_MOUSE_LL observam input físico sem suprimir eventos; input do usuário e Esc 2× assumem o controle da execução; o polling Ctrl+Alt+Q continua ativo.".to_string()
+                } else {
+                    format!(
+                        "Hooks de baixo nível indisponíveis: {hooks_detail}. O polling Ctrl+Alt+Q continua ativo."
+                    )
+                },
+            },
+            FeatureView {
+                id: "mcp",
+                label: "Servidor MCP local",
+                status: "ready",
+                detail: "Ferramentas observe/screenshot/act/run_goal/status/stop em HTTP loopback com bearer token (núcleo stdio disponível); mesmo safety gate do app; confirmação de passos sensíveis/destrutivos só na UI do MultiDive.".to_string(),
+            },
+            FeatureView {
+                id: "ocm-automation",
+                label: "Automação OCM: perfis, preset MCP e launcher",
+                status: "ready",
+                detail: "Perfis tipados `/orchestrate` e `/plan` via Drive com confirmação em duas etapas para texto sensível; preset MCP do OpenCode e launcher de projeto sem shell.".to_string(),
             },
             FeatureView {
                 id: "voice",
                 label: "Voz WASAPI + STT",
                 status: "planned",
-                detail: "Fase 3: captura de áudio, transcrição parcial e barge-in.",
+                detail: "Fase 3: captura de áudio, transcrição parcial e barge-in.".to_string(),
             },
         ],
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OnboardingStatus {
+    completed: bool,
+    api_key_present: bool,
+    api_key_source: &'static str,
+    execution_mode: &'static str,
+    preview_only: bool,
+    global_hotkey: String,
+    hooks_ready: bool,
+    hooks_detail: String,
+}
+
+fn onboarding_status_of(state: &AppState) -> OnboardingStatus {
+    let completed = *state
+        .privacy
+        .onboarding_completed
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (config, api_key_source) = resolve_deepseek_config();
+    let api_key_present = config
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty());
+    let execution_mode = *state
+        .execution_mode
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (hooks_ready, hooks_detail) = hooks_status_of(state);
+    OnboardingStatus {
+        completed,
+        api_key_present,
+        api_key_source,
+        execution_mode: execution_mode.as_str(),
+        preview_only: !execution_mode.can_execute(),
+        global_hotkey: hotkey_label_of(state),
+        hooks_ready,
+        hooks_detail,
+    }
+}
+
+#[tauri::command]
+fn get_onboarding_status(state: State<AppState>) -> OnboardingStatus {
+    onboarding_status_of(&state)
+}
+
+/// Set a persisted boolean, restoring the previous in-memory value when the
+/// persist step fails so memory never diverges from disk.
+fn set_flag_with_rollback<F>(flag: &Mutex<bool>, value: bool, persist: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    let previous = {
+        let mut current = flag.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = *current;
+        *current = value;
+        previous
+    };
+    if let Err(err) = persist() {
+        let mut current = flag.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = previous;
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_onboarding_completed(
+    completed: bool,
+    webview: tauri::Webview,
+    state: State<AppState>,
+) -> Result<OnboardingStatus, String> {
+    ensure_main_webview(&webview)?;
+    set_flag_with_rollback(&state.privacy.onboarding_completed, completed, || {
+        state.privacy.persist()
+    })?;
+    Ok(onboarding_status_of(&state))
+}
+
+fn ensure_main_webview(webview: &tauri::Webview) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err(
+            "Este comando só pode ser iniciado pela janela principal do MultiDive.".to_string(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -1201,14 +1458,11 @@ fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<Executi
             .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
         *pending = None;
     }
+    clear_pending_profile(&state.ocm);
     // Any pending two-step confirmation belongs to the previous mode/gate
     // snapshot and must not survive a mode transition (Drive -> Guide ->
     // Drive within the nonce TTL).
-    if let Ok(mut plan) = execution.last_plan.lock() {
-        if let Some(plan) = plan.as_mut() {
-            plan.pending_confirmation = None;
-        }
-    }
+    clear_pending_plan_confirmation(&execution);
     {
         let mut gate = state
             .safety
@@ -1814,10 +2068,14 @@ async fn capture_screen_preview(
     if is_private_mode(&state) {
         return Err("Modo privado ativo: captura de tela bloqueada.".to_string());
     }
-    capture_screen_preview_impl(monitor_id, max_edge, quality).await
+    if foreground_excluded(&state) {
+        return Err(EXCLUDED_PREVIEW_ERROR.to_string());
+    }
+    capture_screen_preview_impl(Some(state.privacy.clone()), monitor_id, max_edge, quality).await
 }
 
 async fn capture_screen_preview_impl(
+    privacy: Option<Arc<PrivacyState>>,
     monitor_id: Option<String>,
     max_edge: Option<u32>,
     quality: Option<u8>,
@@ -1825,6 +2083,12 @@ async fn capture_screen_preview_impl(
     let max_edge = max_edge.unwrap_or(1280).clamp(320, 2560);
     let quality = quality.unwrap_or(78).clamp(40, 90);
     tauri::async_runtime::spawn_blocking(move || {
+        if let Some(privacy) = privacy.as_deref() {
+            // Re-check private mode and excluded foreground right before the
+            // capture to narrow the TOCTOU window.
+            let raw_target = external_foreground_target();
+            capture_privacy_gate(privacy, raw_target.as_ref()).map_err(str::to_string)?;
+        }
         let mut capture = WindowsCapture::new();
         let config = CaptureConfig {
             max_edge,
@@ -1923,6 +2187,7 @@ fn start_perception(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_cb = stop.clone();
     let shared_thread = shared.clone();
+    let privacy_thread = state.privacy.clone();
     let app_worker = app.clone();
     let options = StreamOptions {
         monitor_id,
@@ -1938,10 +2203,30 @@ fn start_perception(
         .name("mda-perception".to_string())
         .spawn(move || {
             let shared_cb = shared_thread.clone();
+            let privacy_cb = privacy_thread.clone();
             let app_cb = app_worker.clone();
             let outcome = run_capture_stream(options, move |update| {
                 if stop_cb.load(Ordering::Relaxed) {
                     return StreamControl::Stop;
+                }
+                // Suppress frames while private mode is active or the excluded
+                // foreground app is on screen: never store or emit them.
+                let raw_target = external_foreground_target();
+                if privacy_blocks_capture(
+                    privacy_cb
+                        .private_mode
+                        .lock()
+                        .map(|flag| *flag)
+                        .unwrap_or(true),
+                    raw_target.as_ref().is_some_and(|target| {
+                        let excluded = privacy_cb
+                            .excluded_processes
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        target_is_excluded(target, &excluded)
+                    }),
+                ) {
+                    return StreamControl::Continue;
                 }
                 let backend = backend_label(update.backend);
                 let reason = emit_reason_label(update.reason);
@@ -2079,6 +2364,9 @@ fn get_perception_status(state: State<AppState>) -> PerceptionStatus {
 
 #[tauri::command]
 fn get_latest_frame(state: State<AppState>) -> Option<PerceptionFrameEvent> {
+    if is_private_mode(&state) {
+        return None;
+    }
     state
         .perception
         .latest
@@ -2162,9 +2450,22 @@ fn normalize_client_token(token: Option<String>, plan_id: u64) -> String {
         .take(64)
         .collect();
     if sanitized.is_empty() {
-        format!("plan-{plan_id}")
+        random_client_token(plan_id)
     } else {
         sanitized
+    }
+}
+
+/// Random non-secret client token for plans without a caller-supplied token
+/// (unpredictable fallback; `plan-{plan_id}` only if the RNG fails).
+fn random_client_token(plan_id: u64) -> String {
+    let mut random = [0u8; 8];
+    match getrandom::fill(&mut random) {
+        Ok(()) => {
+            let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("plan-{hex}")
+        }
+        Err(_) => format!("plan-{plan_id}"),
     }
 }
 
@@ -2522,8 +2823,28 @@ async fn run_dry_run_plan(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PlanOutcome, String> {
+    run_dry_run_plan_inner(
+        &app,
+        &state,
+        goal,
+        include_screenshot,
+        continue_cycle,
+        client_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dry_run_plan_inner(
+    app: &AppHandle,
+    state: &AppState,
+    goal: String,
+    include_screenshot: Option<bool>,
+    continue_cycle: Option<bool>,
+    client_token: Option<String>,
+) -> Result<PlanOutcome, String> {
     let started = Instant::now();
-    if is_private_mode(&state) {
+    if is_private_mode(state) {
         return Err(
             "Modo privado ativo: planejamento bloqueado. Desative o modo privado para gerar planos."
                 .to_string(),
@@ -2573,18 +2894,29 @@ async fn run_dry_run_plan(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *last_plan = None;
     }
-    clear_overlay_state(&state, &app);
+    clear_overlay_state(state, app);
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
 
-    let target_at_plan_start = execution
-        .last_target
-        .lock()
-        .ok()
-        .and_then(|guard| guard.clone());
+    let target_at_plan_start = if capture_blocked_by_private(state) {
+        None
+    } else {
+        let excluded = state
+            .privacy
+            .excluded_processes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        execution
+            .last_target
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|target| !target_is_excluded(target, &excluded))
+    };
     let include = include_plan_screenshot(include_screenshot);
     let mut reveal_guard = if include {
         Some(WindowRevealGuard::hide(app.get_webview_window("main")))
@@ -2593,11 +2925,25 @@ async fn run_dry_run_plan(
     };
     let cancel_capture = cancel.clone();
     let execution_capture = execution.clone();
+    let privacy_capture = state.privacy.clone();
     let fallback_target = target_at_plan_start.clone();
     let (screenshot, observed_target, plan_monitor) =
         tauri::async_runtime::spawn_blocking(move || {
-            if cancel_capture.load(Ordering::Relaxed) {
-                return (None, None, None);
+            let is_private = || {
+                *privacy_capture
+                    .private_mode
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            };
+            let excluded_snapshot = || {
+                privacy_capture
+                    .excluded_processes
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+            };
+            if cancel_capture.load(Ordering::Relaxed) || is_private() {
+                return Ok((None, None, None));
             }
             let mut observed_target: Option<ExternalTarget> = None;
             if include {
@@ -2605,11 +2951,19 @@ async fn run_dry_run_plan(
                 // the previous external target instead of the MultiDive UI. Also
                 // capture the revealed target as the approved execution target.
                 for _ in 0..12 {
-                    if cancel_capture.load(Ordering::Relaxed) {
-                        return (None, None, None);
+                    if cancel_capture.load(Ordering::Relaxed) || is_private() {
+                        return Ok((None, None, None));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                     if let Some(target) = mda_win::input::external_foreground_target() {
+                        // Re-check private mode/cancel/exclusions right before
+                        // storing or capturing anything about this target.
+                        if cancel_capture.load(Ordering::Relaxed) || is_private() {
+                            return Ok((None, None, None));
+                        }
+                        if target_is_excluded(&target, &excluded_snapshot()) {
+                            return Err(EXCLUDED_CAPTURE_ERROR.to_string());
+                        }
                         if let Ok(mut slot) = execution_capture.last_target.lock() {
                             *slot = Some(target.clone());
                         }
@@ -2619,25 +2973,51 @@ async fn run_dry_run_plan(
                     }
                 }
             }
+            let fallback_target = fallback_target.filter(|target| {
+                !should_suppress_target(
+                    is_private(),
+                    target_is_excluded(target, &excluded_snapshot()),
+                )
+            });
             let monitor_target = observed_target.clone().or(fallback_target);
             let target_bounds = monitor_target.as_ref().map(|target| target.bounds());
             let monitors = WindowsCapture::new().list_monitors().unwrap_or_default();
             let plan_monitor =
                 select_monitor_for_target(&monitors, target_bounds).map(PlanMonitor::from_info);
+            if cancel_capture.load(Ordering::Relaxed) || is_private() {
+                return Ok((None, None, None));
+            }
+            if let Some(target) = monitor_target.as_ref() {
+                if target_is_excluded(target, &excluded_snapshot()) {
+                    return Err(EXCLUDED_CAPTURE_ERROR.to_string());
+                }
+            }
             let shot =
                 acquire_plan_screenshot(include, plan_monitor.as_ref().map(|m| m.id.as_str()));
-            if cancel_capture.load(Ordering::Relaxed) {
-                (None, None, None)
+            if cancel_capture.load(Ordering::Relaxed) || is_private() {
+                Ok((None, None, None))
             } else {
-                (shot, observed_target, plan_monitor)
+                Ok((shot, observed_target, plan_monitor))
             }
         })
         .await
-        .map_err(|err| format!("plan capture task failed: {err}"))?;
+        .map_err(|err| format!("plan capture task failed: {err}"))??;
     if let Some(guard) = reveal_guard.as_mut() {
         guard.reveal();
     }
-    let plan_target = observed_target.or(target_at_plan_start);
+    if cancel.load(Ordering::Relaxed) || capture_blocked_by_private(state) {
+        drop(registration);
+        return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
+    }
+    let excluded_now = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let plan_target = observed_target
+        .or(target_at_plan_start)
+        .filter(|target| !target_is_excluded(target, &excluded_now));
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
@@ -3137,8 +3517,28 @@ async fn execute_plan_step(
     confirmation_token: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ExecuteOutcome, String> {
+    execute_plan_step_inner(
+        &state,
+        plan_id,
+        sequence,
+        client_token,
+        confirm_risk,
+        confirmation_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_plan_step_inner(
+    state: &AppState,
+    plan_id: u64,
+    sequence: u64,
+    client_token: Option<String>,
+    confirm_risk: Option<bool>,
+    confirmation_token: Option<String>,
+) -> Result<ExecuteOutcome, String> {
     let started = Instant::now();
-    if is_private_mode(&state) {
+    if is_private_mode(state) {
         return Err(
             "Modo privado ativo: execução bloqueada. Desative o modo privado primeiro.".to_string(),
         );
@@ -3313,29 +3713,864 @@ async fn execute_plan_step(
                 confirmation_token: None,
             })
         }
-        Err(err) => Err(match err {
-            InputError::Unsupported => "Execução real só está disponível no Windows.".to_string(),
-            InputError::InvalidAction(reason) => {
-                format!("Ação inválida para execução: {reason}")
-            }
-            InputError::TargetUnavailable(reason) => {
-                format!("Não foi possível ativar a janela alvo: {reason}")
-            }
-            InputError::UserInterrupt(reason) => {
-                format!("Execução interrompida pelo usuário: {reason}")
-            }
-            InputError::TargetChanged(reason) => {
-                format!("Execução interrompida: a janela alvo mudou (foco, posição ou tamanho) ({reason})")
-            }
-            InputError::Injection(reason) => format!("Falha ao injetar input: {reason}"),
-            InputError::UnsupportedKey(reason) => {
-                format!("Tecla ou atalho não suportado: {reason}")
-            }
-            InputError::UiAutomation(reason) => {
-                format!("UI Automation falhou: {reason}")
-            }
-        }),
+        Err(err) => Err(map_input_error(err)),
     }
+}
+
+fn map_input_error(err: InputError) -> String {
+    match err {
+        InputError::Unsupported => "Execução real só está disponível no Windows.".to_string(),
+        InputError::InvalidAction(reason) => {
+            format!("Ação inválida para execução: {reason}")
+        }
+        InputError::TargetUnavailable(reason) => {
+            format!("Não foi possível ativar a janela alvo: {reason}")
+        }
+        InputError::UserInterrupt(reason) => {
+            format!("Execução interrompida pelo usuário: {reason}")
+        }
+        InputError::TargetChanged(reason) => {
+            format!(
+                "Execução interrompida: a janela alvo mudou (foco, posição ou tamanho) ({reason})"
+            )
+        }
+        InputError::Injection(reason) => format!("Falha ao injetar input: {reason}"),
+        InputError::UnsupportedKey(reason) => {
+            format!("Tecla ou atalho não suportado: {reason}")
+        }
+        InputError::UiAutomation(reason) => {
+            format!("UI Automation falhou: {reason}")
+        }
+    }
+}
+
+struct RunningMcpServer {
+    /// Kept alive for the running server; dropping it stops the loopback thread.
+    _server: mda_mcp::LoopbackHttpServer,
+    token: String,
+    port: u16,
+    url: String,
+}
+
+#[derive(Default)]
+struct McpState {
+    running: Mutex<Option<RunningMcpServer>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpServerStatus {
+    running: bool,
+    port: Option<u16>,
+    url: Option<String>,
+    token_configured: bool,
+    detail: String,
+}
+
+fn mcp_status_parts(
+    running: bool,
+    port: Option<u16>,
+    url: Option<String>,
+    token_configured: bool,
+) -> McpServerStatus {
+    let detail = match (&url, running) {
+        (Some(url), true) => format!(
+            "Servidor MCP local ativo em {url} (ferramentas: observe, screenshot, act, run_goal, status, stop)."
+        ),
+        _ => "Desligado: inicie o servidor MCP local para expor as ferramentas ao OpenCode/OCM."
+            .to_string(),
+    };
+    McpServerStatus {
+        running,
+        port,
+        url,
+        token_configured,
+        detail,
+    }
+}
+
+fn mcp_status_of(state: &AppState) -> McpServerStatus {
+    let running = state
+        .mcp
+        .running
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match running.as_ref() {
+        Some(server) => mcp_status_parts(
+            true,
+            Some(server.port),
+            Some(server.url.clone()),
+            !server.token.is_empty(),
+        ),
+        None => mcp_status_parts(false, None, None, false),
+    }
+}
+
+/// Capture gate shared by MCP screenshot (pure so it is unit-testable).
+fn mcp_screenshot_gate(private_mode: bool, excluded_foreground: bool) -> Result<(), &'static str> {
+    if private_mode {
+        return Err("Modo privado ativo: captura de tela bloqueada.");
+    }
+    if excluded_foreground {
+        return Err(EXCLUDED_PREVIEW_ERROR);
+    }
+    Ok(())
+}
+
+/// Convert an MCP `act` outcome into the JSON returned to the client. The
+/// confirmation nonce is never exposed; when a step needs confirmation the
+/// hidden pending nonce is cleared so only the MultiDive UI can confirm it.
+fn finalize_mcp_act_outcome(
+    outcome: &ExecuteOutcome,
+    plan: Option<&mut StoredPlan>,
+) -> Result<Value, String> {
+    let mut value = serde_json::to_value(outcome)
+        .map_err(|err| format!("Falha ao serializar a execução: {err}"))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err("A execução retornou um resultado inesperado.".to_string());
+    };
+    object.remove("confirmationToken");
+    if outcome.status == "needs_confirmation" {
+        if let Some(plan) = plan {
+            if plan.plan_id == outcome.plan_id {
+                plan.pending_confirmation = None;
+            }
+        }
+        object.insert(
+            "message".to_string(),
+            Value::String(format!(
+                "Este passo exige confirmação sensível/destrutiva do usuário na interface do MultiDive AI. O MCP não pode confirmar nem burlar a confirmação em duas etapas. ({})",
+                outcome.message
+            )),
+        );
+    }
+    Ok(value)
+}
+
+/// Non-secret per-run correlation token for MCP-initiated plans (safe charset
+/// accepted by `normalize_client_token`).
+fn mcp_correlation_token() -> Result<String, String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|err| format!("Falha ao gerar token de correlação MCP: {err}"))?;
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("mcp-{hex}"))
+}
+
+struct TauriMcpBackend {
+    app: AppHandle,
+}
+
+impl TauriMcpBackend {
+    fn observe_impl(&self) -> Result<Value, String> {
+        let state = self.app.state::<AppState>();
+        let private_mode = is_private_mode(&state);
+        let execution_mode = *state
+            .execution_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Private mode must never expose stale cached target, plan or
+        // perception state, even if a race could leave values in memory.
+        let excluded_foreground = foreground_excluded(&state);
+        // Private mode or an excluded foreground app must never expose stale
+        // cached target, plan or perception state.
+        let (perception, target, plan) =
+            if observation_should_redact(private_mode, excluded_foreground) {
+                (
+                    json!({
+                        "running": false,
+                        "monitorId": null,
+                        "lastSeq": null,
+                    }),
+                    Value::Null,
+                    Value::Null,
+                )
+            } else {
+                let perception = {
+                    let status = state
+                        .perception
+                        .status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    json!({
+                        "running": status.running,
+                        "monitorId": status.monitor_id.clone(),
+                        "lastSeq": status.last_seq,
+                    })
+                };
+                let target = state
+                    .execution
+                    .last_target
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .filter(|target| target.handle_is_valid())
+                    .map(|target| {
+                        json!({
+                            "title": target.title(),
+                            "processName": target.process_name(),
+                        })
+                    });
+                let plan = state
+                    .execution
+                    .last_plan
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .map(|plan| {
+                        let steps: Vec<Value> = plan
+                            .steps
+                            .iter()
+                            .take(48)
+                            .map(|step| {
+                                json!({
+                                    "sequence": step.sequence,
+                                    "kind": step.action.kind.as_str(),
+                                    "risk": risk_label(step.risk),
+                                    "executed": step.executed,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "planId": plan.plan_id,
+                            "goal": truncate_chars(&plan.goal, 200),
+                            "steps": steps,
+                        })
+                    });
+                (perception, json!(target), json!(plan))
+            };
+        Ok(json!({
+            "privateMode": private_mode,
+            "executionMode": execution_mode.as_str(),
+            "previewOnly": !execution_mode.can_execute(),
+            "perception": perception,
+            "target": target,
+            "plan": plan,
+        }))
+    }
+
+    fn screenshot_impl(&self, request: mda_mcp::ScreenshotRequest) -> Result<Value, String> {
+        let state = self.app.state::<AppState>();
+        mcp_screenshot_gate(is_private_mode(&state), foreground_excluded(&state))
+            .map_err(|err| err.to_string())?;
+        let monitor_id = request.monitor_id;
+        let mut capture = WindowsCapture::new();
+        let config = CaptureConfig {
+            monitor_id: monitor_id.clone(),
+            ..CaptureConfig::default()
+        };
+        // Narrow the TOCTOU window right before the actual capture.
+        mcp_screenshot_gate(is_private_mode(&state), foreground_excluded(&state))
+            .map_err(|err| err.to_string())?;
+        let frame = capture
+            .capture_encoded(monitor_id.as_deref(), &config)
+            .map_err(|err| format!("Falha ao capturar a tela: {err}"))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+        Ok(json!({
+            "monitorId": frame.monitor_id,
+            "width": frame.width,
+            "height": frame.height,
+            "sourceWidth": frame.source_width,
+            "sourceHeight": frame.source_height,
+            "backend": backend_label(frame.backend),
+            "durationMs": frame.duration_ms,
+            "jpegBytes": frame.jpeg.len(),
+            "capturedAtMs": now_ms(),
+            "dataUrl": format!("data:image/jpeg;base64,{encoded}"),
+        }))
+    }
+
+    fn run_goal_impl(&self, request: mda_mcp::RunGoalRequest) -> Result<Value, String> {
+        let state = self.app.state::<AppState>();
+        let token = mcp_correlation_token()?;
+        let outcome = tauri::async_runtime::block_on(run_dry_run_plan_inner(
+            &self.app,
+            &state,
+            request.goal,
+            Some(request.include_screenshot),
+            Some(request.continue_cycle),
+            Some(token.clone()),
+        ))?;
+        let mut value = serde_json::to_value(&outcome)
+            .map_err(|err| format!("Falha ao serializar o plano: {err}"))?;
+        let Some(object) = value.as_object_mut() else {
+            return Err("O plano retornou um resultado inesperado.".to_string());
+        };
+        object.insert("clientToken".to_string(), Value::String(token));
+        Ok(value)
+    }
+
+    fn act_impl(&self, request: mda_mcp::ActRequest) -> Result<Value, String> {
+        let state = self.app.state::<AppState>();
+        let outcome = tauri::async_runtime::block_on(execute_plan_step_inner(
+            &state,
+            request.plan_id,
+            request.sequence,
+            Some(request.client_token),
+            None,
+            None,
+        ))?;
+        let mut plan_guard = state.execution.last_plan.lock().ok();
+        let plan = plan_guard.as_mut().and_then(|guard| (**guard).as_mut());
+        finalize_mcp_act_outcome(&outcome, plan)
+    }
+
+    fn status_impl(&self) -> Result<Value, String> {
+        let state = self.app.state::<AppState>();
+        let execution_mode = *state
+            .execution_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plan_available = state
+            .execution
+            .last_plan
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        let mcp = mcp_status_of(&state);
+        Ok(json!({
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "platform": std::env::consts::OS,
+            "executionMode": execution_mode.as_str(),
+            "privateMode": is_private_mode(&state),
+            "previewOnly": !execution_mode.can_execute(),
+            "planAvailable": plan_available,
+            "mcp": mcp,
+        }))
+    }
+
+    fn stop_impl(&self) -> Result<Value, String> {
+        trigger_global_stop(&self.app, "mcp");
+        Ok(json!({ "stopped": true, "reason": "mcp" }))
+    }
+}
+
+impl mda_mcp::AgentBackend for TauriMcpBackend {
+    fn observe(&self) -> Result<Value, String> {
+        self.observe_impl()
+    }
+
+    fn screenshot(&self, request: mda_mcp::ScreenshotRequest) -> Result<Value, String> {
+        self.screenshot_impl(request)
+    }
+
+    fn act(&self, request: mda_mcp::ActRequest) -> Result<Value, String> {
+        self.act_impl(request)
+    }
+
+    fn run_goal(&self, request: mda_mcp::RunGoalRequest) -> Result<Value, String> {
+        self.run_goal_impl(request)
+    }
+
+    fn status(&self) -> Result<Value, String> {
+        self.status_impl()
+    }
+
+    fn stop(&self) -> Result<Value, String> {
+        self.stop_impl()
+    }
+}
+
+#[tauri::command]
+fn start_mcp_server(
+    webview: tauri::Webview,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<McpServerStatus, String> {
+    ensure_main_webview(&webview)?;
+    let mut running = state
+        .mcp
+        .running
+        .lock()
+        .map_err(|_| "Estado do servidor MCP indisponível.".to_string())?;
+    if running.is_some() {
+        drop(running);
+        return Ok(mcp_status_of(&state));
+    }
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random)
+        .map_err(|err| format!("Falha ao gerar token do servidor MCP: {err}"))?;
+    let raw_token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let token =
+        validate_mcp_token(&raw_token).map_err(|err| format!("Token MCP inválido: {err}"))?;
+    let backend = Arc::new(TauriMcpBackend { app: app.clone() });
+    let server = mda_mcp::LoopbackHttpServer::start(backend, token.clone(), 0)
+        .map_err(|err| format!("Falha ao iniciar o servidor MCP local: {err}"))?;
+    let port = server.port();
+    let url = server.url();
+    *running = Some(RunningMcpServer {
+        _server: server,
+        token,
+        port,
+        url,
+    });
+    drop(running);
+    Ok(mcp_status_of(&state))
+}
+
+#[tauri::command]
+async fn stop_mcp_server(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+) -> Result<McpServerStatus, String> {
+    ensure_main_webview(&webview)?;
+    let taken = {
+        let mut running = state
+            .mcp
+            .running
+            .lock()
+            .map_err(|_| "Estado do servidor MCP indisponível.".to_string())?;
+        running.take()
+    };
+    if taken.is_some() {
+        // Dropping the server stops its loopback thread; do it off the main
+        // thread so shutdown never blocks the UI. Never log the token.
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = taken;
+        })
+        .await
+        .map_err(|err| format!("Falha ao encerrar o servidor MCP local: {err}"))?;
+    }
+    Ok(mcp_status_of(&state))
+}
+
+#[tauri::command]
+fn get_mcp_server_status(state: State<AppState>) -> McpServerStatus {
+    mcp_status_of(&state)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OcmMcpPresetView {
+    server_name: String,
+    url: String,
+    config_json: String,
+    redacted_config_json: String,
+    detail: String,
+}
+
+impl std::fmt::Debug for OcmMcpPresetView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcmMcpPresetView")
+            .field("server_name", &self.server_name)
+            .field("url", &self.url)
+            .field("config_json", &"<redacted>")
+            .field("redacted_config_json", &self.redacted_config_json)
+            .field("detail", &self.detail)
+            .finish()
+    }
+}
+
+#[tauri::command]
+fn get_ocm_mcp_preset(
+    webview: tauri::Webview,
+    state: State<AppState>,
+) -> Result<OcmMcpPresetView, String> {
+    ensure_main_webview(&webview)?;
+    let (url, token) = {
+        let running = state
+            .mcp
+            .running
+            .lock()
+            .map_err(|_| "Estado do servidor MCP indisponível.".to_string())?;
+        match running.as_ref() {
+            Some(server) => (server.url.clone(), server.token.clone()),
+            None => return Err("Inicie o servidor MCP local antes de gerar o preset.".to_string()),
+        }
+    };
+    let preset = build_ocm_mcp_preset(&url, &token)
+        .map_err(|err| format!("Falha ao gerar o preset MCP do OCM: {err}"))?;
+    Ok(OcmMcpPresetView {
+        server_name: preset.server_name.to_string(),
+        url: preset.url,
+        config_json: preset.config_json,
+        redacted_config_json: preset.redacted_config_json,
+        detail: "O configJson contém o token da sessão MCP local: use apenas para copiar/colar. O redactedConfigJson oculta o token para exibição.".to_string(),
+    })
+}
+
+enum ProfileConfirmationDecision {
+    Ready,
+    NeedsConfirmation {
+        reason: String,
+        nonce: String,
+        expires_at_ms: u64,
+    },
+}
+
+impl std::fmt::Debug for ProfileConfirmationDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready => f.write_str("Ready"),
+            Self::NeedsConfirmation {
+                reason,
+                expires_at_ms,
+                ..
+            } => f
+                .debug_struct("NeedsConfirmation")
+                .field("reason", reason)
+                .field("nonce", &"<redacted>")
+                .field("expires_at_ms", expires_at_ms)
+                .finish(),
+        }
+    }
+}
+
+fn ocm_profile_actions(command: &str) -> (Action, Action) {
+    let type_action = Action::type_text(command.to_string());
+    let enter_action = Action {
+        kind: ActionKind::Key,
+        point: None,
+        text: None,
+        key: Some("enter".to_string()),
+        amount: None,
+        reason: None,
+    };
+    (type_action, enter_action)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_profile_confirmation(
+    ocm: &OcmState,
+    actions: &[Action],
+    command: &str,
+    profile: &str,
+    target: &ExternalTarget,
+    confirm_risk: bool,
+    confirmation_token: Option<&str>,
+    gate: &SafetyGate,
+    now_ms: u64,
+) -> Result<ProfileConfirmationDecision, String> {
+    let mut confirm_reason: Option<String> = None;
+    for action in actions {
+        let evaluation = gate.evaluate(action);
+        if evaluation.risk == RiskLevel::Blocked {
+            clear_pending_profile(ocm);
+            return Err(
+                "Ação bloqueada pela política nunca é executada no perfil OCM.".to_string(),
+            );
+        }
+        match evaluation.verdict {
+            Verdict::Block { reason } => {
+                clear_pending_profile(ocm);
+                return Err(format!("Ação bloqueada pela política: {reason}"));
+            }
+            Verdict::Confirm { reason } => {
+                if confirm_reason.is_none() {
+                    confirm_reason = Some(reason);
+                }
+            }
+            Verdict::Allow => {
+                if matches!(
+                    evaluation.risk,
+                    RiskLevel::Sensitive | RiskLevel::Destructive
+                ) && confirm_reason.is_none()
+                {
+                    confirm_reason =
+                        Some("ação sensível/destrutiva exige confirmação explícita".to_string());
+                }
+            }
+        }
+    }
+    let Some(reason) = confirm_reason else {
+        clear_pending_profile(ocm);
+        return Ok(ProfileConfirmationDecision::Ready);
+    };
+    if confirm_risk {
+        let provided = confirmation_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+        let valid = {
+            let mut pending = ocm
+                .pending_profile
+                .lock()
+                .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
+            match pending.take() {
+                Some(entry) => {
+                    !entry.nonce.is_empty()
+                        && Some(entry.nonce.as_str()) == provided
+                        && entry.command == command
+                        && entry.profile == profile
+                        && now_ms <= entry.expires_at_ms
+                        && target.same_window(&entry.target)
+                }
+                None => false,
+            }
+        };
+        if !valid {
+            return Err(
+                "Confirmação em duas etapas inválida ou expirada para o perfil OCM. Solicite novamente para gerar uma nova confirmação.".to_string(),
+            );
+        }
+        return Ok(ProfileConfirmationDecision::Ready);
+    }
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|err| format!("Falha ao gerar confirmação segura para o perfil OCM: {err}"))?;
+    let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    let expires_at_ms = now_ms.saturating_add(PROFILE_APPROVAL_TTL_MS);
+    {
+        let mut pending = ocm
+            .pending_profile
+            .lock()
+            .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
+        *pending = Some(PendingProfileApproval {
+            command: command.to_string(),
+            profile: profile.to_string(),
+            nonce: nonce.clone(),
+            expires_at_ms,
+            target: target.clone(),
+        });
+    }
+    Ok(ProfileConfirmationDecision::NeedsConfirmation {
+        reason,
+        nonce,
+        expires_at_ms,
+    })
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OcmAutomationOutcome {
+    status: String,
+    profile: String,
+    command: String,
+    message: String,
+    success: bool,
+    target_title: Option<String>,
+    duration_ms: u64,
+    input_events: usize,
+    confirmation_token: Option<String>,
+    expires_in_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for OcmAutomationOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let confirmation_token = self.confirmation_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("OcmAutomationOutcome")
+            .field("status", &self.status)
+            .field("profile", &self.profile)
+            .field("command", &self.command)
+            .field("message", &self.message)
+            .field("success", &self.success)
+            .field("target_title", &self.target_title)
+            .field("duration_ms", &self.duration_ms)
+            .field("input_events", &self.input_events)
+            .field("confirmation_token", &confirmation_token)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .finish()
+    }
+}
+
+/// Type a typed OCM profile command (`/orchestrate` or `/plan`) plus Enter into
+/// the current target window using Drive (SendInput). Only Drive can type;
+/// sensitive/destructive text requires a backend two-step confirmation bound
+/// to the exact command, profile and target snapshot.
+#[tauri::command]
+async fn run_ocm_window_profile(
+    profile: String,
+    task: Option<String>,
+    confirm_risk: Option<bool>,
+    confirmation_token: Option<String>,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+) -> Result<OcmAutomationOutcome, String> {
+    ensure_main_webview(&webview)?;
+    if is_private_mode(&state) {
+        return Err(
+            "Modo privado ativo: automação OCM bloqueada. Desative o modo privado primeiro."
+                .to_string(),
+        );
+    }
+    let parsed_profile = OcmAutomationProfile::parse(&profile)?;
+    let profile_label = parsed_profile.as_str().to_string();
+    let command_text = build_ocm_slash_command(profile_label.as_str(), task.as_deref())?;
+    let command_preview = truncate_chars(&redact_sensitive(&command_text), 200);
+    let started = Instant::now();
+    let execution = state.execution.clone();
+    let (phase_guard, gate) = {
+        let _mode = execution
+            .mode_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let phase_guard = ExecutionPhaseGuard::begin_execution(&execution)?;
+        let mode = *state
+            .execution_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mode != ExecutionMode::Drive {
+            clear_pending_profile(&state.ocm);
+            return Err(
+                "A automação de perfil OCM digita texto e pressiona Enter na janela alvo: ative o modo Drive (Preview, Guide e Background não digitam)."
+                    .to_string(),
+            );
+        }
+        let policy = state
+            .safety
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .config()
+            .clone();
+        (phase_guard, SafetyGate::new(policy))
+    };
+    let target = state
+        .execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .filter(|target| target.handle_is_valid())
+        .ok_or_else(|| {
+            "Nenhuma janela externa em foco registrada como alvo. Alt-tabe para a janela do OpenCode/OCM, volte ao app e tente novamente."
+                .to_string()
+        })?;
+    let target_title = Some(target.title().to_string());
+    let (type_action, enter_action) = ocm_profile_actions(&command_text);
+    let actions = [type_action.clone(), enter_action.clone()];
+    let now = monotonic_ms();
+    let decision = evaluate_profile_confirmation(
+        &state.ocm,
+        &actions,
+        &command_text,
+        &profile_label,
+        &target,
+        confirm_risk.unwrap_or(false),
+        confirmation_token.as_deref(),
+        &gate,
+        now,
+    )?;
+    match decision {
+        ProfileConfirmationDecision::Ready => {}
+        ProfileConfirmationDecision::NeedsConfirmation {
+            reason,
+            nonce,
+            expires_at_ms,
+        } => {
+            return Ok(OcmAutomationOutcome {
+                status: "needs_confirmation".to_string(),
+                profile: profile_label.clone(),
+                command: command_preview.clone(),
+                message: format!(
+                    "O perfil `{profile_label}` digitará `{command_preview}` e pressionará Enter na janela \"{}\": {reason}. Clique novamente em até {}s para confirmar.",
+                    target.title(),
+                    PROFILE_APPROVAL_TTL_MS / 1000
+                ),
+                success: false,
+                target_title,
+                duration_ms: started.elapsed().as_millis() as u64,
+                input_events: 0,
+                confirmation_token: Some(nonce),
+                expires_in_ms: Some(expires_at_ms.saturating_sub(now)),
+            });
+        }
+    }
+    let monitors = WindowsCapture::new()
+        .list_monitors()
+        .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
+    let monitor = select_monitor_for_target(&monitors, Some(target.bounds()))
+        .cloned()
+        .ok_or_else(|| "Nenhum monitor disponível para executar o perfil OCM.".to_string())?;
+    let target_worker = target.clone();
+    let actions = [type_action, enter_action];
+    let (result, _phase_guard) = tauri::async_runtime::spawn_blocking(move || {
+        // The phase guard travels with the worker so dropping the command
+        // future cannot free the execution slot while input is still injected.
+        let result = execute_action_sequence(&actions, &target_worker, &monitor)
+            .map(|report| report.input_events);
+        (result, phase_guard)
+    })
+    .await
+    .map_err(|err| format!("Tarefa de execução falhou: {err}"))?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(input_events) => Ok(OcmAutomationOutcome {
+            status: "executed".to_string(),
+            profile: profile_label.clone(),
+            command: command_preview.clone(),
+            message: format!(
+                "Perfil OCM `{profile_label}` executado em Drive no alvo \"{}\": `{command_preview}` digitado e Enter pressionado ({input_events} eventos de input).",
+                target_title.as_deref().unwrap_or("")
+            ),
+            success: true,
+            target_title,
+            duration_ms,
+            input_events,
+            confirmation_token: None,
+            expires_in_ms: None,
+        }),
+        Err(err) => Err(map_input_error(err)),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OcmLaunchOutcome {
+    status: String,
+    project_dir: String,
+    program: String,
+    pid: u32,
+    message: String,
+}
+
+/// Shell-free launcher for an OpenCode window in a project directory. The
+/// runner is injectable so tests never spawn a real process.
+fn launch_ocm_project_with<F>(
+    dir: &Path,
+    program: &Path,
+    runner: F,
+) -> Result<OcmLaunchOutcome, String>
+where
+    F: FnOnce(&Path, &Path) -> Result<u32, String>,
+{
+    let pid = runner(program, dir).map_err(|err| {
+        format!(
+            "Falha ao abrir o OpenCode no projeto \"{}\": {err}",
+            dir.display()
+        )
+    })?;
+    Ok(OcmLaunchOutcome {
+        status: "launched".to_string(),
+        project_dir: dir.display().to_string(),
+        program: program.display().to_string(),
+        pid,
+        message: format!(
+            "OpenCode aberto no projeto \"{}\" (programa `{}`, pid {pid}). Traga a janela do OpenCode para frente e use o perfil OCM (orchestrate/plan) no modo Drive.",
+            dir.display(),
+            program.display()
+        ),
+    })
+}
+
+#[tauri::command]
+fn launch_ocm_project(
+    project_dir: String,
+    webview: tauri::Webview,
+    state: State<AppState>,
+) -> Result<OcmLaunchOutcome, String> {
+    ensure_main_webview(&webview)?;
+    if is_private_mode(&state) {
+        return Err(
+            "Modo privado ativo: abertura de projeto OCM bloqueada. Desative o modo privado primeiro."
+                .to_string(),
+        );
+    }
+    let dir = resolve_project_dir(&project_dir)
+        .map_err(|err| format!("Diretório de projeto inválido: {err}"))?;
+    let program = std::env::var("MDA_OPENCODE_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("opencode"));
+    launch_ocm_project_with(&dir, &program, |program, dir| {
+        std::process::Command::new(program)
+            .current_dir(dir)
+            .spawn()
+            .map(|child| child.id())
+            .map_err(|err| {
+                format!("{err}. Instale o CLI `opencode` no PATH ou defina MDA_OPENCODE_BIN.")
+            })
+    })
 }
 
 #[derive(Serialize)]
@@ -3449,6 +4684,29 @@ pub fn run() {
                     };
                 }
             }
+            // Low-level observe-only hooks detect physical user input and
+            // double-Esc takeover. Registration failure is non-fatal; the
+            // Ctrl+Alt+Q polling path stays active.
+            let hook_app = app.handle().clone();
+            match register_input_hook(move || {
+                trigger_global_stop(&hook_app, "Esc 2x (hooks)");
+            }) {
+                Ok(guard) => {
+                    let state = app.state::<AppState>();
+                    if let Ok(mut slot) = state.input_hook.lock() {
+                        *slot = Some(guard);
+                    };
+                    if let Ok(mut ready) = state.hooks_ready.lock() {
+                        *ready = true;
+                    };
+                }
+                Err(err) => {
+                    let state = app.state::<AppState>();
+                    if let Ok(mut slot) = state.hooks_error.lock() {
+                        *slot = Some(err);
+                    };
+                }
+            }
             setup_tray(app)?;
             Ok(())
         })
@@ -3474,6 +4732,14 @@ pub fn run() {
             set_excluded_apps,
             get_app_settings,
             set_auto_replan,
+            get_onboarding_status,
+            set_onboarding_completed,
+            start_mcp_server,
+            stop_mcp_server,
+            get_mcp_server_status,
+            get_ocm_mcp_preset,
+            run_ocm_window_profile,
+            launch_ocm_project,
             hide_overlay,
             get_overlay_payload,
             get_uia_snapshot,
@@ -3706,11 +4972,13 @@ mod tests {
         let settings = PersistedSettings {
             excluded_processes: vec!["Notepad.exe".to_string()],
             auto_replan: true,
+            onboarding_completed: true,
         };
         save_settings_to_path(&path, &settings).unwrap();
         let loaded = load_settings_from_path(&path);
         assert_eq!(loaded.excluded_processes, vec!["notepad.exe"]);
         assert!(loaded.auto_replan);
+        assert!(loaded.onboarding_completed);
 
         std::fs::write(
             &path,
@@ -3720,6 +4988,10 @@ mod tests {
         let loaded = load_settings_from_path(&path);
         assert_eq!(loaded.excluded_processes, vec!["ok.exe"]);
         assert!(!loaded.auto_replan);
+        assert!(
+            !loaded.onboarding_completed,
+            "legacy JSON missing onboardingCompleted must default to false"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             load_settings_from_path(&dir.join("missing.json")).excluded_processes,
@@ -3879,8 +5151,17 @@ mod tests {
 
     #[test]
     fn client_token_is_sanitized_and_has_a_fallback() {
-        assert_eq!(normalize_client_token(None, 42), "plan-42");
-        assert_eq!(normalize_client_token(Some("   ".into()), 9), "plan-9");
+        let fallback_a = normalize_client_token(None, 42);
+        let fallback_b = normalize_client_token(Some("   ".into()), 9);
+        assert!(fallback_a.starts_with("plan-"));
+        assert!(fallback_b.starts_with("plan-"));
+        assert_eq!(fallback_a.len(), "plan-".len() + 16);
+        assert_ne!(fallback_a, fallback_b);
+        assert_ne!(fallback_a, "plan-42");
+        assert_ne!(fallback_b, "plan-9");
+        assert!(fallback_a
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')));
         assert_eq!(
             normalize_client_token(Some("abc-123_./X Y<script>".into()), 1),
             "abc-123_.XYscript"
@@ -4391,9 +5672,13 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop session"]
     fn capture_command_works_on_a_real_desktop() {
-        let preview =
-            tauri::async_runtime::block_on(capture_screen_preview_impl(None, Some(1280), Some(78)))
-                .expect("capture should succeed on an interactive desktop");
+        let preview = tauri::async_runtime::block_on(capture_screen_preview_impl(
+            None,
+            None,
+            Some(1280),
+            Some(78),
+        ))
+        .expect("capture should succeed on an interactive desktop");
         assert!(preview.width <= 1280);
         assert!(preview.height <= 1280);
         assert!(preview.jpeg_bytes > 512);
@@ -4403,5 +5688,655 @@ mod tests {
             "unexpected backend {}",
             preview.backend
         );
+    }
+
+    #[test]
+    fn onboarding_status_serializes_camel_case() {
+        let status = OnboardingStatus {
+            completed: true,
+            api_key_present: false,
+            api_key_source: "missing",
+            execution_mode: "preview",
+            preview_only: true,
+            global_hotkey: "Ctrl+Alt+Q".to_string(),
+            hooks_ready: true,
+            hooks_detail: "ativos".to_string(),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        for key in [
+            "completed",
+            "apiKeyPresent",
+            "apiKeySource",
+            "executionMode",
+            "previewOnly",
+            "globalHotkey",
+            "hooksReady",
+            "hooksDetail",
+        ] {
+            assert!(value.get(key).is_some(), "missing camelCase key {key}");
+        }
+        assert!(value.get("api_key_present").is_none());
+        assert_eq!(value["hooksDetail"], "ativos");
+
+        let state = AppState::default();
+        let (ready, detail) = hooks_status_of(&state);
+        assert!(!ready);
+        assert_eq!(detail, "indisponíveis");
+    }
+
+    #[test]
+    fn mcp_stopped_status_is_safe_and_omits_token() {
+        let status = mcp_status_of(&AppState::default());
+        assert!(!status.running);
+        assert!(status.port.is_none());
+        assert!(status.url.is_none());
+        assert!(!status.token_configured);
+        assert!(status.detail.contains("Desligado"));
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["running"], false);
+        assert_eq!(value["tokenConfigured"], false);
+        assert!(value.get("token").is_none());
+        assert!(value.get("tokenPrefix").is_none());
+        assert!(value.get("token_configured").is_none());
+        assert!(value.get("url").is_some());
+    }
+
+    #[test]
+    fn ocm_automation_outcome_serializes_camel_case() {
+        let outcome = OcmAutomationOutcome {
+            status: "executed".to_string(),
+            profile: "plan".to_string(),
+            command: "/plan".to_string(),
+            message: "ok".to_string(),
+            success: true,
+            target_title: Some("OpenCode".to_string()),
+            duration_ms: 12,
+            input_events: 3,
+            confirmation_token: None,
+            expires_in_ms: None,
+        };
+        let value = serde_json::to_value(&outcome).unwrap();
+        assert_eq!(value["status"], "executed");
+        assert_eq!(value["profile"], "plan");
+        assert_eq!(value["targetTitle"], "OpenCode");
+        assert_eq!(value["durationMs"], 12);
+        assert_eq!(value["inputEvents"], 3);
+        assert_eq!(value["success"], true);
+        assert!(value.get("confirmationToken").is_some());
+        assert!(value.get("expiresInMs").is_some());
+        assert!(value.get("confirmation_token").is_none());
+        assert!(value.get("input_events").is_none());
+    }
+
+    fn profile_target() -> ExternalTarget {
+        ExternalTarget::for_test_with_process(100, 4242, "OpenCode", "opencode.exe")
+    }
+
+    fn profile_actions_for(command: &str) -> Vec<Action> {
+        let (type_action, enter_action) = ocm_profile_actions(command);
+        vec![type_action, enter_action]
+    }
+
+    #[test]
+    fn ocm_profile_actions_build_type_then_enter_and_respect_gate() {
+        let (type_action, enter_action) = ocm_profile_actions("/plan ok");
+        assert_eq!(type_action.kind, ActionKind::Type);
+        assert_eq!(type_action.text.as_deref(), Some("/plan ok"));
+        assert_eq!(enter_action.kind, ActionKind::Key);
+        assert_eq!(enter_action.key.as_deref(), Some("enter"));
+        let gate = live_gate();
+        assert!(matches!(
+            gate.evaluate(&type_action).verdict,
+            Verdict::Allow
+        ));
+        assert!(matches!(
+            gate.evaluate(&enter_action).verdict,
+            Verdict::Allow
+        ));
+        let (blocked, _) = ocm_profile_actions("rm -rf /");
+        let evaluation = gate.evaluate(&blocked);
+        assert_eq!(evaluation.risk, RiskLevel::Blocked);
+        assert!(matches!(evaluation.verdict, Verdict::Block { .. }));
+    }
+
+    #[test]
+    fn ocm_profile_confirmation_requires_two_steps_and_consumes_nonce() {
+        let ocm = OcmState::default();
+        let gate = live_gate();
+        let target = profile_target();
+        let command = "/plan meu token é abc";
+        let actions = profile_actions_for(command);
+        let first = evaluate_profile_confirmation(
+            &ocm, &actions, command, "plan", &target, false, None, &gate, 1000,
+        )
+        .unwrap();
+        let nonce = match first {
+            ProfileConfirmationDecision::NeedsConfirmation {
+                reason,
+                nonce,
+                expires_at_ms,
+            } => {
+                assert!(!reason.is_empty());
+                assert_eq!(nonce.len(), 32);
+                assert_eq!(expires_at_ms, 1000 + PROFILE_APPROVAL_TTL_MS);
+                nonce
+            }
+            ProfileConfirmationDecision::Ready => panic!("expected confirmation"),
+        };
+        assert!(ocm.pending_profile.lock().unwrap().is_some());
+
+        // confirm_risk=true without a token is rejected and consumes pending.
+        assert!(evaluate_profile_confirmation(
+            &ocm, &actions, command, "plan", &target, true, None, &gate, 1001
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        let second = evaluate_profile_confirmation(
+            &ocm, &actions, command, "plan", &target, false, None, &gate, 2000,
+        )
+        .unwrap();
+        let nonce2 = match second {
+            ProfileConfirmationDecision::NeedsConfirmation { nonce, .. } => nonce,
+            ProfileConfirmationDecision::Ready => panic!("expected confirmation"),
+        };
+        assert_ne!(nonce, nonce2);
+        let ready = evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            command,
+            "plan",
+            &target,
+            true,
+            Some(&nonce2),
+            &gate,
+            2001,
+        )
+        .unwrap();
+        assert!(matches!(ready, ProfileConfirmationDecision::Ready));
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        // Single-use: replaying the nonce fails and leaves pending cleared.
+        assert!(evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            command,
+            "plan",
+            &target,
+            true,
+            Some(&nonce2),
+            &gate,
+            2002
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn ocm_profile_confirmation_rejects_wrong_expired_changed_or_blocked() {
+        let ocm = OcmState::default();
+        let gate = live_gate();
+        let target = profile_target();
+        let command = "/plan meu token é abc";
+        let actions = profile_actions_for(command);
+        let issue = |ocm: &OcmState, now: u64| -> String {
+            match evaluate_profile_confirmation(
+                ocm, &actions, command, "plan", &target, false, None, &gate, now,
+            )
+            .unwrap()
+            {
+                ProfileConfirmationDecision::NeedsConfirmation { nonce, .. } => nonce,
+                ProfileConfirmationDecision::Ready => panic!("expected confirmation"),
+            }
+        };
+
+        let nonce = issue(&ocm, 1000);
+        assert!(evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            command,
+            "plan",
+            &target,
+            true,
+            Some("wrong"),
+            &gate,
+            1001
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        let nonce_expired = issue(&ocm, 1000);
+        assert!(evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            command,
+            "plan",
+            &target,
+            true,
+            Some(&nonce_expired),
+            &gate,
+            1000 + PROFILE_APPROVAL_TTL_MS + 1
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        let nonce_profile = issue(&ocm, 1000);
+        assert!(evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            command,
+            "orchestrate",
+            &target,
+            true,
+            Some(&nonce_profile),
+            &gate,
+            1001
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        let nonce_command = issue(&ocm, 1000);
+        assert!(evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            "/plan outro",
+            "plan",
+            &target,
+            true,
+            Some(&nonce_command),
+            &gate,
+            1001
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        let nonce_target = issue(&ocm, 1000);
+        let other_target =
+            ExternalTarget::for_test_with_process(200, 4242, "OpenCode", "opencode.exe");
+        assert!(!target.same_window(&other_target));
+        assert!(evaluate_profile_confirmation(
+            &ocm,
+            &actions,
+            command,
+            "plan",
+            &other_target,
+            true,
+            Some(&nonce_target),
+            &gate,
+            1001
+        )
+        .is_err());
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        // Safe flow clears any stale pending approval.
+        let safe_command = "/orchestrate corrigir build";
+        let safe_actions = profile_actions_for(safe_command);
+        let _stale = issue(&ocm, 5000);
+        assert!(ocm.pending_profile.lock().unwrap().is_some());
+        let decision = evaluate_profile_confirmation(
+            &ocm,
+            &safe_actions,
+            safe_command,
+            "orchestrate",
+            &target,
+            false,
+            None,
+            &gate,
+            5001,
+        )
+        .unwrap();
+        assert!(matches!(decision, ProfileConfirmationDecision::Ready));
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+
+        // Blocked text never runs and clears pending.
+        let blocked_command = "/plan rm -rf /";
+        let blocked_actions = profile_actions_for(blocked_command);
+        let _stale = issue(&ocm, 6000);
+        let err = evaluate_profile_confirmation(
+            &ocm,
+            &blocked_actions,
+            blocked_command,
+            "plan",
+            &target,
+            true,
+            None,
+            &gate,
+            6001,
+        )
+        .unwrap_err();
+        assert!(err.contains("bloqueada"));
+        assert!(ocm.pending_profile.lock().unwrap().is_none());
+        let _ = nonce;
+    }
+
+    #[test]
+    fn execution_mode_change_clears_pending_profile_approval() {
+        let state = AppState::default();
+        apply_execution_mode(ExecutionMode::Drive, &state).unwrap();
+        {
+            let mut slot = state.ocm.pending_profile.lock().unwrap();
+            *slot = Some(PendingProfileApproval {
+                command: "/plan meu token é abc".to_string(),
+                profile: "plan".to_string(),
+                nonce: "nonce-abc".to_string(),
+                expires_at_ms: 10_000,
+                target: profile_target(),
+            });
+        }
+        apply_execution_mode(ExecutionMode::Guide, &state).unwrap();
+        assert!(
+            state.ocm.pending_profile.lock().unwrap().is_none(),
+            "mode change must clear pending profile approval"
+        );
+    }
+
+    #[test]
+    fn ocm_project_launcher_uses_injectable_runner() {
+        let dir = std::env::temp_dir().join(format!(
+            "mda-launch-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = PathBuf::from("opencode");
+        let mut seen_program = None;
+        let mut seen_dir = None;
+        let outcome = launch_ocm_project_with(&dir, &program, |program_arg, dir_arg| {
+            seen_program = Some(program_arg.to_path_buf());
+            seen_dir = Some(dir_arg.to_path_buf());
+            Ok(4242)
+        })
+        .unwrap();
+        assert_eq!(outcome.status, "launched");
+        assert_eq!(outcome.pid, 4242);
+        assert_eq!(outcome.project_dir, dir.display().to_string());
+        assert_eq!(outcome.program, "opencode");
+        assert!(outcome.message.contains("OpenCode"));
+        assert_eq!(seen_program.as_deref(), Some(program.as_path()));
+        assert_eq!(seen_dir.as_deref(), Some(dir.as_path()));
+
+        let err =
+            launch_ocm_project_with(&dir, &program, |_, _| Err("spawn failed: not found".into()))
+                .unwrap_err();
+        assert!(err.contains("spawn failed: not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn observation_redaction_covers_private_and_excluded_foreground() {
+        assert!(observation_should_redact(true, false));
+        assert!(observation_should_redact(false, true));
+        assert!(observation_should_redact(true, true));
+        assert!(!observation_should_redact(false, false));
+        assert!(privacy_blocks_capture(true, false));
+        assert!(privacy_blocks_capture(false, true));
+        assert!(!privacy_blocks_capture(false, false));
+    }
+
+    #[test]
+    fn capture_privacy_gate_checks_private_and_excluded_snapshot() {
+        let make_privacy = |private: bool, excluded: Vec<String>| PrivacyState {
+            private_mode: Mutex::new(private),
+            excluded_processes: Mutex::new(excluded),
+            auto_replan: Mutex::new(false),
+            onboarding_completed: Mutex::new(false),
+            settings_path: PathBuf::new(),
+        };
+        let banking = ExternalTarget::for_test_with_process(1, 42, "Bank", "bankingapp.exe");
+        let notepad = ExternalTarget::for_test_with_process(1, 42, "Doc", "notepad.exe");
+
+        let private = make_privacy(true, Vec::new());
+        let err = capture_privacy_gate(&private, Some(&notepad)).unwrap_err();
+        assert!(err.contains("Modo privado"));
+        let err = capture_privacy_gate(&private, None).unwrap_err();
+        assert!(err.contains("Modo privado"));
+
+        let excluded = make_privacy(false, vec!["bankingapp.exe".to_string()]);
+        let err = capture_privacy_gate(&excluded, Some(&banking)).unwrap_err();
+        assert!(err.contains("lista de exclusões"));
+        assert!(capture_privacy_gate(&excluded, Some(&notepad)).is_ok());
+        assert!(capture_privacy_gate(&excluded, None).is_ok());
+
+        let open = make_privacy(false, Vec::new());
+        assert!(capture_privacy_gate(&open, Some(&banking)).is_ok());
+    }
+
+    #[test]
+    fn profile_confirmation_decision_debug_redacts_nonce() {
+        let decision = ProfileConfirmationDecision::NeedsConfirmation {
+            reason: "sensitive".to_string(),
+            nonce: "secret-nonce-value-1234".to_string(),
+            expires_at_ms: 5000,
+        };
+        let printed = format!("{decision:?}");
+        assert!(!printed.contains("secret-nonce-value-1234"));
+        assert!(printed.contains("<redacted>"));
+        assert!(printed.contains("sensitive"));
+        assert_eq!(format!("{:?}", ProfileConfirmationDecision::Ready), "Ready");
+    }
+
+    #[test]
+    fn global_stop_helper_clears_pending_plan_confirmation_only() {
+        let execution = ExecutionState::default();
+        let mut plan = stored_plan(vec![
+            stored_step(1, click_action(), RiskLevel::Safe),
+            stored_step(
+                2,
+                Action::type_text("meu token é abc"),
+                RiskLevel::Sensitive,
+            ),
+        ]);
+        plan.goal = "keep this goal".to_string();
+        plan.pending_confirmation = Some(PendingConfirmation {
+            sequence: 2,
+            nonce: "armed-nonce".to_string(),
+            expires_at_ms: u64::MAX,
+        });
+        *execution.last_plan.lock().unwrap() = Some(plan);
+
+        clear_pending_plan_confirmation(&execution);
+
+        let guard = execution.last_plan.lock().unwrap();
+        let plan = guard.as_ref().expect("plan must be preserved");
+        assert!(plan.pending_confirmation.is_none());
+        assert_eq!(plan.plan_id, 7);
+        assert_eq!(plan.client_token, "token-abc");
+        assert_eq!(plan.goal, "keep this goal");
+        assert_eq!(plan.steps.len(), 2);
+        assert_eq!(plan.steps[0].sequence, 1);
+        assert_eq!(plan.steps[1].sequence, 2);
+        drop(guard);
+
+        // Clearing with no plan is a no-op.
+        clear_pending_plan_confirmation(&ExecutionState::default());
+    }
+
+    #[test]
+    fn capture_suppression_combines_private_and_exclusions() {
+        assert!(should_suppress_target(true, false));
+        assert!(should_suppress_target(false, true));
+        assert!(should_suppress_target(true, true));
+        assert!(!should_suppress_target(false, false));
+        let excluded = normalize_excluded_apps(&["BankingApp.exe".to_string()]).unwrap();
+        let target = ExternalTarget::for_test_with_process(1, 42, "Bank", "bankingapp.exe");
+        assert!(target_is_excluded(&target, &excluded));
+        let other = ExternalTarget::for_test_with_process(1, 42, "Doc", "notepad.exe");
+        assert!(!target_is_excluded(&other, &excluded));
+        // Unobservable process names are never assumed excluded.
+        let unknown = ExternalTarget::for_test_with_process(1, 42, "Unknown", "");
+        assert!(!target_is_excluded(&unknown, &excluded));
+        assert!(EXCLUDED_CAPTURE_ERROR.contains("lista de exclusões"));
+        assert!(EXCLUDED_PREVIEW_ERROR.contains("lista de exclusões"));
+    }
+
+    #[test]
+    fn onboarding_flag_rolls_back_when_persist_fails() {
+        let flag = Mutex::new(false);
+        set_flag_with_rollback(&flag, true, || Ok(())).unwrap();
+        assert!(*flag.lock().unwrap());
+        let err =
+            set_flag_with_rollback(&flag, false, || Err("disk full".to_string())).unwrap_err();
+        assert_eq!(err, "disk full");
+        assert!(
+            *flag.lock().unwrap(),
+            "previous value must be restored when persist fails"
+        );
+        let err =
+            set_flag_with_rollback(&Mutex::new(false), true, || Err("write denied".to_string()))
+                .unwrap_err();
+        assert_eq!(err, "write denied");
+    }
+
+    #[test]
+    fn token_bearing_views_redact_debug_output() {
+        let preset = OcmMcpPresetView {
+            server_name: "multidive".to_string(),
+            url: "http://127.0.0.1:8765/mcp".to_string(),
+            config_json: "{\"Authorization\":\"Bearer super-secret-token-value\"}".to_string(),
+            redacted_config_json: "{\"Authorization\":\"Bearer ***\"}".to_string(),
+            detail: "d".to_string(),
+        };
+        let printed = format!("{preset:?}");
+        assert!(!printed.contains("super-secret-token-value"));
+        assert!(printed.contains("<redacted>"));
+
+        let outcome = OcmAutomationOutcome {
+            status: "needs_confirmation".to_string(),
+            profile: "plan".to_string(),
+            command: "/plan".to_string(),
+            message: "ok".to_string(),
+            success: false,
+            target_title: Some("OpenCode".to_string()),
+            duration_ms: 1,
+            input_events: 0,
+            confirmation_token: Some("abcdef0123456789abcdef0123456789".to_string()),
+            expires_in_ms: Some(5000),
+        };
+        let printed = format!("{outcome:?}");
+        assert!(!printed.contains("abcdef0123456789abcdef0123456789"));
+        assert!(printed.contains("<redacted>"));
+    }
+
+    fn act_outcome(plan_id: u64, status: &str, confirmation_token: Option<&str>) -> ExecuteOutcome {
+        ExecuteOutcome {
+            plan_id,
+            sequence: 1,
+            status: status.to_string(),
+            message: "sensitive action requires explicit confirmation".to_string(),
+            duration_ms: 5,
+            target_title: Some("OpenCode".to_string()),
+            input_events: 0,
+            confirmation_token: confirmation_token.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn mcp_act_finalize_strips_nonce_and_clears_pending_confirmation() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let mut plan = stored_plan(vec![stored_step(
+            1,
+            Action::type_text("meu token é abc"),
+            RiskLevel::Sensitive,
+        )]);
+        plan.pending_confirmation = Some(PendingConfirmation {
+            sequence: 1,
+            nonce: nonce.to_string(),
+            expires_at_ms: u64::MAX,
+        });
+        let outcome = act_outcome(7, "needs_confirmation", Some(nonce));
+        let value = finalize_mcp_act_outcome(&outcome, Some(&mut plan)).unwrap();
+        let text = value.to_string();
+        assert!(value.get("confirmationToken").is_none());
+        assert!(!text.contains(nonce), "nonce must never reach the MCP JSON");
+        assert!(plan.pending_confirmation.is_none());
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains("MultiDive AI"));
+        assert!(message.contains("confirmação em duas etapas"));
+        assert_eq!(value["planId"], 7);
+        assert_eq!(value["status"], "needs_confirmation");
+
+        // A different plan id must not have its pending confirmation cleared.
+        let mut other = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        other.plan_id = 99;
+        other.pending_confirmation = Some(PendingConfirmation {
+            sequence: 1,
+            nonce: "other-nonce".to_string(),
+            expires_at_ms: u64::MAX,
+        });
+        let value = finalize_mcp_act_outcome(&outcome, Some(&mut other)).unwrap();
+        assert!(value.get("confirmationToken").is_none());
+        assert!(other.pending_confirmation.is_some());
+    }
+
+    #[test]
+    fn mcp_act_finalize_keeps_plan_untouched_for_executed_outcome() {
+        let mut plan = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        plan.pending_confirmation = Some(PendingConfirmation {
+            sequence: 1,
+            nonce: "sentinel-nonce".to_string(),
+            expires_at_ms: u64::MAX,
+        });
+        let outcome = act_outcome(7, "executed", Some("should-not-leak"));
+        let value = finalize_mcp_act_outcome(&outcome, Some(&mut plan)).unwrap();
+        assert!(value.get("confirmationToken").is_none());
+        assert!(!value.to_string().contains("should-not-leak"));
+        assert!(plan.pending_confirmation.is_some());
+        assert_eq!(value["status"], "executed");
+        assert_eq!(value["sequence"], 1);
+        assert!(value.get("targetTitle").is_some());
+        assert!(value.get("inputEvents").is_some());
+    }
+
+    #[test]
+    fn mcp_screenshot_gate_blocks_private_and_excluded() {
+        assert!(mcp_screenshot_gate(false, false).is_ok());
+        let private_err = mcp_screenshot_gate(true, false).unwrap_err();
+        assert!(private_err.contains("Modo privado"));
+        let excluded_err = mcp_screenshot_gate(false, true).unwrap_err();
+        assert!(excluded_err.contains("lista de exclusões"));
+        // Private mode wins when both apply.
+        let both_err = mcp_screenshot_gate(true, true).unwrap_err();
+        assert!(both_err.contains("Modo privado"));
+    }
+
+    #[test]
+    fn mcp_running_status_serialization_omits_secret_token() {
+        let status = mcp_status_parts(
+            true,
+            Some(8765),
+            Some("http://127.0.0.1:8765/mcp".to_string()),
+            true,
+        );
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["running"], true);
+        assert_eq!(value["tokenConfigured"], true);
+        assert_eq!(value["port"], 8765);
+        let url = value["url"].as_str().unwrap();
+        assert!(url.starts_with("http://127.0.0.1:"));
+        let object = value.as_object().unwrap();
+        for key in object.keys() {
+            assert_ne!(key.to_ascii_lowercase(), "token");
+            assert_ne!(key.to_ascii_lowercase(), "tokenvalue");
+            assert_ne!(key.to_ascii_lowercase(), "tokenprefix");
+        }
+        // No 64-char hex run (a real bearer token) anywhere in the JSON.
+        let text = value.to_string();
+        let mut hex_run = 0usize;
+        let mut max_hex_run = 0usize;
+        for ch in text.chars() {
+            if ch.is_ascii_hexdigit() {
+                hex_run += 1;
+                max_hex_run = max_hex_run.max(hex_run);
+            } else {
+                hex_run = 0;
+            }
+        }
+        assert!(max_hex_run < 64, "unexpected token-like hex run");
+
+        let stopped = mcp_status_parts(false, None, None, false);
+        let value = serde_json::to_value(&stopped).unwrap();
+        assert_eq!(value["running"], false);
+        assert_eq!(value["tokenConfigured"], false);
+        assert!(value["url"].is_null());
     }
 }

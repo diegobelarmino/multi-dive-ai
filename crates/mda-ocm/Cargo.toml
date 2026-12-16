@@ -10,4 +10,5 @@ description = "Allow-listed and redacted bridge from MultiDive AI to the opencod
 [dependencies]
 regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }

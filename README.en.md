@@ -33,7 +33,7 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 | --- | --- |
 | Desktop app | Tauri 2 + WebView2 (Windows), future WKWebView/WebKitGTK |
 | Frontend | Vite + plain TypeScript + custom CSS (no heavy framework) |
-| Core | Rust workspace (`mda-core`, `mda-safety`, `mda-provider`, `mda-session`, `mda-ocm`, `mda-platform`, `mda-win`) |
+| Core | Rust workspace (`mda-core`, `mda-safety`, `mda-provider`, `mda-session`, `mda-mcp`, `mda-ocm`, `mda-platform`, `mda-win`) |
 | Windows | `windows` crate: WGC/D3D11, UI Automation, SendInput, WASAPI, WIC |
 | Models | DeepSeek Chat Completions SSE (`deepseek-flash`, vision, thinking off); HTTP/SSE clients on `ureq` + rustls (blocking) and `reqwest` + rustls/tokio (cancellable async for the plan) |
 | Voice | WASAPI + optional local STT (Whisper/ONNX) or DeepSeek ASR |
@@ -43,7 +43,7 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 ## Current status (work in progress)
 
 - **Phase 0 complete:** Rust core, fail-closed safety gate, DeepSeek payload/SSE, allow-listed/redacted OCM bridge, elegant Tauri UI, CI, NSIS (~2.2 MiB) and MSI (~3.3 MiB) installers.
-- **Phase 1 in progress:** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, **persistent WGC session** and **change-gated loop (~4 fps + heartbeat)** validated on a 1920×1080 desktop; release steady-state capture ~3 ms + encode ~6 ms per emitted frame (~1 ms average tick). The UI includes on-demand preview and **live continuous perception** with telemetry, all in memory.
+- **Phase 1 complete (implementation):** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, **persistent WGC session** and **change-gated loop (~4 fps + heartbeat)** validated on a 1920×1080 desktop; release steady-state capture ~3 ms + encode ~6 ms per emitted frame (~1 ms average tick). The UI includes on-demand preview and **live continuous perception** with telemetry (`StreamStats` includes bounded recent-latency windows for capture, encode, tick and emit interval), all in memory. Deterministic fixture tests (`crates/mda-win/tests/pipeline_fixture.rs`) cover the change gate, JPEG encoding, frame ring and latency stats with synthetic frames; real capture/WGC/GDI remains manually validated on a desktop.
 - **DeepSeek dry-run planner:** real HTTP/SSE transport (`mda-provider` + `mda-session`) streaming `deepseek-flash` through the cancellable async client; the **Plano dry-run com DeepSeek** card shows each step with its safety-gate verdict (`allow`/`confirm`/`block`) and executes nothing during planning, with **opt-in** screenshot (off by default, fresh capture with the app window hidden), responsive `Cancelar` (the stream is dropped in ~25 ms) and one plan at a time. Cancelling before send uploads nothing; frames are not cached or persisted.
 - **DeepSeek key in the Windows vault:** the Model & Provider card saves/removes the key in **Windows Credential Manager** (target `MultiDiveAI/DeepSeekApiKey`) without ever returning it to the UI; `DEEPSEEK_API_KEY` in the environment wins. Keys are validated (8–512 chars, no whitespace/control), redacted from logs/errors and used by the dry-run plan.
 - **Replanning cycle:** after executing at least one approved step, **Continuar ciclo** resends the same goal + a fresh opt-in frame + a summary of already-executed steps (up to 24) to `deepseek-flash`, producing the next plan without repeating actions; the persisted **Replanejar ao executar (contínuo)** toggle schedules that next cycle automatically after each approved execution. Every step still requires explicit approval.
@@ -54,13 +54,17 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 - **Background with UI Automation:** Background mode runs approved steps without moving the mouse or injecting keyboard input — click via `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`, right-click via `ExpandCollapse`, scroll via `ScrollPattern` and an interruptible `wait`. The **Árvore acessível do alvo** card reads a bounded UIA snapshot without exposing passwords or values; double-click, keyboard and movement still require Drive.
 - **Guide with native overlay:** Guide mode highlights the chosen step on a transparent always-on-top click-through overlay (`overlay://annotations`), positioned on the primary monitor with a ring/ripple at the point or a text note; nothing is executed or injected, and the overlay closes on mode change, new plan, target change/closure or **Ocultar overlay**.
 - **OCM with two-step approval:** the opencode-master card runs allow-listed commands directly (no shell) with redacted output; mutating commands (`rules add`, `skills enable`, `secrets exec`…) return `approval_required` with a single-use 10 s nonce bound to the exact args and only run after confirmation; `secrets reveal` and `--value` flags stay denied.
-- **Next:** voice, OCM automation profile/MCP, low-level hooks, fixture tests and signing.
+- **Onboarding and low-level hooks:** on first run, a guided dialog (`role="dialog"`, `aria-modal`) shows execution mode, DeepSeek key presence/source, global shortcut and hook status; **Concluir configuração** persists `onboardingCompleted` in `%APPDATA%\MultiDiveAI\settings.json` (private mode is still not persisted) and **Agora não**/`Esc` only dismiss for the session. `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks are observe-only (never suppress input, ignore injected events including lower-integrity flags, double-Esc within 600 ms ignores keyboard auto-repeat/key-up required and is dispatched on a bounded worker) and set a global takeover flag for Drive/Background; `Ctrl+Alt+Q` and polling remain. Windows needs no separate OS capture/accessibility prompt in this build; real hook behavior still needs manual desktop validation.
+- **Local MCP server and OCM preset:** the **OCM Automação & MCP** card starts/stops a loopback MCP HTTP server (`http://127.0.0.1:<ephemeral port>/mcp`) with a 32-byte bearer token held in session memory only (constant-time compare, never displayed/logged/returned in status), tools `observe`, `screenshot`, `act`, `run_goal`, `status` and `stop`, 1 MiB body / 8 KiB header caps, a 5 s absolute per-connection deadline, `Cache-Control: no-store` + `X-Content-Type-Options: nosniff` and no permissive CORS. `run_goal` only creates a dry-run plan (no execution) and returns a non-secret `clientToken`; `act` only executes a step of an existing plan through the same `execute_plan_step` and never self-confirms (sensitive/destructive returns `needs_confirmation` with the token/nonce removed, and confirmation happens only in the MultiDive UI). **Gerar preset OCM** (explicit click) shows the OCM/OpenCode config JSON for server `multidive` with `Authorization: Bearer <token>` and warns that the token is a secret; a structurally redacted version is available without the token.
+- **OCM automation and project launcher:** the allow-listed `orchestrate`/`plan` profile types `/orchestrate`/`/plan` (plus optional task) and Enter into the last external foreground window in **Drive** mode only, with a fresh `SafetyGate` on both steps, two-step confirmation (single-use 5 s nonce bound to command/profile/target), blocking in Preview/Guide/Background/private mode and a takeover check between typing and Enter. **Abrir no OpenCode** launches `MDA_OPENCODE_BIN` or `opencode` without a shell, with the project directory as `current_dir`, main-window only and refused in private mode (rejects UNC/device paths).
+- **Next:** voice, manual real-desktop validation (capture/WGC/GDI/UIA/SendInput/hooks), Authenticode signing + `cargo deny`/`cargo audit`/beta, and macOS/Linux ports.
 
 ## Documentation
 
 - [`docs/en/ARCHITECTURE.md`](docs/en/ARCHITECTURE.md)
 - [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md)
 - [`docs/ROADMAP.md`](docs/ROADMAP.md)
+- [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md)
 
 ## Development
 
@@ -101,8 +105,15 @@ npm run tauri build  # Windows installer (NSIS/MSI)
 `tools`, `secrets exec`) with redacted output and no shell. Mutating commands require
 two-step explicit confirmation in the UI (`run_ocm_command` issues a single-use 10 s nonce
 bound to the exact args; `secrets reveal`/`--value` stay denied).
-The app will also include an automation profile to open OpenCode/OCM and run commands such
-as `/orchestrate` and `/plan`, and expose its own MCP server to OCM agents.
+The app also offers an automation profile to open OpenCode/OCM (project directory via
+`MDA_OPENCODE_BIN` or `opencode`, shell-free) and type `/orchestrate`/`/plan` into the
+OpenCode window in Drive mode only (fresh `SafetyGate` plus two-step confirmation when the
+text is sensitive/destructive). The local MCP server (`mda-mcp`) exposes `observe`,
+`screenshot`, `act`, `run_goal`, `status` and `stop` on loopback with a session bearer
+token; the **OCM Automação & MCP** card starts/stops the server and generates the
+OCM/OpenCode JSON preset for server `multidive` — the token appears only in the full preset
+after an explicit click with a secret warning, and `act` never confirms
+sensitive/destructive actions itself (confirmation happens in the MultiDive UI).
 
 ## License and ownership
 

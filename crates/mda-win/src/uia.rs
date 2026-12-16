@@ -667,6 +667,7 @@ mod imp {
     };
 
     const ESC_INTERRUPT_MESSAGE: &str = "Esc pressionado duas vezes";
+    const USER_INPUT_INTERRUPT_MESSAGE: &str = "input físico do usuário detectado";
 
     fn hwnd(handle: isize) -> HWND {
         HWND(handle as *mut c_void)
@@ -733,6 +734,11 @@ mod imp {
 
     impl EscWatch {
         fn check(&mut self) -> Result<(), InputError> {
+            if crate::hooks::takeover_requested() {
+                return Err(InputError::UserInterrupt(
+                    USER_INPUT_INTERRUPT_MESSAGE.to_string(),
+                ));
+            }
             let state = unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } as u16;
             let pressed = (state & 0x8000) != 0;
             if pressed && !self.was_pressed {
@@ -1353,6 +1359,9 @@ mod imp {
         let started = Instant::now();
         let prepared = prepare_background_action(action)?;
         validate_target(target)?;
+        // Clear any stale takeover flag only after action/target validation so
+        // rejected actions stay side-effect free.
+        crate::hooks::clear_takeover();
 
         if prepared.kind == BackgroundActionKind::Wait {
             wait_interruptible(prepared.wait_ms)?;

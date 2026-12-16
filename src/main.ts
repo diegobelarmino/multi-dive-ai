@@ -40,6 +40,54 @@ interface AppSettingsStatus {
   autoReplan: boolean;
 }
 
+interface OnboardingStatus {
+  completed: boolean;
+  apiKeyPresent: boolean;
+  apiKeySource: string;
+  executionMode: string;
+  previewOnly: boolean;
+  globalHotkey: string;
+  hooksReady: boolean;
+  hooksDetail: string;
+}
+
+interface McpServerStatus {
+  running: boolean;
+  port: number | null;
+  url: string | null;
+  tokenConfigured: boolean;
+  detail: string;
+}
+
+interface OcmMcpPresetView {
+  serverName: string;
+  url: string;
+  configJson: string;
+  redactedConfigJson: string;
+  detail: string;
+}
+
+interface OcmAutomationOutcome {
+  status: "executed" | "needs_confirmation" | string;
+  profile: string;
+  command: string;
+  message: string;
+  success: boolean;
+  targetTitle: string | null;
+  durationMs: number;
+  inputEvents: number;
+  confirmationToken: string | null;
+  expiresInMs: number | null;
+}
+
+interface OcmLaunchOutcome {
+  status: string;
+  projectDir: string;
+  program: string;
+  pid: number;
+  message: string;
+}
+
 type ExecutionMode = "preview" | "guide" | "background" | "drive";
 
 interface AccessibilityBounds {
@@ -238,6 +286,26 @@ const ocmCheckBtn = byId<HTMLButtonElement>("ocm-check-btn");
 const ocmArgsInput = byId<HTMLInputElement>("ocm-args");
 const ocmRunBtn = byId<HTMLButtonElement>("ocm-run-btn");
 const ocmOutput = byId<HTMLPreElement>("ocm-output");
+const onboardingBackdrop = byId<HTMLDivElement>("onboarding-backdrop");
+const onboardingSteps = byId<HTMLUListElement>("onboarding-steps");
+const onboardingCompleteBtn = byId<HTMLButtonElement>("onboarding-complete-btn");
+const onboardingDismissBtn = byId<HTMLButtonElement>("onboarding-dismiss-btn");
+const onboardingPrivacyLink = byId<HTMLAnchorElement>("onboarding-privacy-link");
+const appShell = document.querySelector<HTMLElement>(".shell");
+const mcpTag = byId<HTMLSpanElement>("mcp-tag");
+const mcpDot = byId<HTMLSpanElement>("mcp-dot");
+const mcpDetail = byId<HTMLSpanElement>("mcp-detail");
+const mcpStartBtn = byId<HTMLButtonElement>("mcp-start-btn");
+const mcpStopBtn = byId<HTMLButtonElement>("mcp-stop-btn");
+const mcpPresetBtn = byId<HTMLButtonElement>("mcp-preset-btn");
+const mcpPresetOutput = byId<HTMLPreElement>("mcp-preset-output");
+const ocmProfileSelect = byId<HTMLSelectElement>("ocm-profile-select");
+const ocmProfileTask = byId<HTMLInputElement>("ocm-profile-task");
+const ocmProfileRunBtn = byId<HTMLButtonElement>("ocm-profile-run-btn");
+const ocmAutomationOutput = byId<HTMLPreElement>("ocm-automation-output");
+const ocmProjectDir = byId<HTMLInputElement>("ocm-project-dir");
+const ocmProjectLaunchBtn = byId<HTMLButtonElement>("ocm-project-launch-btn");
+const ocmLaunchOutput = byId<HTMLPreElement>("ocm-launch-output");
 const featureGrid = byId<HTMLDivElement>("feature-grid");
 const toast = byId<HTMLDivElement>("toast");
 const captureBtn = byId<HTMLButtonElement>("capture-btn");
@@ -277,12 +345,31 @@ let planExecuting = false;
 let currentPlan: CurrentPlan | null = null;
 let execArmTimer: number | undefined;
 let armedExecButton: HTMLButtonElement | null = null;
+let armedExecToken: string | null = null;
 let executionMode: ExecutionMode = "preview";
 let planCycleAvailable = false;
 let lastPlanGoal = "";
 let privacyState: PrivacyStatus = { privateMode: false, excludedProcesses: [] };
 let autoReplanEnabled = false;
 let autoReplanTimer: number | undefined;
+let onboardingBusy = false;
+let onboardingDismissedForSession = false;
+let onboardingPreviousFocus: HTMLElement | null = null;
+let mcpBusy = false;
+let mcpLoaded = false;
+let mcpStatusGeneration = 0;
+let mcpState: McpServerStatus = {
+  running: false,
+  port: null,
+  url: null,
+  tokenConfigured: false,
+  detail: "Verificando servidor MCP...",
+};
+let ocmProfileBusy = false;
+let ocmProfileArmed = false;
+let ocmProfileApprovalToken: string | null = null;
+let ocmProfileArmTimer: number | undefined;
+let ocmLaunchBusy = false;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -311,6 +398,9 @@ function mockAppInfo(): AppInfo {
       { id: "ocm", label: "Ponte opencode-master", status: "ready", detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm." },
       { id: "capture", label: "Captura WGC/D3D11 + loop change-gated", status: "ready", detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória." },
       { id: "input", label: "Execução aprovada: Drive SendInput + Background UIA", status: "ready", detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide destaca o passo num overlay click-through sem executar nada." },
+      { id: "hooks", label: "Hooks de baixo nível + parada global", status: "ready", detail: "Atalho global Ctrl+Alt+Q e hooks de entrada para interromper o agente com segurança." },
+      { id: "mcp", label: "Servidor MCP local", status: "ready", detail: "Servidor MCP em 127.0.0.1 com bearer token e ferramentas observe, screenshot, act, run_goal, status e stop." },
+      { id: "ocm-automation", label: "OCM Automação & perfis", status: "ready", detail: "Executa perfis /orchestrate e /plan na janela do OpenCode em modo Drive e abre projetos sem shell." },
       { id: "voice", label: "Voz WASAPI + STT", status: "planned", detail: "Fase 3: captura de áudio, transcrição parcial e barge-in." },
     ],
   };
@@ -372,6 +462,59 @@ function mockOcm(): OcmCheck {
     detail: "Modo navegador (sem Tauri): o CLI ocm só é verificado dentro do app desktop.",
     versionLine: null,
     exitCode: null,
+  };
+}
+
+function mockOnboardingStatus(): OnboardingStatus {
+  return {
+    completed: true,
+    apiKeyPresent: false,
+    apiKeySource: "missing",
+    executionMode: "preview",
+    previewOnly: true,
+    globalHotkey: "Ctrl+Alt+Q",
+    hooksReady: false,
+    hooksDetail: "Modo navegador (sem Tauri): hooks de baixo nível só existem no app desktop.",
+  };
+}
+
+function mockMcpStatus(): McpServerStatus {
+  return {
+    running: false,
+    port: null,
+    url: null,
+    tokenConfigured: false,
+    detail: "Modo navegador (sem Tauri): o servidor MCP local só funciona dentro do app desktop.",
+  };
+}
+
+function mockOcmAutomationOutcome(
+  profile: string,
+  task: string | null,
+): OcmAutomationOutcome {
+  return {
+    status: "unsupported",
+    profile,
+    command: task ? `/${profile} ${task}` : `/${profile}`,
+    message:
+      "Modo navegador (sem Tauri): perfis OCM só são digitados na janela do OpenCode dentro do app desktop em modo Drive.",
+    success: false,
+    targetTitle: null,
+    durationMs: 0,
+    inputEvents: 0,
+    confirmationToken: null,
+    expiresInMs: null,
+  };
+}
+
+function mockOcmLaunchOutcome(projectDir: string): OcmLaunchOutcome {
+  return {
+    status: "unsupported",
+    projectDir,
+    program: "",
+    pid: 0,
+    message:
+      "Modo navegador (sem Tauri): abrir projeto no OpenCode só funciona dentro do app desktop.",
   };
 }
 
@@ -565,6 +708,9 @@ async function togglePrivateMode(): Promise<void> {
     });
     privacyState = status;
     if (status.privateMode) {
+      disarmOcmApproval();
+      disarmProfileApproval();
+      disarmExecButtons();
       document
         .querySelectorAll(".plan-step.guided")
         .forEach((item) => item.classList.remove("guided"));
@@ -665,6 +811,7 @@ function applySecretStatus(status: SecretStatus): void {
     appInfo.apiKeySource = status.apiKeySource;
   }
   renderSecretState();
+  void refreshOnboardingStatusIfVisible();
   secretOutput.hidden = false;
   secretOutput.classList.remove("error");
   secretOutput.textContent = status.detail;
@@ -760,7 +907,7 @@ function renderAppInfo(info: AppInfo): void {
   featureGrid.innerHTML = info.features
     .map(
       (feature) => `
-        <div class="feature" data-status="${feature.status}">
+        <div class="feature" data-status="${escapeHtml(feature.status)}">
           <span class="feature-dot" aria-hidden="true"></span>
           <div>
             <strong>${escapeHtml(feature.label)}</strong>
@@ -851,6 +998,8 @@ async function setExecutionMode(mode: ExecutionMode): Promise<void> {
     const parsed = normalizeExecutionMode(applied, applied === "preview");
     applyExecutionMode(parsed);
     disarmOcmApproval();
+    disarmProfileApproval();
+    void refreshOnboardingStatusIfVisible();
     showToast(
       parsed === "preview"
         ? "Preview ativado: nada será executado no desktop."
@@ -974,6 +1123,437 @@ async function checkOcm(): Promise<void> {
     ocmDetail.textContent = `Falha ao chamar o CLI ocm: ${String(error)}`;
   } finally {
     ocmCheckBtn.disabled = false;
+  }
+}
+
+/* ---------- Onboarding ---------- */
+
+function appendOnboardingStep(
+  container: HTMLElement,
+  state: "ready" | "warn",
+  label: string,
+  detail: string,
+): void {
+  const item = document.createElement("li");
+  item.className = `onboarding-step ${state}`;
+  const dot = document.createElement("span");
+  dot.className = "onboarding-step-dot";
+  dot.setAttribute("aria-hidden", "true");
+  const body = document.createElement("div");
+  body.className = "onboarding-step-body";
+  const title = document.createElement("strong");
+  title.textContent = label;
+  const text = document.createElement("span");
+  text.textContent = detail;
+  body.append(title, text);
+  item.append(dot, body);
+  container.appendChild(item);
+}
+
+function renderOnboardingChecklist(status: OnboardingStatus): void {
+  onboardingSteps.innerHTML = "";
+  const mode = normalizeExecutionMode(status.executionMode, status.previewOnly);
+  const modeLabel =
+    mode === "preview"
+      ? "Preview"
+      : mode === "guide"
+        ? "Guide"
+        : mode === "background"
+          ? "Background"
+          : "Drive";
+  const modeDetail =
+    mode === "preview"
+      ? "Preview é o padrão: nada é executado sem aprovação explícita."
+      : mode === "guide"
+        ? "Guide destaca passos no overlay sem executar nada."
+        : mode === "background"
+          ? "Background usa UI Automation sem mover o mouse; cada passo exige aprovação."
+          : "Drive executa input real somente com aprovação explícita por passo.";
+  appendOnboardingStep(
+    onboardingSteps,
+    mode === "preview" || mode === "guide" ? "ready" : "warn",
+    `Modo de execução: ${modeLabel}`,
+    modeDetail,
+  );
+
+  const keyPresent = status.apiKeyPresent;
+  const keySource = status.apiKeySource;
+  appendOnboardingStep(
+    onboardingSteps,
+    keyPresent ? "ready" : "warn",
+    keyPresent ? "Chave DeepSeek configurada" : "Chave DeepSeek ausente",
+    keyPresent
+      ? keySource === "env"
+        ? "Detectada em DEEPSEEK_API_KEY (ambiente)."
+        : "Salva no cofre do Windows Credential Manager."
+      : "Defina DEEPSEEK_API_KEY ou configure no cartão Modelo & Provider.",
+  );
+
+  const hotkeyReady =
+    status.globalHotkey === "Ctrl+Alt+Q" ||
+    (status.globalHotkey ?? "").trim() === "Ctrl+Alt+Q";
+  const hotkeyText = hotkeyReady ? status.globalHotkey : "Atalho global não registrado";
+  const hooksText = status.hooksReady
+    ? "hooks ativos"
+    : status.hooksDetail || "hooks de baixo nível indisponíveis";
+  appendOnboardingStep(
+    onboardingSteps,
+    hotkeyReady && status.hooksReady ? "ready" : "warn",
+    "Parada global e hooks de entrada",
+    `${hotkeyText} · ${hooksText}`,
+  );
+}
+
+function showOnboarding(): void {
+  if (onboardingBackdrop.hidden) {
+    const active = document.activeElement;
+    onboardingPreviousFocus = active instanceof HTMLElement ? active : null;
+    appShell?.setAttribute("inert", "");
+  }
+  onboardingBackdrop.hidden = false;
+  onboardingCompleteBtn.focus();
+}
+
+function hideOnboarding(): void {
+  const wasVisible = !onboardingBackdrop.hidden;
+  onboardingBackdrop.hidden = true;
+  appShell?.removeAttribute("inert");
+  if (!wasVisible) return;
+  const target = onboardingPreviousFocus;
+  onboardingPreviousFocus = null;
+  if (target && target.isConnected) {
+    target.focus();
+  } else {
+    promptInput.focus();
+  }
+}
+
+function applyOnboardingStatus(status: OnboardingStatus): void {
+  renderOnboardingChecklist(status);
+  if (status.completed || onboardingDismissedForSession) {
+    hideOnboarding();
+  } else {
+    showOnboarding();
+  }
+}
+
+async function loadOnboardingStatus(): Promise<void> {
+  try {
+    const status = isTauri
+      ? await invoke<OnboardingStatus>("get_onboarding_status")
+      : mockOnboardingStatus();
+    applyOnboardingStatus(status);
+  } catch (error) {
+    showToast(`Não foi possível ler a configuração inicial: ${String(error)}`);
+  }
+}
+
+async function refreshOnboardingStatusIfVisible(): Promise<void> {
+  if (!isTauri || onboardingBackdrop.hidden) return;
+  try {
+    const status = await invoke<OnboardingStatus>("get_onboarding_status");
+    if (status.completed) {
+      hideOnboarding();
+      return;
+    }
+    renderOnboardingChecklist(status);
+  } catch {
+    // Mantém o checklist atual se a atualização falhar.
+  }
+}
+
+function dismissOnboardingForSession(): void {
+  onboardingDismissedForSession = true;
+  hideOnboarding();
+}
+
+async function completeOnboarding(): Promise<void> {
+  if (onboardingBusy) return;
+  onboardingBusy = true;
+  onboardingCompleteBtn.disabled = true;
+  onboardingDismissBtn.disabled = true;
+  const originalLabel = onboardingCompleteBtn.textContent ?? "Concluir configuração";
+  onboardingCompleteBtn.textContent = "Salvando...";
+  try {
+    const status = isTauri
+      ? await invoke<OnboardingStatus>("set_onboarding_completed", { completed: true })
+      : mockOnboardingStatus();
+    renderOnboardingChecklist(status);
+    onboardingDismissedForSession = false;
+    hideOnboarding();
+    showToast("Configuração inicial concluída. Bom uso do MultiDive AI!");
+  } catch (error) {
+    showToast(`Não foi possível concluir a configuração: ${String(error)}`);
+  } finally {
+    onboardingBusy = false;
+    onboardingCompleteBtn.disabled = false;
+    onboardingDismissBtn.disabled = false;
+    onboardingCompleteBtn.textContent = originalLabel;
+    if (!onboardingBackdrop.hidden) {
+      onboardingCompleteBtn.focus();
+    }
+  }
+}
+
+/* ---------- OCM Automação & MCP ---------- */
+
+function refreshMcpButtons(): void {
+  const running = mcpState.running;
+  mcpStartBtn.disabled = mcpBusy || !mcpLoaded || running;
+  mcpStopBtn.disabled = mcpBusy || !mcpLoaded || !running;
+  mcpPresetBtn.disabled = mcpBusy || !mcpLoaded || !running;
+}
+
+function applyMcpStatus(status: McpServerStatus): void {
+  mcpState = status;
+  mcpLoaded = true;
+  mcpTag.textContent = status.running ? "Ativo" : "Desligado";
+  mcpTag.className = `tag ${status.running ? "ok" : "muted"}`;
+  mcpDot.className = `status-dot ${status.running ? "" : "neutral"}`;
+  const parts: string[] = [];
+  if (status.detail) parts.push(status.detail);
+  if (status.running) {
+    if (status.url) parts.push(`URL local: ${status.url}`);
+    parts.push(status.tokenConfigured ? "token local configurado" : "token local ausente");
+  }
+  mcpDetail.textContent = parts.join(" · ") || "Servidor MCP local desligado.";
+  refreshMcpButtons();
+  if (!status.running) {
+    mcpPresetOutput.hidden = true;
+    mcpPresetOutput.textContent = "";
+  }
+}
+
+async function loadMcpStatus(): Promise<void> {
+  if (!isTauri) {
+    applyMcpStatus(mockMcpStatus());
+    return;
+  }
+  const generation = mcpStatusGeneration;
+  try {
+    const status = await invoke<McpServerStatus>("get_mcp_server_status");
+    if (generation !== mcpStatusGeneration) return;
+    applyMcpStatus(status);
+  } catch (error) {
+    if (generation !== mcpStatusGeneration) return;
+    applyMcpStatus({
+      running: false,
+      port: null,
+      url: null,
+      tokenConfigured: false,
+      detail: `Falha ao ler o status do servidor MCP: ${String(error)}`,
+    });
+    showToast(`Não foi possível ler o status do servidor MCP: ${String(error)}`);
+  }
+}
+
+async function controlMcpServer(action: "start" | "stop"): Promise<void> {
+  if (mcpBusy) return;
+  if (!isTauri) {
+    applyMcpStatus(mockMcpStatus());
+    showToast("O servidor MCP local só funciona dentro do app Tauri no Windows.");
+    return;
+  }
+  if (!mcpLoaded) return;
+  mcpBusy = true;
+  mcpStatusGeneration += 1;
+  refreshMcpButtons();
+  const command = action === "start" ? "start_mcp_server" : "stop_mcp_server";
+  try {
+    const status = await invoke<McpServerStatus>(command);
+    applyMcpStatus(status);
+    if (action === "start") {
+      showToast(
+        status.running
+          ? `Servidor MCP local iniciado em ${status.url ?? `porta ${status.port ?? "?"}`}.`
+          : status.detail || "Servidor MCP local não iniciou.",
+      );
+    } else {
+      showToast(status.running ? "Servidor MCP local ainda ativo." : "Servidor MCP local parado.");
+    }
+  } catch (error) {
+    const message = `Falha ao ${action === "start" ? "iniciar" : "parar"} o servidor MCP: ${String(error)}`;
+    applyMcpStatus({ ...mcpState, detail: message });
+    showToast(message);
+  } finally {
+    mcpBusy = false;
+    refreshMcpButtons();
+  }
+}
+
+async function generateOcmPreset(): Promise<void> {
+  if (mcpBusy) return;
+  if (!isTauri) {
+    showToast("O preset OCM do servidor MCP só está disponível no app Tauri no Windows.");
+    return;
+  }
+  if (!mcpLoaded) return;
+  mcpBusy = true;
+  mcpStatusGeneration += 1;
+  refreshMcpButtons();
+  try {
+    const preset = await invoke<OcmMcpPresetView>("get_ocm_mcp_preset");
+    const warning =
+      "AVISO: o JSON abaixo contém o token bearer local do servidor MCP (127.0.0.1). Não compartilhe nem cole em repositórios.";
+    const header = [`Servidor: ${preset.serverName} · ${preset.url}`];
+    if (preset.detail) header.push(preset.detail);
+    mcpPresetOutput.classList.remove("error");
+    mcpPresetOutput.textContent = `${warning}\n${header.join(" · ")}\n\n${preset.configJson}`;
+    mcpPresetOutput.hidden = false;
+    showToast("Preset OCM gerado (com token local — exibido apenas no cartão).");
+  } catch (error) {
+    showToast(`Falha ao gerar preset OCM: ${String(error)}`);
+  } finally {
+    mcpBusy = false;
+    refreshMcpButtons();
+  }
+}
+
+/* ---------- OCM perfis / abertura de projeto ---------- */
+
+const OCM_PROFILE_BUTTON_LABEL = "Executar perfil no OpenCode (Drive)";
+const OCM_PROFILE_ARMED_LABEL = "Confirmar perfil OCM";
+
+function disarmProfileApproval(resetText = true): void {
+  window.clearTimeout(ocmProfileArmTimer);
+  ocmProfileArmTimer = undefined;
+  ocmProfileArmed = false;
+  ocmProfileApprovalToken = null;
+  ocmProfileRunBtn.classList.remove("arm");
+  if (resetText) {
+    ocmProfileRunBtn.textContent = OCM_PROFILE_BUTTON_LABEL;
+  }
+}
+
+function renderOcmAutomationOutput(message: string, isError: boolean): void {
+  ocmAutomationOutput.hidden = false;
+  ocmAutomationOutput.classList.toggle("error", isError);
+  ocmAutomationOutput.textContent = message;
+}
+
+function setOcmProfileBusy(busy: boolean): void {
+  ocmProfileBusy = busy;
+  ocmProfileSelect.disabled = busy;
+  ocmProfileTask.disabled = busy;
+  ocmProfileRunBtn.disabled = busy;
+}
+
+async function runOcmProfile(): Promise<void> {
+  if (ocmProfileBusy) return;
+  const profile = ocmProfileSelect.value;
+  const taskRaw = ocmProfileTask.value.trim();
+  const task = taskRaw.length > 0 ? taskRaw : null;
+  const confirmRisk = ocmProfileArmed;
+  const confirmationToken = ocmProfileApprovalToken;
+  window.clearTimeout(ocmProfileArmTimer);
+  ocmProfileArmTimer = undefined;
+  setOcmProfileBusy(true);
+  ocmProfileRunBtn.textContent = confirmRisk ? "Confirmando..." : "Executando...";
+  try {
+    const outcome = isTauri
+      ? await invoke<OcmAutomationOutcome>("run_ocm_window_profile", {
+          profile,
+          task,
+          confirmRisk,
+          confirmationToken,
+        })
+      : mockOcmAutomationOutcome(profile, task);
+    if (outcome.status === "needs_confirmation") {
+      ocmProfileArmed = true;
+      ocmProfileApprovalToken = outcome.confirmationToken ?? null;
+      ocmProfileRunBtn.classList.add("arm");
+      ocmProfileRunBtn.textContent = OCM_PROFILE_ARMED_LABEL;
+      const ttl = outcome.expiresInMs ?? 5000;
+      window.clearTimeout(ocmProfileArmTimer);
+      ocmProfileArmTimer = window.setTimeout(() => {
+        disarmProfileApproval();
+        renderOcmAutomationOutput(
+          "Confirmação do perfil OCM expirada. Clique em Executar perfil no OpenCode (Drive) para gerar uma nova confirmação.",
+          true,
+        );
+      }, ttl);
+      renderOcmAutomationOutput(outcome.message, false);
+      showToast(outcome.message);
+      return;
+    }
+    if (outcome.status === "executed") {
+      disarmProfileApproval();
+      const lines = [`$ opencode ${outcome.command}`, outcome.message];
+      if (outcome.targetTitle) lines.push(`alvo: ${outcome.targetTitle}`);
+      lines.push(`${outcome.durationMs} ms · ${outcome.inputEvents} evento(s) de input`);
+      renderOcmAutomationOutput(lines.join("\n"), !outcome.success);
+      showToast(outcome.message);
+      return;
+    }
+    disarmProfileApproval();
+    const message = outcome.message || `Status do perfil OCM: ${outcome.status}`;
+    renderOcmAutomationOutput(message, true);
+    showToast(message);
+  } catch (error) {
+    disarmProfileApproval();
+    const message = `Falha ao executar perfil OCM: ${String(error)}`;
+    renderOcmAutomationOutput(message, true);
+    showToast(message);
+  } finally {
+    setOcmProfileBusy(false);
+    if (
+      ocmProfileRunBtn.textContent === "Executando..." ||
+      ocmProfileRunBtn.textContent === "Confirmando..."
+    ) {
+      ocmProfileRunBtn.textContent = ocmProfileArmed
+        ? OCM_PROFILE_ARMED_LABEL
+        : OCM_PROFILE_BUTTON_LABEL;
+    }
+  }
+}
+
+function renderOcmLaunchOutcome(outcome: OcmLaunchOutcome, isError: boolean): void {
+  ocmLaunchOutput.hidden = false;
+  ocmLaunchOutput.classList.toggle("error", isError);
+  const lines = [
+    outcome.message,
+    `projeto: ${outcome.projectDir}`,
+    `programa: ${outcome.program || "(desconhecido)"} · PID ${outcome.pid} · status: ${outcome.status}`,
+  ].filter(Boolean);
+  ocmLaunchOutput.textContent = lines.join("\n");
+}
+
+async function launchOcmProject(): Promise<void> {
+  if (ocmLaunchBusy) return;
+  const projectDir = ocmProjectDir.value.trim();
+  if (!projectDir) {
+    showToast("Informe o caminho absoluto do projeto (ex.: C:\\projetos\\meu-app).");
+    ocmProjectDir.focus();
+    return;
+  }
+  ocmLaunchBusy = true;
+  ocmProjectDir.disabled = true;
+  ocmProjectLaunchBtn.disabled = true;
+  const originalLabel = ocmProjectLaunchBtn.textContent ?? "Abrir no OpenCode";
+  ocmProjectLaunchBtn.textContent = "Abrindo...";
+  try {
+    const outcome = isTauri
+      ? await invoke<OcmLaunchOutcome>("launch_ocm_project", { projectDir })
+      : mockOcmLaunchOutcome(projectDir);
+    const ok = outcome.pid > 0;
+    renderOcmLaunchOutcome(outcome, !ok);
+    showToast(
+      ok
+        ? outcome.message ||
+            `OpenCode aberto para ${truncateText(outcome.projectDir, 80)} (${outcome.program}, PID ${outcome.pid}).`
+        : outcome.message,
+    );
+  } catch (error) {
+    const message = `Falha ao abrir projeto no OpenCode: ${String(error)}`;
+    ocmLaunchOutput.hidden = false;
+    ocmLaunchOutput.classList.add("error");
+    ocmLaunchOutput.textContent = message;
+    showToast(message);
+  } finally {
+    ocmLaunchBusy = false;
+    ocmProjectDir.disabled = false;
+    ocmProjectLaunchBtn.disabled = false;
+    ocmProjectLaunchBtn.textContent = originalLabel;
   }
 }
 
@@ -1166,6 +1746,10 @@ async function setupGlobalStopEvents(): Promise<void> {
   try {
     await listen<GlobalStopPayload>("app://global-stop", (event) => {
       const payload = event.payload;
+      disarmOcmApproval();
+      disarmProfileApproval();
+      disarmExecButtons();
+      refreshExecUi();
       document
         .querySelectorAll(".plan-step.guided")
         .forEach((item) => item.classList.remove("guided"));
@@ -1348,10 +1932,10 @@ function describePlanStep(step: PlanStepEvent): string {
 function disarmExecButtons(resetText = true): void {
   window.clearTimeout(execArmTimer);
   execArmTimer = undefined;
+  armedExecToken = null;
   if (armedExecButton) {
     armedExecButton.classList.remove("arm");
     armedExecButton.dataset.armed = "false";
-    delete armedExecButton.dataset.confirmationToken;
     if (resetText && armedExecButton.dataset.executed !== "true") {
       armedExecButton.textContent = "Executar";
     }
@@ -1634,9 +2218,7 @@ async function executePlanStepClick(
   if (button.dataset.executed === "true") return;
   const plan = currentPlan;
   const confirmRisk = button.dataset.armed === "true";
-  const confirmationToken = confirmRisk
-    ? button.dataset.confirmationToken ?? null
-    : null;
+  const confirmationToken = confirmRisk ? armedExecToken : null;
   // Starting any execution disarms every pending step so only one approval
   // can be pending at a time; the clicked button's state was captured above.
   disarmExecButtons(true);
@@ -1658,8 +2240,8 @@ async function executePlanStepClick(
       refreshExecUi();
       disarmExecButtons();
       armedExecButton = button;
+      armedExecToken = outcome.confirmationToken ?? null;
       button.dataset.armed = "true";
-      button.dataset.confirmationToken = outcome.confirmationToken ?? "";
       button.classList.add("arm");
       button.textContent =
         step.risk === "destructive"
@@ -2048,6 +2630,8 @@ async function bootstrap(): Promise<void> {
   void checkOcm();
   void loadPrivacyState();
   void loadAppSettings();
+  void loadOnboardingStatus();
+  void loadMcpStatus();
   void setupGlobalStopEvents();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
@@ -2079,6 +2663,39 @@ ocmArgsInput.addEventListener("input", () => {
   if (ocmApprovalToken) {
     disarmOcmApproval();
     ocmOutput.hidden = true;
+  }
+});
+onboardingCompleteBtn.addEventListener("click", () => void completeOnboarding());
+onboardingDismissBtn.addEventListener("click", () => dismissOnboardingForSession());
+onboardingPrivacyLink.addEventListener("click", () => {
+  if (!onboardingBusy) {
+    dismissOnboardingForSession();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (onboardingBackdrop.hidden || onboardingBusy) return;
+  event.preventDefault();
+  dismissOnboardingForSession();
+});
+mcpStartBtn.addEventListener("click", () => void controlMcpServer("start"));
+mcpStopBtn.addEventListener("click", () => void controlMcpServer("stop"));
+mcpPresetBtn.addEventListener("click", () => void generateOcmPreset());
+ocmProfileSelect.addEventListener("change", () => disarmProfileApproval());
+ocmProfileTask.addEventListener("input", () => disarmProfileApproval());
+ocmProfileTask.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  event.preventDefault();
+  if (!ocmProfileRunBtn.disabled) {
+    void runOcmProfile();
+  }
+});
+ocmProfileRunBtn.addEventListener("click", () => void runOcmProfile());
+ocmProjectLaunchBtn.addEventListener("click", () => void launchOcmProject());
+ocmProjectDir.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void launchOcmProject();
   }
 });
 captureBtn.addEventListener("click", () => void captureScreen());

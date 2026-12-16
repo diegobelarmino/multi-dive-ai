@@ -66,9 +66,11 @@ code comments, commit messages, and technical docs are in English unless noted.
   the primary). `mda-session` prompt text reflects the target monitor.
 - **Settings persistence:** `PrivacyState` loads/saves `PersistedSettings` at
   `%APPDATA%\MultiDiveAI\settings.json` (or XDG/HOME fallback) containing only
-  `excluded_processes` (normalized/deduped; invalid entries dropped on load) and
-  `auto_replan`; private mode is intentionally not persisted. `set_excluded_apps` and
-  `set_auto_replan` persist; failures are surfaced as command errors.
+  `excluded_processes` (normalized/deduped; invalid entries dropped on load),
+  `auto_replan` and `onboarding_completed`; private mode is intentionally not persisted.
+  `set_excluded_apps`, `set_auto_replan` and `set_onboarding_completed` persist; failures
+  are surfaced as command errors (and `set_onboarding_completed` rolls back in-memory
+  state).
 - **Approved execution (`mda-win/src/input.rs`, `uia.rs` + Tauri):** `run_dry_run_plan`
   itself never injects input; execution is the separate `execute_plan_step` command and
   only works in executable modes (`ExecutionMode::{Preview,Guide,Background,Drive}`;
@@ -116,8 +118,68 @@ code comments, commit messages, and technical docs are in English unless noted.
   selection/annotation mapping, secret-key validation, cycle-history bounds/gating,
   exclusion normalization/matching, invalid target/action rejection before
   injection/COM, foreground observation never own process); do not add automated tests
-  that inject real SendInput, register real global hotkeys, write real OS credentials or
-  drive real UIA actions; actual Windows injection is validated manually only.
+  that inject real SendInput, register real global hotkeys, install real low-level
+  hooks, perform real desktop capture, write real OS credentials or drive real UIA
+  actions; actual Windows injection/capture is validated manually only.
+- **Local MCP server (`crates/mda-mcp` + Tauri):** transport/UI-agnostic JSON-RPC 2.0
+  core (`initialize` protocol `2025-06-18`, `ping`, `tools/list`, `tools/call`,
+  notifications) exposing `observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`.
+  `LoopbackHttpServer` serves `POST /mcp` on `127.0.0.1` only with
+  `Authorization: Bearer <token>` (constant-time compare, min 16 chars, token never
+  logged or returned in status), 1 MiB body / 8 KiB header caps, 5 s connection
+  deadline, max 8 workers (503 beyond), `Cache-Control: no-store` +
+  `X-Content-Type-Options: nosniff`, and no permissive CORS. `serve_stdio` is
+  library-only (not exposed as a Tauri command). `act` has no confirmation fields and
+  never self-confirms (sensitive/destructive returns `needs_confirmation`; only the UI
+  confirms) and strips any nonce; `run_goal` is dry-run only; `screenshot` respects
+  private mode/excluded foreground and stays in memory. Start/stop/status/preset
+  commands are main-window only; the token is generated per start and omitted from
+  status responses.
+- **Input hooks (`mda-win/src/hooks.rs`):** observe-only `WH_KEYBOARD_LL`/
+  `WH_MOUSE_LL` on a dedicated message-loop thread, always calls `CallNextHookEx`,
+  ignores injected events (including lower-integrity flags), uses pure
+  `DoubleEscapeTracker` (600 ms, ignores auto-repeat, requires key-up), dispatches the
+  callback to a bounded worker under `catch_unwind`, serializes registration and
+  teardown with a mutex, and exposes the global takeover flag checked by Drive and
+  Background (`takeover_requested`). Registration failure is non-fatal and surfaced in
+  `AppInfo`/onboarding (`hooksReady`/`hooksDetail`); the `Ctrl+Alt+Q`/Esc polling path
+  remains.
+- **Cursor positioning and action sequences (`mda-win/src/input.rs`):** cursor
+  placement uses `SendInput` `MOVE|ABSOLUTE|VIRTUALDESK` (not `SetCursorPos`) so
+  injected events are flagged and never trip the takeover hook;
+  `execute_action_sequence` validates every action before activation, clears the
+  takeover flag once per approved execution, and checks abort/foreground between
+  actions.
+- **Pipeline latency stats (`mda-win/src/pipeline.rs`):** `LatencyWindow`/
+  `LatencySummary` (capacity 64 in the capture loop) feed
+  `StreamStats.recent_capture_ms`, `recent_encode_ms`, `recent_tick_ms` and
+  `recent_emit_interval_ms` (serde default). Deterministic fixtures live in
+  `crates/mda-win/tests/pipeline_fixture.rs` (synthetic buffers, no real capture);
+  real WGC/GDI capture remains manual.
+- **Onboarding:** `get_onboarding_status` and `set_onboarding_completed` (main window
+  only) persist `onboardingCompleted` next to `excluded_processes`/`auto_replan`
+  (private mode is never persisted); the first-run dialog can be dismissed for the
+  current session only, and this Windows build shows no OS capture/accessibility
+  prompt.
+- **OCM automation, preset and launcher (`mda-ocm` + Tauri):** profiles
+  `orchestrate`/`plan` build `/orchestrate`/`/plan` plus an optional bounded task
+  (≤1000 chars; rejects control, line/paragraph separator and `Cf`/bidi characters)
+  and type it plus Enter into the last external foreground target in **Drive** only;
+  both actions get a fresh `SafetyGate` evaluation, sensitive/destructive text
+  requires the backend two-step confirmation (single-use nonce, 5 s TTL, bound to
+  exact command/profile/target snapshot), takeover is checked between type and Enter,
+  and it is refused in Preview/Guide/Background/private mode. `launch_ocm_project`
+  spawns `MDA_OPENCODE_BIN` or `opencode` without a shell in a validated canonical
+  absolute local directory (main window only; rejects UNC/device paths and private
+  mode). `get_ocm_mcp_preset` returns config JSON for server `multidive` with
+  `Authorization: Bearer <token>` plus a structurally redacted version; the UI shows
+  the full token only after an explicit click with a warning. Helpers:
+  `validate_mcp_loopback_url`, `validate_mcp_token`, `redact_ocm_mcp_config_json`.
+- **Supply chain and threat model:** `deny.toml` configures cargo-deny
+  (advisories, licenses, bans, sources) and `docs/THREAT-MODEL.md` records assets,
+  trust boundaries, mitigations and residual risks. `cargo deny check` and
+  `cargo audit` have not been run yet and are not wired to CI — do not claim they
+  passed until actually executed.
 
 ## Layout
 
@@ -134,21 +196,30 @@ code comments, commit messages, and technical docs are in English unless noted.
   `PlannerTransport` trait (`flush_trailing`) and `run_dry_run`/`run_dry_run_messages`
   dry-run orchestrator (parser + safety classification, bounded steps/stream; never
   injects input)
-- `crates/mda-ocm` — allow-listed, redacted bridge to the opencode-master `ocm` CLI
+- `crates/mda-ocm` — allow-listed, redacted bridge to the opencode-master `ocm` CLI,
+  plus OCM automation profile, MCP preset and project-directory validation helpers
+- `crates/mda-mcp` — transport/UI-agnostic MCP JSON-RPC 2.0 core (`McpHandler`,
+  `AgentBackend`, tool schemas), authenticated loopback `LoopbackHttpServer`
+  (`POST /mcp` on `127.0.0.1`) and library-only `serve_stdio`
 - `crates/mda-platform` — portable traits for capture, input, accessibility, audio, overlay,
   secret storage and process integration
 - `crates/mda-win` — Windows perception and input backend: WGC + D3D11 staging, GDI
   fallback, persistent change-gated capture loop (`run_capture_stream`), BGRA→JPEG
   downscale, luma-thumbnail change gate and latest-frame-wins ring buffer (pure pipeline
   logic stays platform-independent and unit-tested); `input.rs` provides
-  `ExternalTarget`/`external_foreground_target` and the approved SendInput executor
-  `execute_action` (target activation, foreground/point guards, double-Esc + takeover
-  abort; pure validation/mapping tests only); `uia.rs` provides bounded UI Automation
-  snapshots (`snapshot_target`, `examples/uia_probe.rs`) and the Background-mode executor
-  `execute_action_background` (control patterns only, no input injection); `secret.rs`
-  implements `WindowsSecretStore` over Windows Credential Manager; `hotkey.rs` registers
-  the global stop hotkey via `RegisterHotKey` with a dedicated message-loop thread
-- `docs/` — architecture, clean-room record and roadmap (PT + EN where applicable)
+  `ExternalTarget`/`external_foreground_target` and the approved SendInput executors
+  `execute_action`/`execute_action_sequence` (absolute SendInput cursor placement, target
+  activation, foreground/point guards, double-Esc + takeover abort; pure
+  validation/mapping tests only); `uia.rs` provides bounded UI Automation snapshots
+  (`snapshot_target`, `examples/uia_probe.rs`) and the Background-mode executor
+  `execute_action_background` (control patterns only, no input injection); `hooks.rs`
+  installs observe-only low-level keyboard/mouse hooks with a pure `DoubleEscapeTracker`
+  and global takeover flag; `secret.rs` implements `WindowsSecretStore` over Windows
+  Credential Manager; `hotkey.rs` registers the global stop hotkey via `RegisterHotKey`
+  with a dedicated message-loop thread; `pipeline.rs` holds pure frame-pipeline and
+  `LatencyWindow`/`LatencySummary` logic (`tests/pipeline_fixture.rs`)
+- `docs/` — architecture, clean-room record, roadmap and threat model (PT + EN where
+  applicable); root `deny.toml` configures cargo-deny (not yet run/wired to CI)
 
 ## opencode-master usage
 

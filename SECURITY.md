@@ -27,4 +27,11 @@ disclosure after a fix is available.
   written to the repository or logs; CLI output is redacted.
 - Frames stay in memory only; screenshots are opt-in and never cached or persisted.
 
+See `docs/THREAT-MODEL.md` for the assets, trust boundaries, threat
+mitigations, residual risks and manual verification checklist. Dependency and
+supply-chain checks are configured in `deny.toml`; when the tools are installed,
+run `cargo deny check` and `cargo audit` after dependency changes (these checks
+are not yet wired into CI and were not available in the environment where
+`deny.toml` was added).
+
 See `docs/ARCHITECTURE.md`, `AGENTS.md` and `docs/CLEAN-ROOM.md` for details.

@@ -269,6 +269,351 @@ impl OcmBridge {
     }
 }
 
+/// Supported OpenCode/OCM automation profiles exposed by the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcmAutomationProfile {
+    Orchestrate,
+    Plan,
+}
+
+impl OcmAutomationProfile {
+    /// Parse a profile name, trimming and ASCII-lowercasing the input.
+    ///
+    /// Unknown profiles fail closed with a message listing the allowed values.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "orchestrate" => Ok(Self::Orchestrate),
+            "plan" => Ok(Self::Plan),
+            other => {
+                let preview: String = other.chars().take(40).collect();
+                Err(format!(
+                    "unsupported OCM automation profile `{preview}`; allowed profiles: orchestrate, plan"
+                ))
+            }
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Orchestrate => "orchestrate",
+            Self::Plan => "plan",
+        }
+    }
+
+    pub fn slash_command(self) -> &'static str {
+        match self {
+            Self::Orchestrate => "/orchestrate",
+            Self::Plan => "/plan",
+        }
+    }
+}
+
+/// Maximum accepted length (Unicode scalar values) of an automation task.
+pub const MAX_OCM_AUTOMATION_TASK_CHARS: usize = 1000;
+
+/// Characters that are unsafe to type into a terminal even though they are
+/// not C0/C1 controls: Unicode line/paragraph separators, invisible format
+/// characters (`Cf` category) and bidi overrides that could spoof or split
+/// the rendered task text.
+fn is_unsafe_task_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            // Line and paragraph separators.
+            '\u{2028}' | '\u{2029}'
+                // Unicode `Cf` (format) characters, explicit ranges.
+                | '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+/// Build the text to type/submit in a terminal for an OCM automation profile.
+///
+/// This is plain text only: no shell quoting or concatenation is performed.
+/// Control characters in the raw task (including `\r`, `\n`, `\t`, NUL) are
+/// rejected because a newline would submit the slash command early. Invisible
+/// format/bidi characters are rejected as well to prevent terminal text spoofing.
+pub fn build_ocm_slash_command(profile: &str, task: Option<&str>) -> Result<String, String> {
+    let profile = OcmAutomationProfile::parse(profile)?;
+    let slash = profile.slash_command();
+    let Some(task) = task else {
+        return Ok(slash.to_string());
+    };
+    if task.chars().any(is_unsafe_task_char) {
+        return Err(
+            "task must not contain control characters or invisible format/bidi characters"
+                .to_string(),
+        );
+    }
+    let trimmed = task.trim();
+    if trimmed.is_empty() {
+        return Ok(slash.to_string());
+    }
+    let len = trimmed.chars().count();
+    if len > MAX_OCM_AUTOMATION_TASK_CHARS {
+        return Err(format!(
+            "task is too long ({len} chars, max {MAX_OCM_AUTOMATION_TASK_CHARS})"
+        ));
+    }
+    Ok(format!("{slash} {trimmed}"))
+}
+
+/// Maximum accepted length (Unicode scalar values) of a project directory path.
+pub const MAX_PROJECT_DIR_CHARS: usize = 1024;
+
+/// Validate a raw project directory path without touching the filesystem.
+///
+/// Trims surrounding whitespace, rejects empty input, control characters,
+/// overlong input and relative paths. Returns the trimmed path string.
+pub fn validate_project_dir_raw(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("project directory must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("project directory must not be empty".to_string());
+    }
+    let len = trimmed.chars().count();
+    if len > MAX_PROJECT_DIR_CHARS {
+        return Err(format!(
+            "project directory is too long ({len} chars, max {MAX_PROJECT_DIR_CHARS})"
+        ));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(
+            "Use um caminho local absoluto de unidade, ex.: C:\\projetos\\app.".to_string(),
+        );
+    }
+    if !Path::new(trimmed).is_absolute() {
+        return Err("project directory must be an absolute path".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate and resolve an existing project directory to a canonical path.
+///
+/// The directory does not need to be a git repository.
+pub fn resolve_project_dir(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = validate_project_dir_raw(raw)?;
+    let path = Path::new(&trimmed);
+    if !path.is_dir() {
+        return Err("project directory does not exist or is not a directory".to_string());
+    }
+    std::fs::canonicalize(path).map_err(|err| format!("failed to resolve project directory: {err}"))
+}
+
+/// Server name used for the MultiDive MCP entry in OpenCode/OCM config.
+pub const OCM_MCP_SERVER_NAME: &str = "multidive";
+
+const OCM_MCP_REDACTED_AUTHORIZATION: &str = "Bearer ***";
+const MIN_OCM_MCP_TOKEN_CHARS: usize = 16;
+const MAX_OCM_MCP_TOKEN_CHARS: usize = 512;
+
+/// Generated OpenCode/OCM MCP preset for the MultiDive server.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OcmMcpPreset {
+    pub server_name: &'static str,
+    pub url: String,
+    /// Pretty-printed JSON containing the real bearer token (copy to clipboard only).
+    pub config_json: String,
+    /// Same JSON with the Authorization header replaced by `Bearer ***`.
+    pub redacted_config_json: String,
+}
+
+impl std::fmt::Debug for OcmMcpPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcmMcpPreset")
+            .field("server_name", &self.server_name)
+            .field("url", &self.url)
+            .field("config_json", &"<redacted>")
+            .field("redacted_config_json", &self.redacted_config_json)
+            .finish()
+    }
+}
+
+/// Validate a loopback MCP endpoint URL.
+///
+/// Accepts only `http://127.0.0.1:<port>/mcp`, `http://localhost:<port>/mcp`
+/// or `http://[::1]:<port>/mcp` with a lowercase scheme/host and a port in
+/// `1..=65535`. Returns the trimmed canonical URL. Error messages never echo
+/// the rejected input.
+pub fn validate_mcp_loopback_url(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("MCP URL must not contain control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("MCP URL must not contain whitespace".to_string());
+    }
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return Err(
+            "MCP URL must use http:// on a loopback host (127.0.0.1, localhost or [::1])"
+                .to_string(),
+        );
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return Err("MCP URL must end with the path /mcp".to_string());
+    };
+    if path != "mcp" {
+        return Err("MCP URL must use exactly the path /mcp".to_string());
+    }
+    if authority.contains('@') {
+        return Err("MCP URL must not contain userinfo".to_string());
+    }
+    if authority.contains('?') || authority.contains('#') || path.contains(['?', '#']) {
+        return Err("MCP URL must not contain a query or fragment".to_string());
+    }
+
+    let (host, port_raw) = if let Some(ipv6_rest) = authority.strip_prefix("[::1]") {
+        let Some(port_raw) = ipv6_rest.strip_prefix(':') else {
+            return Err("MCP URL must include a loopback port".to_string());
+        };
+        ("[::1]", port_raw)
+    } else if let Some((host, port_raw)) = authority.rsplit_once(':') {
+        if host != "localhost" && host != "127.0.0.1" {
+            return Err(
+                "MCP URL host must be loopback (127.0.0.1, localhost or [::1])".to_string(),
+            );
+        }
+        (host, port_raw)
+    } else {
+        return Err("MCP URL must include a loopback port".to_string());
+    };
+
+    if port_raw.is_empty() || !port_raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("MCP URL port must be a number in 1..=65535".to_string());
+    }
+    let port: u16 = port_raw
+        .parse()
+        .map_err(|_| "MCP URL port must be a number in 1..=65535".to_string())?;
+    if port == 0 {
+        return Err("MCP URL port must be a number in 1..=65535".to_string());
+    }
+
+    Ok(format!("http://{host}:{port}/mcp"))
+}
+
+fn is_mcp_token_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'~' | b'+' | b'/' | b'-' | b'=')
+}
+
+/// Validate a bearer token intended for the MCP `Authorization` header.
+///
+/// Length must be 16..=512 ASCII bytes from the header-safe set
+/// `[A-Za-z0-9._~+/=-]`. Leading/trailing whitespace is rejected rather than
+/// trimmed. Error messages never echo the token.
+pub fn validate_mcp_token(raw: &str) -> Result<String, String> {
+    let len = raw.len();
+    if !(MIN_OCM_MCP_TOKEN_CHARS..=MAX_OCM_MCP_TOKEN_CHARS).contains(&len) {
+        return Err(format!(
+            "MCP token length must be between {MIN_OCM_MCP_TOKEN_CHARS} and {MAX_OCM_MCP_TOKEN_CHARS} bytes"
+        ));
+    }
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("MCP token must not contain whitespace or control characters".to_string());
+    }
+    if !raw.bytes().all(is_mcp_token_char) {
+        return Err(
+            "MCP token may only contain ASCII letters, digits and . _ ~ + / - =".to_string(),
+        );
+    }
+    Ok(raw.to_string())
+}
+
+fn build_mcp_config_json(url: &str, authorization: &str) -> Result<String, String> {
+    let mut headers = serde_json::Map::new();
+    headers.insert(
+        "Authorization".to_string(),
+        serde_json::Value::String(authorization.to_string()),
+    );
+    let mut server = serde_json::Map::new();
+    server.insert(
+        "type".to_string(),
+        serde_json::Value::String("remote".to_string()),
+    );
+    server.insert(
+        "url".to_string(),
+        serde_json::Value::String(url.to_string()),
+    );
+    server.insert("headers".to_string(), serde_json::Value::Object(headers));
+    server.insert("enabled".to_string(), serde_json::Value::Bool(true));
+    let mut mcp = serde_json::Map::new();
+    mcp.insert(
+        OCM_MCP_SERVER_NAME.to_string(),
+        serde_json::Value::Object(server),
+    );
+    let mut root = serde_json::Map::new();
+    root.insert("mcp".to_string(), serde_json::Value::Object(mcp));
+    serde_json::to_string_pretty(&serde_json::Value::Object(root))
+        .map_err(|err| format!("failed to serialize MCP preset JSON: {err}"))
+}
+
+/// Build the OpenCode/OCM MCP preset for the MultiDive server.
+pub fn build_ocm_mcp_preset(url: &str, token: &str) -> Result<OcmMcpPreset, String> {
+    let url = validate_mcp_loopback_url(url)?;
+    let token = validate_mcp_token(token)?;
+    let config_json = build_mcp_config_json(&url, &format!("Bearer {token}"))?;
+    let redacted_config_json = build_mcp_config_json(&url, OCM_MCP_REDACTED_AUTHORIZATION)?;
+    Ok(OcmMcpPreset {
+        server_name: OCM_MCP_SERVER_NAME,
+        url,
+        config_json,
+        redacted_config_json,
+    })
+}
+
+/// Redact the MultiDive MCP `Authorization` header inside a preset JSON string.
+///
+/// Returns an error when the JSON is invalid or does not contain the expected
+/// `mcp.multidive.headers.Authorization` string.
+pub fn redact_ocm_mcp_config_json(config_json: &str) -> Result<String, String> {
+    let mut value: serde_json::Value = serde_json::from_str(config_json)
+        .map_err(|err| format!("invalid OCM MCP preset JSON: {err}"))?;
+    let root = value
+        .as_object_mut()
+        .ok_or("OCM MCP preset JSON must be an object")?;
+    let mcp = root
+        .get_mut("mcp")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("OCM MCP preset JSON is missing the `mcp` object")?;
+    let server = mcp
+        .get_mut(OCM_MCP_SERVER_NAME)
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("OCM MCP preset JSON is missing the `mcp.multidive` object")?;
+    let headers = server
+        .get_mut("headers")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("OCM MCP preset JSON is missing the `mcp.multidive.headers` object")?;
+    let authorization = headers
+        .get_mut("Authorization")
+        .ok_or("OCM MCP preset JSON is missing `mcp.multidive.headers.Authorization`")?;
+    if !authorization.is_string() {
+        return Err("OCM MCP preset `Authorization` header must be a string".to_string());
+    }
+    *authorization = serde_json::Value::String(OCM_MCP_REDACTED_AUTHORIZATION.to_string());
+    serde_json::to_string_pretty(&value)
+        .map_err(|err| format!("failed to serialize redacted MCP preset JSON: {err}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +741,339 @@ mod tests {
             bridge.build_command_with_approval(&args(&["rules", "add", "common"]), false),
             Err(OcmError::ApprovalRequired(_))
         ));
+    }
+
+    #[test]
+    fn parses_automation_profiles_and_rejects_unknown() {
+        assert_eq!(
+            OcmAutomationProfile::parse("orchestrate"),
+            Ok(OcmAutomationProfile::Orchestrate)
+        );
+        assert_eq!(
+            OcmAutomationProfile::parse(" Plan "),
+            Ok(OcmAutomationProfile::Plan)
+        );
+        assert_eq!(
+            OcmAutomationProfile::parse("ORCHESTRATE"),
+            Ok(OcmAutomationProfile::Orchestrate)
+        );
+        assert_eq!(OcmAutomationProfile::Plan.as_str(), "plan");
+        assert_eq!(OcmAutomationProfile::Orchestrate.as_str(), "orchestrate");
+        assert_eq!(
+            OcmAutomationProfile::Orchestrate.slash_command(),
+            "/orchestrate"
+        );
+        assert_eq!(OcmAutomationProfile::Plan.slash_command(), "/plan");
+
+        for bad in ["", "  ", "tdd", "orchestrate plan", "/plan"] {
+            let err = OcmAutomationProfile::parse(bad).expect_err("unknown profile must fail");
+            assert!(err.contains("orchestrate") && err.contains("plan"), "{err}");
+        }
+    }
+
+    #[test]
+    fn builds_slash_commands_without_rewriting_task_text() {
+        assert_eq!(
+            build_ocm_slash_command("orchestrate", Some("  fix the build  ")),
+            Ok("/orchestrate fix the build".to_string())
+        );
+        assert_eq!(
+            build_ocm_slash_command("plan", None),
+            Ok("/plan".to_string())
+        );
+        assert_eq!(
+            build_ocm_slash_command("plan", Some("   ")),
+            Ok("/plan".to_string())
+        );
+        // User text is preserved as-is (no shell quoting), including internal punctuation.
+        assert_eq!(
+            build_ocm_slash_command(" PLAN ", Some("add \"quoted\" $(echo x) && y")),
+            Ok("/plan add \"quoted\" $(echo x) && y".to_string())
+        );
+        assert!(build_ocm_slash_command("unknown", Some("task")).is_err());
+    }
+
+    #[test]
+    fn rejects_control_and_overlong_tasks() {
+        for task in [
+            "line1\nline2",
+            "line1\rline2",
+            "line1\tline2",
+            "task\u{0}with nul",
+            "\nleading newline",
+        ] {
+            let err = build_ocm_slash_command("plan", Some(task))
+                .expect_err("control char task must fail");
+            assert!(err.contains("control"), "{err}");
+        }
+        let max_task = "a".repeat(MAX_OCM_AUTOMATION_TASK_CHARS);
+        assert_eq!(
+            build_ocm_slash_command("plan", Some(&max_task)),
+            Ok(format!("/plan {max_task}"))
+        );
+        let overlong = "a".repeat(MAX_OCM_AUTOMATION_TASK_CHARS + 1);
+        let err =
+            build_ocm_slash_command("plan", Some(&overlong)).expect_err("overlong task must fail");
+        assert!(err.contains("too long"), "{err}");
+    }
+
+    #[test]
+    fn rejects_bidi_and_invisible_format_task_characters() {
+        for task in [
+            "spoof\u{202E}txt.exe",
+            "zero\u{200B}width",
+            "lrm\u{200E}mark",
+            "between\u{2060}joiner",
+            "bom\u{FEFF}prefix",
+            "soft\u{00AD}hyphen",
+            "line\u{2028}separator",
+            "paragraph\u{2029}separator",
+            "arabic\u{061C}letter mark",
+            "mongolian\u{180E}vowel separator",
+        ] {
+            let err = build_ocm_slash_command("plan", Some(task))
+                .expect_err("format/bidi task char must fail");
+            assert!(err.contains("control"), "{err}");
+        }
+        // Normal accented/typographic text stays accepted as-is.
+        assert_eq!(
+            build_ocm_slash_command("plan", Some("Ação correta — revisar código")),
+            Ok("/plan Ação correta — revisar código".to_string())
+        );
+    }
+
+    #[test]
+    fn validates_project_dir_raw() {
+        let base = std::env::temp_dir().to_string_lossy().to_string();
+        assert!(validate_project_dir_raw(&format!("  {base}  ")).is_ok());
+        let trimmed = validate_project_dir_raw(&format!("  {base}  ")).unwrap();
+        assert_eq!(trimmed, base);
+
+        for bad in ["", "   ", "relative/dir", "./relative", "dir"] {
+            assert!(
+                validate_project_dir_raw(bad).is_err(),
+                "expected relative/empty path to fail: {bad:?}"
+            );
+        }
+
+        let sep = std::path::MAIN_SEPARATOR;
+        let with_control = format!("{base}{sep}bad\nname");
+        assert!(validate_project_dir_raw(&with_control).is_err());
+        let overlong = format!("{base}{sep}{}", "a".repeat(MAX_PROJECT_DIR_CHARS));
+        assert!(validate_project_dir_raw(&overlong).is_err());
+
+        // UNC and device-style paths are rejected on every OS.
+        for unc in [r"\\server\share", r"//server/share", r"\\?\C:\x"] {
+            let err = validate_project_dir_raw(unc)
+                .expect_err(&format!("expected UNC/device path to fail: {unc}"));
+            assert!(err.contains("caminho local"), "{err}");
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            validate_project_dir_raw(r"C:\projetos\app"),
+            Ok(r"C:\projetos\app".to_string())
+        );
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "mda-ocm-test-{label}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn resolves_existing_project_dir_and_rejects_missing() {
+        let dir = unique_temp_dir("project");
+        std::fs::create_dir_all(&dir).expect("create unique temp dir");
+        let raw = dir.to_string_lossy().to_string();
+        let resolved = resolve_project_dir(&raw);
+        let resolved_is_dir = resolved.as_ref().map(|p| p.is_dir()).unwrap_or(false);
+        let _ = std::fs::remove_dir_all(&dir);
+        resolved.expect("existing directory must resolve");
+        assert!(resolved_is_dir);
+        assert!(!dir.exists(), "temp dir must be cleaned up");
+
+        let missing = unique_temp_dir("missing");
+        assert!(
+            resolve_project_dir(&missing.to_string_lossy()).is_err(),
+            "missing directory must fail"
+        );
+        // File instead of directory is also rejected.
+        let file_path = unique_temp_dir("file");
+        std::fs::write(&file_path, b"x").expect("create temp file");
+        let file_result = resolve_project_dir(&file_path.to_string_lossy());
+        let _ = std::fs::remove_file(&file_path);
+        assert!(
+            file_result.is_err(),
+            "file path must not resolve as directory"
+        );
+    }
+
+    #[test]
+    fn validates_loopback_mcp_urls() {
+        for (input, expected) in [
+            ("http://127.0.0.1:8765/mcp", "http://127.0.0.1:8765/mcp"),
+            (" http://localhost:8080/mcp ", "http://localhost:8080/mcp"),
+            ("http://[::1]:443/mcp", "http://[::1]:443/mcp"),
+            ("http://127.0.0.1:080/mcp", "http://127.0.0.1:80/mcp"),
+        ] {
+            assert_eq!(
+                validate_mcp_loopback_url(input),
+                Ok(expected.to_string()),
+                "input {input:?}"
+            );
+        }
+
+        for bad in [
+            "https://127.0.0.1:8765/mcp",
+            "http://example.com:8765/mcp",
+            "http://127.0.0.1.evil:8765/mcp",
+            "http://localhost.evil:8765/mcp",
+            "http://0.0.0.0:8765/mcp",
+            "http://127.0.0.1/mcp",
+            "http://127.0.0.1:0/mcp",
+            "http://127.0.0.1:65536/mcp",
+            "http://127.0.0.1:abc/mcp",
+            "http://127.0.0.1:+80/mcp",
+            "http://LOCALHOST:8765/mcp",
+            "http://user:pass@127.0.0.1:8765/mcp",
+            "http://127.0.0.1:8765/mcp?token=supersecretvalue",
+            "http://127.0.0.1:8765/mcp#frag",
+            "http://127.0.0.1:8765/mcp/",
+            "http://127.0.0.1:8765/mcp/extra",
+            "http://127.0.0.1:8765/../mcp",
+            "http://127.0.0.1:8765/other",
+            "http://127.0.0.1:8765",
+            "http://127.0.0.1:8765/ mcp",
+            "http://127.0.0.1 :8765/mcp",
+            "http://local host:8765/mcp",
+            "http://127.0.0.1:8765/mcp\n",
+            "http://127.0.0.1\t:8765/mcp",
+            "http://[::2]:8765/mcp",
+        ] {
+            let err = validate_mcp_loopback_url(bad)
+                .expect_err(&format!("expected URL to be rejected: {bad:?}"));
+            assert!(
+                !err.contains("supersecretvalue"),
+                "error must not leak URL content: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_mcp_tokens() {
+        let valid = "tok_abcdef1234567890-_.~+/=";
+        assert_eq!(validate_mcp_token(valid), Ok(valid.to_string()));
+        assert_eq!(validate_mcp_token(&"a".repeat(16)), Ok("a".repeat(16)));
+        assert_eq!(validate_mcp_token(&"a".repeat(512)), Ok("a".repeat(512)));
+
+        for bad in [
+            "".to_string(),
+            "short".to_string(),
+            "a".repeat(15),
+            "a".repeat(513),
+            format!(" {valid}"),
+            format!("{valid} "),
+            "abcdefghijklmnop qrstuvwxyz".to_string(),
+            "abcdefghijklmnop\"qrstuvwx".to_string(),
+            "abcdefghijklmnop'qrstuvwx".to_string(),
+            "abcdefghijklmnop\nqrstuvwx".to_string(),
+            "abcdefghijklmnop\tqrstuvwx".to_string(),
+            "abcdefghijklmnop\u{0}qrstuvwx".to_string(),
+            "abcdefghijklmnop:qrstuvwx".to_string(),
+            "abcdefghijklmnopéqrstuvwx".to_string(),
+        ] {
+            let err = validate_mcp_token(&bad)
+                .expect_err(&format!("expected token to be rejected: {bad:?}"));
+            assert!(
+                !err.contains("qrstuvwx") && !err.contains("abcdefgh"),
+                "error must not echo token: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_and_redacts_mcp_preset_json() {
+        let url = "http://127.0.0.1:8765/mcp";
+        let token = "tok_abcdef1234567890_XYZ";
+        let preset = build_ocm_mcp_preset(&format!(" {url} "), token).expect("valid preset");
+        assert_eq!(preset.server_name, OCM_MCP_SERVER_NAME);
+        assert_eq!(preset.url, url);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&preset.config_json).expect("config_json parses");
+        let server = &parsed["mcp"][OCM_MCP_SERVER_NAME];
+        assert_eq!(server["type"], "remote");
+        assert_eq!(server["url"], url);
+        assert_eq!(server["enabled"], true);
+        assert_eq!(
+            server["headers"]["Authorization"],
+            format!("Bearer {token}")
+        );
+        assert!(preset.config_json.contains(&format!("Bearer {token}")));
+
+        let redacted: serde_json::Value =
+            serde_json::from_str(&preset.redacted_config_json).expect("redacted JSON parses");
+        assert_eq!(redacted["mcp"][OCM_MCP_SERVER_NAME]["type"], "remote");
+        assert_eq!(redacted["mcp"][OCM_MCP_SERVER_NAME]["url"], url);
+        assert_eq!(redacted["mcp"][OCM_MCP_SERVER_NAME]["enabled"], true);
+        assert_eq!(
+            redacted["mcp"][OCM_MCP_SERVER_NAME]["headers"]["Authorization"],
+            "Bearer ***"
+        );
+        assert!(!preset.redacted_config_json.contains(token));
+
+        // Structural redaction helper reproduces the redacted preset and is idempotent.
+        let helper_redacted =
+            redact_ocm_mcp_config_json(&preset.config_json).expect("redacts valid config");
+        assert_eq!(helper_redacted, preset.redacted_config_json);
+        assert_eq!(
+            redact_ocm_mcp_config_json(&helper_redacted).expect("redaction is idempotent"),
+            preset.redacted_config_json
+        );
+        assert!(!helper_redacted.contains(token));
+    }
+
+    #[test]
+    fn mcp_preset_debug_never_prints_token() {
+        let url = "http://127.0.0.1:8765/mcp";
+        let token = "tok_abcdef1234567890_XYZ";
+        let preset = build_ocm_mcp_preset(url, token).expect("valid preset");
+
+        let debug = format!("{preset:?}");
+        assert!(!debug.contains(token), "debug leaked token: {debug}");
+        assert!(
+            !debug.contains("Bearer tok_"),
+            "debug leaked header: {debug}"
+        );
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("OcmMcpPreset"), "{debug}");
+        assert!(debug.contains(url), "{debug}");
+        assert!(debug.contains("Bearer ***"), "{debug}");
+        // Clone/PartialEq still work after replacing the derived Debug.
+        assert_eq!(preset.clone(), preset);
+    }
+
+    #[test]
+    fn mcp_preset_and_redaction_errors() {
+        assert!(
+            build_ocm_mcp_preset("http://example.com:8765/mcp", "tok_abcdef1234567890").is_err()
+        );
+        assert!(build_ocm_mcp_preset("http://127.0.0.1:8765/mcp", "short").is_err());
+
+        assert!(redact_ocm_mcp_config_json("not json").is_err());
+        assert!(redact_ocm_mcp_config_json("[]").is_err());
+        assert!(redact_ocm_mcp_config_json("{}").is_err());
+        assert!(redact_ocm_mcp_config_json(r#"{"mcp":{"other":{}}}"#).is_err());
+        assert!(redact_ocm_mcp_config_json(r#"{"mcp":{"multidive":{"headers":{}}}}"#).is_err());
+        assert!(redact_ocm_mcp_config_json(
+            r#"{"mcp":{"multidive":{"headers":{"Authorization":123}}}}"#
+        )
+        .is_err());
     }
 }

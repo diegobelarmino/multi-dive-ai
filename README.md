@@ -33,7 +33,7 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 | --- | --- |
 | App desktop | Tauri 2 + WebView2 (Windows), WKWebView/WebKitGTK no futuro |
 | Frontend | Vite + TypeScript puro + CSS próprio (sem framework pesado) |
-| Núcleo | Workspace Rust (`mda-core`, `mda-safety`, `mda-provider`, `mda-session`, `mda-ocm`, `mda-platform`, `mda-win`) |
+| Núcleo | Workspace Rust (`mda-core`, `mda-safety`, `mda-provider`, `mda-session`, `mda-mcp`, `mda-ocm`, `mda-platform`, `mda-win`) |
 | Windows | `windows` crate: WGC/D3D11, UI Automation, SendInput, WASAPI, WIC |
 | Modelos | DeepSeek Chat Completions SSE (`deepseek-flash`, visão, thinking off); clientes HTTP/SSE em `ureq` + rustls (bloqueante) e `reqwest` + rustls/tokio (assíncrono cancelável no plano) |
 | Voz | WASAPI + STT local opcional (Whisper/ONNX) ou DeepSeek ASR |
@@ -43,7 +43,7 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 ## Status atual (em construção)
 
 - **Fase 0 concluída:** núcleo Rust, safety gate fail-closed, payload/SSE DeepSeek, ponte OCM com allowlist/redação, UI Tauri elegante, CI e instaladores NSIS (~2,2 MiB) / MSI (~3,3 MiB).
-- **Fase 1 em andamento:** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, **sessão WGC persistente** e **loop change-gated (~4 fps + heartbeat)** validados em desktop 1920×1080; em release, captura estável em ~3 ms + encode ~6 ms por frame emitido (~1 ms de tick médio). UI tem prévia sob demanda e **percepção contínua ao vivo** com telemetria, tudo em memória.
+- **Fase 1 concluída (implementação):** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, **sessão WGC persistente** e **loop change-gated (~4 fps + heartbeat)** validados em desktop 1920×1080; em release, captura estável em ~3 ms + encode ~6 ms por frame emitido (~1 ms de tick médio). UI tem prévia sob demanda e **percepção contínua ao vivo** com telemetria (`StreamStats` inclui janelas limitadas de latência recente: captura, encode, tick e intervalo de emissão), tudo em memória. Testes de fixture determinísticos (`crates/mda-win/tests/pipeline_fixture.rs`) cobrem change gate, JPEG, frame ring e estatísticas de latência com frames sintéticos; captura real/WGC/GDI permanece validada manualmente em desktop.
 - **Planner dry-run DeepSeek:** transporte HTTP/SSE real (`mda-provider` + `mda-session`) com `deepseek-flash` em streaming via cliente assíncrono cancelável; o cartão **Plano dry-run com DeepSeek** mostra os passos e o veredito do safety gate (`allow`/`confirm`/`block`) sem executar nada durante o planejamento, com screenshot **opt-in** (desligado por padrão, captura nova com a janela do app oculta), `Cancelar` responsivo (o stream é descartado em ~25 ms) e um plano por vez. Cancelar antes do envio não faz upload; frames não são armazenados em cache nem gravados.
 - **Credencial DeepSeek no cofre do Windows:** o cartão Modelo & Provider salva/remove a chave no **Windows Credential Manager** (alvo `MultiDiveAI/DeepSeekApiKey`) sem nunca devolvê-la à UI; `DEEPSEEK_API_KEY` no ambiente tem prioridade. A chave é validada (8–512 chars, sem espaços/controle), redigida em logs/erros e usada pelo plano dry-run.
 - **Ciclo de replanejamento:** depois de executar ao menos um passo aprovado, **Continuar ciclo** reenvia o mesmo objetivo + um frame novo (opt-in) + o resumo dos passos já executados (até 24) ao `deepseek-flash`, gerando o próximo plano sem repetir ações; o toggle persistente **Replanejar ao executar (contínuo)** dispara esse próximo ciclo automaticamente após cada passo aprovado. Cada passo continua exigindo aprovação explícita.
@@ -54,7 +54,10 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 - **Background com UI Automation:** o modo Background executa passos aprovados sem mover o mouse nem injetar teclado — clique via `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`, botão direito via `ExpandCollapse`, scroll via `ScrollPattern` e `wait` interrompível. O cartão **Árvore acessível do alvo** lê um snapshot limitado da árvore UIA sem expor senhas nem valores; duplo clique, teclado e movimento continuam exigindo Drive.
 - **Guide com overlay nativo:** o modo Guide destaca o passo escolhido num overlay transparente always-on-top e click-through (`overlay://annotations`), posicionado no monitor primário com anel/ripple no ponto ou nota textual; nada é executado nem injetado, e o overlay fecha ao trocar de modo, gerar novo plano, mudar/fechar o alvo ou clicar em **Ocultar overlay**.
 - **OCM com aprovação em duas etapas:** o cartão opencode-master executa comandos allow-list direto (sem shell) com saída redigida; comandos mutantes (`rules add`, `skills enable`, `secrets exec`…) retornam `approval_required` com nonce de uso único (10 s) vinculado aos argumentos exatos e só rodam ao confirmar; `secrets reveal` e flags `--value` continuam sempre negados.
-- **Próximos passos:** voz, perfil de automação/MCP do OCM, hooks de baixo nível, testes de fixture e assinatura.
+- **Onboarding e hooks de baixo nível:** na primeira execução, um diálogo guiado (`role=dialog`, `aria-modal`) mostra modo de execução, presença/origem da chave DeepSeek, atalho global e status dos hooks; **Concluir configuração** persiste `onboardingCompleted` em `%APPDATA%\MultiDiveAI\settings.json` (modo privado continua não persistido) e **Agora não**/`Esc` dispensam só na sessão. Hooks `WH_KEYBOARD_LL`/`WH_MOUSE_LL` são apenas de observação (nunca suprimem input, ignoram eventos injetados incluindo flags de baixa integridade, `Esc` 2× em 600 ms ignora auto-repeat e exige soltar/pressionar em worker limitado) e sinalizam takeover global para Drive/Background; `Ctrl+Alt+Q` e o polling continuam. Não há prompt de permissão de captura/acessibilidade do SO neste build Windows; o comportamento real dos hooks ainda exige validação manual em desktop.
+- **Servidor MCP local e preset OCM:** o cartão **OCM Automação & MCP** inicia/para um servidor MCP HTTP em loopback (`http://127.0.0.1:<porta efêmera>/mcp`) com bearer token de 32 bytes mantido só em memória (comparação em tempo constante, nunca exibido/logado/retornado no status), ferramentas `observe`, `screenshot`, `act`, `run_goal`, `status` e `stop`, limites de 1 MiB de corpo / 8 KiB de headers, deadline absoluto de 5 s por conexão, `Cache-Control: no-store` + `X-Content-Type-Options: nosniff` e sem CORS permissivo. `run_goal` só gera plano dry-run (sem executar) e devolve `clientToken` não secreto; `act` só executa um passo de plano existente pelo mesmo `execute_plan_step` e nunca se autoconfirma (sensível/destrutivo retorna `needs_confirmation` sem token/nonce e a confirmação ocorre só na UI). **Gerar preset OCM** (clique explícito) mostra o JSON de configuração do OCM/OpenCode para o servidor `multidive` com `Authorization: Bearer <token>` e avisa que o token é secreto; a versão redigida fica disponível sem o token.
+- **Automação OCM e abertura de projeto:** o perfil allow-list `orchestrate`/`plan` digita `/orchestrate`/`/plan` (com tarefa opcional) e Enter na última janela externa em foco apenas no modo **Drive**, com `SafetyGate` fresco nos dois passos, confirmação em duas etapas (nonce de uso único de 5 s vinculado a comando/perfil/alvo), bloqueio em Preview/Guide/Background/modo privado e checagem de takeover entre digitar e Enter. **Abrir no OpenCode** inicia `MDA_OPENCODE_BIN` ou `opencode` sem shell, usando o diretório do projeto como `current_dir`, somente janela principal e sem modo privado (rejeita caminhos UNC/dispositivo).
+- **Próximos passos:** voz, validação manual em desktop real (captura/WGC/GDI/UIA/SendInput/hooks), assinatura Authenticode + `cargo deny`/`cargo audit`/beta e portas macOS/Linux.
 
 ## Estrutura inicial
 
@@ -67,9 +70,10 @@ multi-dive-ai/
 │  ├─ mda-safety/          # Política de risco, regras Windows, confirmação fail-closed
 │  ├─ mda-provider/        # DeepSeek, payload multimodal, parser SSE incremental
 │  ├─ mda-session/         # Prompt do planner e loop dry-run em streaming (sem injetar input)
-│  ├─ mda-ocm/             # Ponte tipada/allowlist para o CLI do opencode-master
+│  ├─ mda-mcp/             # Núcleo MCP JSON-RPC local (6 ferramentas), HTTP loopback com bearer e stdio
+│  ├─ mda-ocm/             # Ponte tipada/allowlist do CLI ocm + helpers de perfil/preset/validação
 │  ├─ mda-platform/        # Traits de captura, input, a11y, áudio, overlay, segredos
-│  └─ mda-win/             # WGC + D3D11 + fallback GDI, JPEG, change gate, SendInput (Drive) e UIA (Background)
+│  └─ mda-win/             # WGC + D3D11 + fallback GDI, JPEG, change gate, hooks LL, SendInput (Drive) e UIA (Background)
 ├─ docs/
 │  ├─ ARCHITECTURE.md      # Arquitetura detalhada (PT-BR)
 │  ├─ en/ARCHITECTURE.md   # Architecture (EN)
@@ -121,14 +125,22 @@ O `mda-ocm` expõe comandos permitidos do CLI `ocm` (`doctor`, `list`, `models`,
 `tools`, `secrets exec`), com saída redigida e sem shell. Comandos mutantes exigem
 confirmação explícita em duas etapas na UI (`run_ocm_command` emite nonce de uso único de
 10 s vinculado aos argumentos exatos; `secrets reveal`/`--value` são sempre negados).
-O app também terá um perfil de automação para abrir o OpenCode/OCM e executar comandos
-como `/orchestrate` e `/plan`, além de expor seu próprio MCP para os agentes do OCM.
+O app também oferece um perfil de automação para abrir o OpenCode/OCM (diretório do
+projeto via `MDA_OPENCODE_BIN` ou `opencode`, sem shell) e digitar `/orchestrate`/`/plan`
+na janela do OpenCode apenas no modo Drive (com `SafetyGate` fresco e confirmação em duas
+etapas quando o texto for sensível/destrutivo). O servidor MCP local (`mda-mcp`) expõe as
+ferramentas `observe`, `screenshot`, `act`, `run_goal`, `status` e `stop` em loopback com
+bearer token de sessão; pelo cartão **OCM Automação & MCP** você inicia/para o servidor e
+gera o preset JSON do OCM/OpenCode para o servidor `multidive` — o token só aparece no
+preset completo após um clique explícito com aviso de segredo, e `act` nunca confirma
+ações sensíveis/destrutivas por conta própria (a confirmação é feita na UI do MultiDive).
 
 ## Documentação
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/en/ARCHITECTURE.md`](docs/en/ARCHITECTURE.md)
 - [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md)
 - [`docs/ROADMAP.md`](docs/ROADMAP.md)
+- [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md)
 
 ## Licença e propriedade
 

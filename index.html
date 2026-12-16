@@ -402,6 +402,61 @@
             </div>
             <p class="card-note">Comandos permitidos: <code>doctor</code>, <code>list</code>, <code>models</code>, <code>skills</code>, <code>rules</code>, <code>mcp</code>, <code>memory</code>, <code>sessions</code>, <code>worktree</code>. Comandos mutantes (<code>rules add</code>, <code>skills enable</code>, <code>secrets exec</code>…) exigem confirmação explícita em duas etapas vinculada aos argumentos exatos; <code>secrets reveal</code> e flags <code>--value</code> são sempre negados.</p>
           </article>
+
+          <article class="card" id="mcp">
+            <div class="card-head">
+              <div class="card-icon mint">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8.5 5.5 4 12l4.5 6.5M15.5 5.5 20 12l-4.5 6.5M13.5 6l-3 12" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+              <div>
+                <h2>OCM Automação &amp; MCP</h2>
+                <p>Servidor MCP local, perfis e abertura de projetos</p>
+              </div>
+              <span class="tag muted" id="mcp-tag">Desligado</span>
+            </div>
+
+            <div class="ocm-box">
+              <div class="ocm-status">
+                <span class="status-dot neutral" id="mcp-dot"></span>
+                <span id="mcp-detail">Verificando servidor MCP local...</span>
+              </div>
+              <div class="mcp-actions">
+                <button class="ghost-btn" id="mcp-start-btn" type="button" disabled>Iniciar servidor MCP</button>
+                <button class="ghost-btn" id="mcp-stop-btn" type="button" disabled>Parar</button>
+                <button class="ghost-btn" id="mcp-preset-btn" type="button" disabled>Gerar preset OCM</button>
+              </div>
+              <pre class="ocm-output mcp-preset-output" id="mcp-preset-output" hidden></pre>
+              <p class="card-note">Servidor MCP local em loopback <code>127.0.0.1</code> com bearer token. Ferramentas: <code>observe</code>, <code>screenshot</code>, <code>act</code>, <code>run_goal</code>, <code>status</code> e <code>stop</code>. Confirmações de ações sensíveis ou destrutivas acontecem somente na UI do MultiDive.</p>
+            </div>
+
+            <div class="ocm-box">
+              <div class="ocm-runner">
+                <label class="ocm-runner-label" for="ocm-profile-select">Perfil OCM na janela do OpenCode (modo Drive)</label>
+                <div class="mcp-profile-grid">
+                  <select class="ocm-input" id="ocm-profile-select">
+                    <option value="orchestrate">/orchestrate</option>
+                    <option value="plan">/plan</option>
+                  </select>
+                  <input class="ocm-input" id="ocm-profile-task" type="text" spellcheck="false" autocomplete="off" placeholder="tarefa/objetivo (opcional)" aria-label="Tarefa ou objetivo opcional do perfil OCM" />
+                  <button class="ghost-btn ocm-run-btn ocm-profile-run-btn" id="ocm-profile-run-btn" type="button">Executar perfil no OpenCode (Drive)</button>
+                </div>
+                <pre class="ocm-output" id="ocm-automation-output" hidden></pre>
+              </div>
+              <p class="card-note">Digita o comando slash na última janela externa em primeiro plano (a janela do OpenCode/OCM) no modo <strong>Drive</strong>; exige correspondência de handle, PID e bounds. Ações sensíveis ou destrutivas podem exigir uma segunda confirmação.</p>
+            </div>
+
+            <div class="ocm-box">
+              <div class="ocm-runner">
+                <label class="ocm-runner-label" for="ocm-project-dir">Abrir projeto no OpenCode</label>
+                <div class="ocm-runner-row">
+                  <input class="ocm-input" id="ocm-project-dir" type="text" spellcheck="false" autocomplete="off" placeholder="C:\caminho\absoluto\do\projeto" />
+                  <button class="ghost-btn ocm-run-btn" id="ocm-project-launch-btn" type="button">Abrir no OpenCode</button>
+                </div>
+                <pre class="ocm-output" id="ocm-launch-output" hidden></pre>
+              </div>
+              <p class="card-note">Usa <code>MDA_OPENCODE_BIN</code> ou o <code>opencode</code> instalado no PATH; abre o projeto sem shell do sistema.</p>
+            </div>
+          </article>
         </section>
 
         <section class="roadmap-card" id="features">
@@ -420,6 +475,20 @@
           <span>Frames e áudio ficam em memória; nada é gravado por padrão.</span>
         </footer>
       </main>
+    </div>
+
+    <div class="onboarding-backdrop" id="onboarding-backdrop" hidden>
+      <div class="onboarding-card" role="dialog" aria-modal="true" aria-labelledby="onboarding-title" aria-describedby="onboarding-lead">
+        <span class="eyebrow">Configuração inicial</span>
+        <h2 id="onboarding-title">Primeiros passos com o MultiDive AI</h2>
+        <p class="onboarding-lead" id="onboarding-lead">Antes de começar, confirme o essencial: o agente inicia em Preview (nada roda sem aprovação), a chave DeepSeek fica no ambiente ou no cofre do Windows e a parada global interrompe tudo.</p>
+        <ul class="onboarding-steps" id="onboarding-steps"></ul>
+        <p class="onboarding-hint">Dica: você pode ativar o modo privado ou excluir apps do agente a qualquer momento em <a href="#privacy" id="onboarding-privacy-link">Privacidade &amp; Exclusões</a>.</p>
+        <div class="onboarding-actions">
+          <button class="ghost-btn onboarding-dismiss" id="onboarding-dismiss-btn" type="button">Agora não</button>
+          <button class="send-btn onboarding-complete" id="onboarding-complete-btn" type="button">Concluir configuração</button>
+        </div>
+      </div>
     </div>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>

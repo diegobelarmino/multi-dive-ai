@@ -1,0 +1,13 @@
+[package]
+name = "mda-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Local Model Context Protocol (MCP) server core for MultiDive AI: JSON-RPC 2.0, loopback HTTP with bearer auth and stdio"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

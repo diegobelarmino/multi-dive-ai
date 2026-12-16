@@ -38,9 +38,11 @@ architectural, safety, and UX ideas.
 │  Actions, model responses, normalized 0..1000 coords, parser │
 ├───────────────────┬──────────────┬──────────────┬────────────┤
 │ mda-safety        │ mda-provider │ mda-ocm      │ mda-platform│
-│ risk/rules        │ DeepSeek SSE │ OCM CLI bridge│ OS traits  │
+│ risk/rules        │ DeepSeek SSE │ OCM CLI/preset│ OS traits  │
 ├───────────────────┴──────────────┴──────────────┴────────────┤
 │ mda-session · planner prompt + streaming dry-run loop        │
+├──────────────────────────────────────────────────────────────┤
+│ mda-mcp · local MCP server (JSON-RPC, loopback HTTP/stdio)   │
 └──────────────────────────────────────────────────────────────┘
 ```
 
@@ -97,6 +99,33 @@ architectural, safety, and UX ideas.
 - Bounds: 24 steps and 48k stream chars; stops on `done`/`ask`, limits, callback
   `false`/cancel, or `[DONE]`. It never injects desktop input.
 
+### `mda-mcp` — local MCP server
+- Transport/UI-agnostic JSON-RPC 2.0 core: `initialize` (protocol `2025-06-18`, name
+  `multidive-ai`), `ping`, `tools/list`, `tools/call` and notifications; the Tauri app
+  implements `AgentBackend`.
+- Tools: `observe` (mode, perception, target and plan summary with no secrets/tokens),
+  `screenshot` (fresh in-memory capture, respects private mode and excluded apps, never
+  logged/cached/persisted), `act` (executes only a step of an existing plan through the
+  same `execute_plan_step`; no confirmation fields and never self-confirms —
+  sensitive/destructive returns `needs_confirmation` with the token/nonce removed and
+  confirmation happens only in the UI; Preview/Guide/Blocked/private mode stay blocked),
+  `run_goal` (dry-run planning only, executes nothing, returns a non-secret `clientToken`),
+  `status` (read-only, no secrets/tokens) and `stop` (triggers global stop).
+- Loopback HTTP/1.1 transport (`http://127.0.0.1:<ephemeral port>/mcp`) with validated
+  bearer token (16+ chars, constant-time compare, never logged/echoed/exposed in status),
+  1 MiB body / 8 KiB header caps, 5 s absolute per-connection deadline,
+  `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`, no permissive CORS and
+  parse-error handling (401 before routing, consistent 404/405/400).
+- Connections are served on bounded concurrent worker threads (max 8 active; beyond that
+  the accept loop returns a static 503 JSON response with the hardening headers); the
+  accept loop is non-blocking with 10 ms shutdown polling, worker panics are isolated with
+  `catch_unwind` (closing only that connection) and socket configuration errors close that
+  connection; `LoopbackHttpServer::drop` signals shutdown and joins only the accept thread,
+  detaching in-flight workers; `stop_mcp_server` is async and drops the server in
+  `spawn_blocking`.
+- `serve_stdio` exists as a line-delimited stdio library, but the app's transport is HTTP;
+  it is not exposed as a Tauri command.
+
 ### `mda-ocm` — opencode-master bridge
 - Typed wrapper around the `ocm` CLI with an allow-list for read/management commands
   (`doctor`, `list`, `models`, `tools`, `skills`, `rules`, `mcp`, `memory`,
@@ -104,9 +133,19 @@ architectural, safety, and UX ideas.
 - Higher-impact operations require explicit two-step approval (`run_ocm_command`:
   single-use 10 s nonce bound to the exact args; redacted output; `secrets reveal`/`--value`
   always denied).
-- App automation profile to open OpenCode/OCM and run `/orchestrate`, `/plan`, etc.
-- Bidirectional MCP: MultiDive exposes `observe/act/run/stop` to OCM agents and can
-  delegate tasks to OCM via CLI/MCP.
+- Pure automation helpers: `OcmAutomationProfile` enum (`orchestrate`/`plan`) and
+  `build_ocm_slash_command` (rejects control/bidi/format characters, goal capped at 1000
+  chars); `validate_project_dir_raw`/`resolve_project_dir` (absolute local-drive path,
+  rejects UNC/device/control/overlong); `validate_mcp_loopback_url` (http scheme, lowercase
+  `127.0.0.1`/`localhost`/`[::1]` host, port 1..65535, exact `/mcp` path, no
+  userinfo/query/fragment); `validate_mcp_token` (16..=512, no whitespace/control/quotes);
+  `build_ocm_mcp_preset` for server `multidive` with `Authorization: Bearer <token>` and a
+  redacted `Debug` that never prints the token, plus `redact_ocm_mcp_config_json`. Task
+  validation also rejects Unicode `U+2028`/`U+2029` separators and invisible/bidi `Cf`
+  format ranges (listed in `is_unsafe_task_char`).
+- The UI/backend use these helpers for the window profile (typing `/orchestrate`/`/plan` +
+  Enter in Drive mode, with two-step confirmation) and for the OCM preset of the local MCP
+  server.
 
 ### `mda-platform` — portability
 Traits for:
@@ -120,7 +159,14 @@ Traits for:
 
 ### `mda-win` — capture and approved execution
 - Capture: WGC + D3D11 with GDI fallback, in-memory JPEG, change gate and frame ring
-  (details in the crate implementation and tests).
+  (details in the crate implementation and tests). `LatencyWindow`/`LatencySummary`
+  (bounded window, capacity 64 in the loop) populate
+  `StreamStats.recent_capture_ms`, `recent_encode_ms`, `recent_tick_ms` and
+  `recent_emit_interval_ms` (with `serde(default)` for compatibility). Deterministic
+  fixtures in `crates/mda-win/tests/pipeline_fixture.rs` cover the change gate
+  (first/changed/unchanged/heartbeat across resolutions), bounded JPEG encoding/determinism,
+  frame ring and latency stats/eviction with synthetic BGRA frames; real capture/WGC/GDI
+  remains unautomated and requires a real desktop.
 - `input.rs`: `ExternalTarget` (handle, PID, title and window rectangle) and
   `external_foreground_target()`, which ignores the app itself, invisible/untitled windows
   and the shell classes (`Progman`, `WorkerW`, `Shell_TrayWnd`). `same_window` requires
@@ -134,9 +180,13 @@ Traits for:
 - Execution: restores if minimized, calls `SetForegroundWindow` with retries (up to
   800 ms) and requires `GetForegroundWindow` to match the target HWND exactly; re-verifies
   the foreground HWND between phases, typing chunks and waits; clicks/scroll verify
-  `WindowFromPoint(x, y)` (root ancestor equals target) before injecting. Double-Esc
-  within 600 ms (polled via `GetAsyncKeyState`), focus takeover or target loss abort and
-  release modifiers.
+  `WindowFromPoint(x, y)` (root ancestor equals target) before injecting. Cursor placement
+  uses `SendInput` with `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+  (not `SetCursorPos`) so app-generated moves carry the injected flag and are ignored by
+  the takeover hook. `execute_action_sequence` clears takeover once before the sequence and
+  checks abort between actions (used by the OCM profile type+Enter flow). Double-Esc within
+  600 ms (polled via `GetAsyncKeyState`), focus takeover or target loss abort and release
+  modifiers.
 - Tests are pure (point mapping, key/hotkey parsing, invalid target/action rejection
   before injection, foreground observation never returns own process); real SendInput
   injection is not exercised by automated tests.
@@ -163,6 +213,18 @@ Traits for:
   Credential Manager (target `MultiDiveAI/DeepSeekApiKey`). `validate_api_key` trims and
   bounds the key (8–512 chars, no whitespace/control); values are never logged or returned
   to the frontend.
+- `hooks.rs`: installs observe-only `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks on a dedicated
+  message-loop thread; every path calls `CallNextHookEx` and never suppresses input, skips
+  `code < 0` and ignores injected events (including `LLKHF_INJECTED`/`LLKHF_LOWER_IL_INJECTED`/
+  `LLMHF_INJECTED`/`LLMHF_LOWER_IL_INJECTED`). `DoubleEscapeTracker` is pure (600 ms) and
+  ignores keyboard auto-repeat while Escape is held (requires key-up/re-press); registration
+  and teardown are serialized by a registration mutex. Physical input sets the global
+  takeover flag (cleared after validation/activation in Drive and Background, which check
+  takeover in their abort paths). The double-Esc callback
+  is dispatched to a bounded worker (`try_send` channel), never on the hook thread, with
+  `catch_unwind`; registration failure is non-fatal and surfaced in `AppInfo`/onboarding.
+  Existing double-Esc polling and `Ctrl+Alt+Q` remain. Automated tests are pure — real
+  hooks, double-Esc and takeover still require manual Windows desktop validation.
 - `hotkey.rs`: registers `Ctrl+Alt+Q` via `RegisterHotKey` on a dedicated message-loop
   thread (`GetMessageW`); dropping the handle unregisters it. Registration failure (taken
   shortcut or non-Windows) is returned to the caller and never crashes the app. The Tauri
@@ -202,8 +264,9 @@ Traits for:
    dry-run mode (`preview_only=false` only keeps classification informative; nothing
    executes).
 5. Each step is emitted as a `plan://step` event to the UI list, tagged with `planId`
-   and `clientToken` (a per-run token generated by the frontend, which filters events by
-   token and deduplicates by sequence); the command resolves to `PlanOutcome` (steps,
+   and `clientToken` (a per-run token generated by the frontend, or a random non-secret
+   `plan-<hex>` backend fallback when omitted; the UI filters events by token and
+   deduplicates by sequence); the command resolves to `PlanOutcome` (steps,
    narrative truncated at 4000 chars, finish reason, truncated and cancelled flags). A
    terminal `Done`/`Ask` or callback stop sets `session_stop`, dropping the network
    response in ~25 ms; `run_dry_run_plan` is single-flight (the guard is only released
@@ -224,8 +287,9 @@ Traits for:
    and coordinates/overlay/execution require exact id + geometry (otherwise a new plan is
    required). A new plan clears the previous one; plan generation and execution are
    serialized by `ExecutionState.phase` (idle/planning/executing, RAII guard). Excluded
-   apps and the auto-replan toggle are persisted to `%APPDATA%\MultiDiveAI\settings.json`
-   (private mode is intentionally not persisted). In continuous mode, after an approved
+   apps, the auto-replan toggle and `onboardingCompleted` are persisted to
+   `%APPDATA%\MultiDiveAI\settings.json` (private mode is intentionally not persisted;
+   legacy JSON missing the key defaults to `false`). In continuous mode, after an approved
    step is executed the frontend schedules `run_dry_run_plan(continueCycle=true)` with the
    same goal and a fresh frame.
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` only
@@ -267,12 +331,61 @@ Traits for:
    also clears pending confirmations), new plan, target change/closure or stop clear the
    overlay.
 
+### Onboarding, OCM automation and MCP (Phase 2/4)
+
+1. **Onboarding:** `get_onboarding_status` returns execution mode, DeepSeek key
+   presence/source, global shortcut, hook status (`hooksReady`/`hooksDetail`) and
+   `completed`; `set_onboarding_completed` (main window only) persists the flag. The UI
+   shows a first-run dialog (`role="dialog"`, `aria-modal`) with a checklist and a link to
+   privacy/exclusions; **Concluir configuração** persists completion via the backend,
+   **Agora não**/`Escape` only dismiss for the session; reopening the key/mode card
+   refreshes the checklist. It is not an OS permission prompt — Windows needs no separate
+   capture/accessibility prompt in this build.
+2. **OCM profile:** `run_ocm_window_profile` (main window) accepts only
+   `orchestrate`/`plan` (plus optional task without control/bidi/format characters), builds
+   the slash command and only types in **Drive** mode into the last external foreground
+   window. `type` and `Enter` pass through a fresh `SafetyGate`; `Blocked` never runs;
+   sensitive/destructive returns `needs_confirmation` with a backend-issued single-use 5 s
+   nonce bound to the command, profile and exact target snapshot (invalid/expired attempts
+   fail). Pending state is cleared on mode change, private mode or global stop; takeover is
+   checked between typing and Enter.
+3. **Project launcher:** `launch_ocm_project` (main window) validates an absolute local
+   directory (rejects UNC/device/control), refuses private mode and spawns
+   `MDA_OPENCODE_BIN` or `opencode` directly, shell-free, with no args and the project
+   directory as `current_dir`; the runner is injectable for pure tests (no real process is
+   spawned in tests).
+4. **MCP server:** `start_mcp_server`/`stop_mcp_server` (main window only) and
+   `get_mcp_server_status`; start is idempotent, generates a 32-byte random hex token held
+   in session memory only, binds an ephemeral port on `127.0.0.1` and stops the server on
+   stop/drop. Status exposes `running`/`port`/`url`/`tokenConfigured`, never the token. MCP
+   `act` calls the same `execute_plan_step` with no confirmation fields, removes
+   `confirmationToken` from the response and, on `needs_confirmation`, clears the plan's
+   pending nonce; `run_goal` only plans in dry-run and returns a non-secret correlation
+   `clientToken`; `screenshot` respects private mode and stays memory-only;
+   `observe`/`status` expose no secrets/tokens.
+5. **OCM preset:** `get_ocm_mcp_preset` (main window) requires a running server and returns
+   the remote config JSON for server `multidive` with `Authorization: Bearer <token>` plus a
+   structurally redacted version; the UI shows the full config only after an explicit click
+   with a secret warning and never logs or stores the token.
+
 ## Security and privacy
 
 - Mutating OCM commands require human two-step confirmation in the main UI (single-use
   10 s nonce bound to args; `run_ocm_command` only accepts calls from the `main` window;
   confirmation is a UX/consent barrier, not an OS sandbox against malicious local code),
   output is always redacted, `secrets reveal`/`--value` stay denied.
+- Local MCP server: loopback only, mandatory session bearer token (constant-time compare;
+  401 before revealing routes), no permissive CORS, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`, 1 MiB body / 8 KiB header caps, 5 s absolute
+  per-connection deadline, parse errors handled; the token is never logged, echoed or
+  returned by status. MCP cannot confirm sensitive/destructive actions (`act` removes the
+  token and clears the pending nonce; `confirm_risk`/`confirmation_token` are rejected by
+  the schema) — an external model/agent never approves itself.
+- OCM profile and project launcher: main window only, blocked in private mode; profile is
+  Drive-only with a fresh `SafetyGate`, 5 s nonce bound to command/profile/target and a
+  takeover check between typing and Enter; launcher is shell-free, arg-free and validates
+  an absolute local directory.
+- Threat model, trust boundaries and residual risks: [`docs/THREAT-MODEL.md`](../THREAT-MODEL.md).
 - The model can never approve itself; confirmation comes from the user/UI.
 - Password fields and destructive shell text are blocked; `Preview` and `Guide` execute
   nothing; `Background` uses UIA patterns only with no input injection (rejecting
@@ -338,17 +451,41 @@ Traits for:
 - Tauri: approval/execution tests (two-step nonce, target, phases, changed plan),
   Preview/Guide/Background/Drive modes, Guide monitor/annotation mapping, cycle history
   (`continueCycle` requires same goal, fresh frame and an executed step; capped at 24),
-  OCM approval, and `set_preview_mode`.
-- `mda-win::secret`/`hotkey`: key validation (length/characters), DeepSeek-only target,
-  global hotkey label; tests never write real credentials or register real OS hotkeys.
-  `mda-provider` tests the stored-key fallback vs `DEEPSEEK_API_KEY`.
+  OCM approval, `set_preview_mode`, onboarding (persistence/`onboardingCompleted` and
+  legacy JSON), OCM profile (nonce bound to command/profile/target, pending cleanup,
+  mode/private-mode blocking, takeover), project launcher (injectable runner, no real
+  process) and MCP server (idempotent start, token-free status, `act` never self-confirms,
+  dry-run `run_goal`, redacted preset).
+- `mda-win::secret`/`hotkey`/`hooks`: key validation (length/characters), DeepSeek-only
+  target, global hotkey label, pure `DoubleEscapeTracker`/takeover flag; tests never write
+  real credentials, register real OS hotkeys or install real hooks (real hook/double-Esc/
+  takeover behavior requires manual desktop validation). `mda-provider` tests the
+  stored-key fallback vs `DEEPSEEK_API_KEY`.
+- `mda-mcp`: pure JSON-RPC tests (`initialize`/`ping`/`tools/list`/`tools/call`/
+  notifications), six-tool schemas (`act` rejects confirmation fields), loopback HTTP server
+  with token (401/404/405/400, body/header caps, deadline, security headers, concurrent
+  requests while a backend call is blocked, 8-connection limit with 503, worker panic
+  isolation and drop shutdown) and `serve_stdio`; no real input is triggered.
+- `mda-ocm`: pure profile helpers (allow-list, control/bidi rejection, 1000-char bound),
+  project directory (absolute local, no UNC/device), strict loopback MCP URL, header-safe
+  token and JSON preset with structural redaction/`Debug`.
+- `mda-win` fixtures: `pipeline_fixture.rs` with synthetic BGRA frames covers the change
+  gate, JPEG, frame ring and latency (no real screen capture).
+- Verification run in this cycle: `cargo test --workspace` (233 passed, 0 failed, 1 ignored
+  — pre-existing `tests::capture_command_works_on_a_real_desktop` real-desktop capture test
+  requiring an interactive Windows desktop),
+  `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
+  `npm run build` (tsc + Vite) passed. `cargo deny`/`cargo audit`, installer signing and
+  manual real-desktop validation (WGC/GDI/UIA/SendInput/hooks) have not been run.
 - Privacy: process-exclusion normalization/dedup (no path, limits), matching with/without
   `.exe` and rejection of excluded targets; `ExternalTarget` exposes `process_name` (pure
   test).
 - Integration: fake provider + fake desktop; Windows window fixture for capture/UIA/SendInput.
 - Windows CI: type-check + platform tests on a real desktop when enabled.
 - Frontend: `tsc --noEmit` + Vite build; manual visual smoke.
-- Security: `cargo audit`/`cargo deny`, dedicated risk-rule and privilege review.
+- Security: `cargo audit`/`cargo deny`, dedicated risk-rule and privilege review (not yet
+  run/reviewed in this cycle; no audit result is claimed). Threat model and deny config in
+  [`docs/THREAT-MODEL.md`](../THREAT-MODEL.md) and `deny.toml`.
 
 ## Known risks
 

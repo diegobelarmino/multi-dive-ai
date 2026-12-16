@@ -1,8 +1,10 @@
 # Roadmap — MultiDive AI
 
-Status: **Phase 0 complete; Phase 1 complete except fixture tests/latency instrumentation;
-Phase 2 in progress (Guide/Background/Drive, tray, global stop hotkey, replanning cycle and
-Windows Credential Manager key store implemented)** - real Windows capture and a persistent change-gated loop are
+Status: **Phase 0 complete; Phase 1 complete (implementation + deterministic fixtures/latency
+instrumentation); Phase 2 complete (implementation; real hooks and desktop injection still
+need manual Windows validation); Phase 3 (voice) not started; Phase 4 complete; Phase 5
+partial (NSIS/MSI bundle done; signing, audit execution/review, budgets and Windows beta
+pending)** - real Windows capture and a persistent change-gated loop are
 validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback, 1280×720 JPEG; release
 steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly). The DeepSeek
 dry-run planner streams over real HTTP/SSE (`mda-provider` + `mda-session`) into the Tauri
@@ -11,7 +13,9 @@ anything; separately, **Guide** highlights a planned step on the native click-th
 overlay without executing anything, and approved steps of the last plan can be executed
 in **Background** (UI Automation patterns, no mouse/keyboard injection) or **Drive**
 (SendInput on the foreground target) with per-step approval and backend-enforced
-confirmation.
+confirmation. First-run onboarding, observe-only low-level hooks, the local MCP server
+(`mda-mcp`) and OCM automation/preset helpers are implemented; automated tests remain pure
+and real desktop/UIA/SendInput/hook behavior requires manual validation.
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -39,19 +43,19 @@ confirmation.
 - [x] Human-in-the-loop replanning cycle: **Continuar ciclo** sends the same goal + fresh opt-in frame + up to 24 executed steps to DeepSeek for the next plan without repeating actions; persisted **Replanejar ao executar (contínuo)** toggle generates the next plan automatically after each explicitly approved execution; every step still requires approval (autonomous no-click loop remains intentionally unimplemented)
 - [x] Multi-monitor plan contract: target-monitor selection (center → overlap → primary), target-monitor screenshot, stored `PlanMonitor` geometry validated by Guide/preview/execution (new plan required if monitor moves/resizes)
 - [x] Persisted settings (`%APPDATA%\MultiDiveAI\settings.json`): excluded processes and auto-replan preference (private mode intentionally not persisted)
-- [ ] Windows fixture integration tests + continuous latency instrumentation
+- [x] Windows fixture integration tests + continuous latency instrumentation: synthetic-BGRA deterministic fixtures (`crates/mda-win/tests/pipeline_fixture.rs`: change gate, JPEG bounds/determinism, frame ring, latency stats/eviction) and bounded `LatencyWindow`/`LatencySummary` (`recent_capture_ms`, `recent_encode_ms`, `recent_tick_ms`, `recent_emit_interval_ms`) in `StreamStats` — real Windows desktop capture/UIA/SendInput validation is still manual and tracked separately
 
 ## Phase 2 — Live control & safety
 - [x] `mda-win/src/input.rs` foreground executor: `ExternalTarget` observation (own process/invisible/empty title/shell classes rejected), target activation re-validated by exact HWND/foreground, SendInput Click/DoubleClick/RightClick/Move/Type (Unicode)/Key/Hotkey (modifiers + held-key cleanup)/Scroll/Wait, `WindowFromPoint` guard, double-Esc poll (600 ms) and foreground takeover abort; pure validation/mapping tests only (no real SendInput in automated tests)
 - [x] Drive approval UI: Preview/Drive sync, per-step "Executar", backend-issued single-use nonce for sensitive/destructive (5 s TTL, two clicks), fresh `SafetyGate` re-evaluation, target snapshot bound to handle+PID, executed steps cannot rerun, new plan invalidates old plan; `set_preview_mode` refused during execution
 - [x] System tray (Mostrar / Parar plano-percepção / Sair; close-to-tray) and global stop hotkey `Ctrl+Alt+Q` via `RegisterHotKey` (`mda-win/src/hotkey.rs`) cancelling the dry-run, stopping perception and clearing the overlay
-- [ ] Keyboard/mouse low-level hooks (generic WH_KEYBOARD_LL/WH_MOUSE_LL takeover; global stop hotkey, double-Esc poll + foreground takeover are already covered)
+- [x] Keyboard/mouse low-level hooks (observe-only `WH_KEYBOARD_LL`/`WH_MOUSE_LL` on a dedicated message-loop thread, never suppress input, injected events including lower-integrity flags ignored, double-Esc 600 ms ignores keyboard auto-repeat/key-up required and is dispatched to a bounded worker, registration/teardown serialized by mutex, global takeover flag checked in Drive/Background; registration failure non-fatal and surfaced in `AppInfo`/onboarding). Real hook behavior still needs manual Windows desktop validation.
 - [x] DeepSeek API key in Windows Credential Manager (`mda-win/src/secret.rs`, `save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`, env fallback, validation/redaction, UI card)
 - [x] Background UIA patterns (`mda-win/src/uia.rs` + Tauri `execution_mode`): Click via Invoke/Toggle/SelectionItem/ExpandCollapse, RightClick via ExpandCollapse, Scroll via ScrollPattern, Wait interruptible; target handle + PID + bounds revalidated before pattern calls, password/disabled/offscreen/cross-process elements rejected, unsupported actions (DoubleClick/Type/Key/Hotkey/Move/Done/Ask) rejected before COM; no SendInput/SetCursorPos/SetForegroundWindow
 - [x] Guide mode (Preview/Guide/Background/Drive): highlights the selected plan step on the native overlay with a ring/label or text note, never executes or injects input; blocked steps stay disabled; overlay hides on mode change/new plan
 - [x] Target preview before execution (`preview_plan_step` shows the approved step on the click-through overlay from any mode, bound to planId/clientToken/target, without executing)
 - [x] App exclusion by process name + private-window mode (blocks plan/capture/perception/UIA/overlay/execution, stops perception, clears target/caches/plan; excluded apps never become targets)
-- [ ] Permission onboarding (OS capture/accessibility prompts and guided first-run setup)
+- [x] Guided first-run onboarding checklist + runtime status (execution mode, DeepSeek key presence/source, global hotkey, hooks status, privacy/exclusions link; completion persisted as `onboardingCompleted` in settings, session-only dismiss; Windows needs no OS capture/accessibility prompt in this build)
 
 ## Phase 3 — Voice & realtime
 - [ ] WASAPI capture + VAD + partial transcripts
@@ -62,14 +66,14 @@ confirmation.
 ## Phase 4 — opencode-master integration
 - [x] `mda-ocm` allow-list, shell-free execution, redacted output, `secrets reveal` denial
 - [x] Confirmation flow for mutating OCM commands (`secrets exec`, `rules add`, `skills enable`, …)
-- [ ] OpenCode/OCM window automation profile (`/orchestrate`, `/plan`, project launcher)
-- [ ] Bidirectional MCP server (`observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`)
-- [ ] OCM preset/command to connect to MultiDive MCP
+- [x] OpenCode/OCM window automation profile (`orchestrate`/`plan` -> `/orchestrate`, `/plan` typed plus Enter into the last external foreground target in Drive only, fresh `SafetyGate` on both actions, backend two-step 5 s nonce bound to command/profile/target, takeover check between type and Enter; shell-free project launcher via `MDA_OPENCODE_BIN` or `opencode` with validated absolute local directory, main-window only, refused in private mode)
+- [x] Local MCP server (`mda-mcp`: `initialize`, `ping`, `tools/list`, `tools/call`, notifications; tools `observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`; loopback HTTP with session bearer token, constant-time auth, body/header caps, 5 s connection deadline, no-store/nosniff headers; `run_goal` is dry-run only and `act` never self-confirms; stdio core library not exposed as a Tauri command)
+- [x] OCM preset to connect to MultiDive MCP (main-window-only `get_ocm_mcp_preset` returns config JSON for server `multidive` with `Authorization: Bearer <token>` plus structurally redacted version; UI shows the full token only after an explicit click with a warning; strict loopback URL/token validation)
 
 ## Phase 5 — Packaging & hardening
 - [x] Tauri Windows bundle NSIS/MSI + generated app icons
 - [ ] Authenticode signing + signed updater
-- [ ] `cargo deny`/`cargo audit`, threat model, secret-handling review
+- [ ] `cargo deny`/`cargo audit`, threat model, secret-handling review (config `deny.toml` and `docs/THREAT-MODEL.md` added; `cargo deny`/`cargo audit` execution and review still pending — no audit result claimed)
 - [ ] Budgets: installer size, idle memory, first-action latency, capture CPU
 - [ ] Beta on Windows 11 + Windows 10
 

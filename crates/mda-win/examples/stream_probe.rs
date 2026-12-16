@@ -66,6 +66,7 @@ fn main() {
                 last_encode_ms,
                 avg_tick_ms,
                 avg_emit_interval_ms,
+                ..
             } = summary.stats;
             println!(
                 "summary: backend={:?} seen={frames_seen} emitted={frames_emitted} skipped={frames_skipped} last_diff={last_diff} last_capture_ms={last_capture_ms} last_encode_ms={last_encode_ms} avg_tick_ms={avg_tick_ms:.2} avg_emit_interval_ms={avg_emit_interval_ms:.1} duration_ms={} stop_requested={}",

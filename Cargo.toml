@@ -6,6 +6,7 @@ members = [
   "crates/mda-provider",
   "crates/mda-session",
   "crates/mda-ocm",
+  "crates/mda-mcp",
   "crates/mda-platform",
   "crates/mda-win",
   "src-tauri",

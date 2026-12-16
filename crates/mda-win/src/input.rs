@@ -152,6 +152,33 @@ pub fn map_point_to_screen(point: NormalizedPoint, monitor: &MonitorInfo) -> (i3
     )
 }
 
+/// Convert screen pixel coordinates into normalized absolute mouse coordinates
+/// (`0..=65535`) for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` over the
+/// virtual screen rectangle `(left, top, width, height)`.
+///
+/// Uses the inclusive pixel range `[origin, origin + extent - 1]` as the
+/// denominator with round-to-nearest and clamps points outside the virtual
+/// screen. Degenerate extents (`<= 1`) map to `0`.
+fn absolute_mouse_coords(
+    x: i32,
+    y: i32,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    fn axis(value: i32, origin: i32, extent: i32) -> i32 {
+        if extent <= 1 {
+            return 0;
+        }
+        let max_index = i64::from(extent) - 1;
+        let relative = (i64::from(value) - i64::from(origin)).clamp(0, max_index);
+        let scaled = (relative * 65_535 + max_index / 2) / max_index;
+        scaled.clamp(0, 65_535) as i32
+    }
+    (axis(x, left, width), axis(y, top, height))
+}
+
 /// Activate `target`, verify the foreground process matches `target.pid`, then
 /// inject one approved action and return.
 ///
@@ -170,6 +197,29 @@ pub fn execute_action(
     #[cfg(not(windows))]
     {
         let _ = (action, target, monitor);
+        Err(InputError::Unsupported)
+    }
+}
+
+/// Execute a bounded sequence of approved actions (1..=8) as one execution.
+///
+/// Every action is validated before the target is activated or any input is
+/// injected. On Windows the target is activated once and the takeover flag is
+/// cleared once for the whole sequence; physical user input or double-Esc
+/// during any action aborts the remaining actions with
+/// [`InputError::UserInterrupt`] without resetting the flag between actions.
+pub fn execute_action_sequence(
+    actions: &[Action],
+    target: &ExternalTarget,
+    monitor: &MonitorInfo,
+) -> Result<ExecutionReport, InputError> {
+    #[cfg(windows)]
+    {
+        imp::execute_action_sequence(actions, target, monitor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (actions, target, monitor);
         Err(InputError::Unsupported)
     }
 }
@@ -377,19 +427,22 @@ mod imp {
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN,
-        MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-        SetCursorPos, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE,
+        GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
         WHEEL_DELTA,
     };
 
     const MAX_TYPE_CHUNK: usize = 64;
     const ESC_INTERRUPT_MESSAGE: &str = "Esc pressionado duas vezes";
+    const USER_INPUT_INTERRUPT_MESSAGE: &str = "input físico do usuário detectado";
 
     fn activate_target(target: &ExternalTarget) -> Result<(), InputError> {
         if target.pid == std::process::id() {
@@ -624,6 +677,10 @@ mod imp {
         fn check_abort(&self) -> Result<(), InputError> {
             if self.monitor.aborted() {
                 Err(InputError::UserInterrupt(ESC_INTERRUPT_MESSAGE.to_string()))
+            } else if crate::hooks::takeover_requested() {
+                Err(InputError::UserInterrupt(
+                    USER_INPUT_INTERRUPT_MESSAGE.to_string(),
+                ))
             } else {
                 Ok(())
             }
@@ -840,9 +897,53 @@ mod imp {
         Ok(inputs.len())
     }
 
+    fn absolute_mouse_input(dx: i32, dy: i32) -> INPUT {
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn virtual_screen_bounds() -> Result<(i32, i32, i32, i32), InputError> {
+        let (left, top, width, height) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )
+        };
+        if width <= 0 || height <= 0 {
+            return Err(InputError::Injection(format!(
+                "virtual screen has invalid dimensions {width}x{height}"
+            )));
+        }
+        Ok((left, top, width, height))
+    }
+
     fn set_cursor(x: i32, y: i32) -> Result<(), InputError> {
-        unsafe { SetCursorPos(x, y) }
-            .map_err(|err| InputError::Injection(format!("SetCursorPos failed: {err}")))
+        let (left, top, width, height) = virtual_screen_bounds()?;
+        let (dx, dy) = absolute_mouse_coords(x, y, left, top, width, height);
+        // Cursor placement intentionally uses an absolute SendInput mouse move
+        // instead of SetCursorPos: SendInput events carry LLMHF_INJECTED, so
+        // the low-level takeover hook ignores our own cursor move instead of
+        // aborting the approved plan as physical user input.
+        let input = absolute_mouse_input(dx, dy);
+        send_inputs(&[input]).map(|_| ()).map_err(|err| match err {
+            InputError::Injection(message) => {
+                InputError::Injection(format!("SendInput absolute mouse move failed: {message}"))
+            }
+            other => other,
+        })
     }
 
     #[derive(Clone, Copy)]
@@ -1040,6 +1141,76 @@ mod imp {
         Ok(0)
     }
 
+    const MAX_SEQUENCE_ACTIONS: usize = 8;
+
+    fn prepare_actions<'a>(
+        actions: &'a [Action],
+        monitor: &MonitorInfo,
+    ) -> Result<Vec<PreparedAction<'a>>, InputError> {
+        if actions.is_empty() {
+            return Err(InputError::InvalidAction(
+                "a sequência de ações está vazia".to_string(),
+            ));
+        }
+        if actions.len() > MAX_SEQUENCE_ACTIONS {
+            return Err(InputError::InvalidAction(format!(
+                "a sequência excede o máximo de {MAX_SEQUENCE_ACTIONS} ações"
+            )));
+        }
+        actions
+            .iter()
+            .map(|action| prepare_action(action, monitor))
+            .collect()
+    }
+
+    fn run_prepared_actions(
+        prepared: Vec<PreparedAction<'_>>,
+        target: &ExternalTarget,
+        started: Instant,
+    ) -> Result<ExecutionReport, InputError> {
+        activate_target(target)?;
+        // Start each approved execution with a clean takeover flag. The hook
+        // ignores synthetic/injected events, so only physical user input sets
+        // it afterwards; validation errors above never reach this point.
+        crate::hooks::clear_takeover();
+        let esc_monitor = EscMonitor::start();
+        let ctx = ExecCtx {
+            target,
+            monitor: &esc_monitor,
+        };
+        ctx.verify_foreground()?;
+        let mut total_events = 0usize;
+        for prepared in prepared {
+            // Between/at the start of each action, abort on either double-Esc
+            // or physical takeover flagged during the previous action. The
+            // takeover flag is never cleared inside the loop.
+            ctx.check_abort()?;
+            ctx.verify_foreground()?;
+            let input_events = match prepared {
+                PreparedAction::Click { x, y } => click(x, y, MouseButton::Left, 1, &ctx)?,
+                PreparedAction::DoubleClick { x, y } => click(x, y, MouseButton::Left, 2, &ctx)?,
+                PreparedAction::RightClick { x, y } => click(x, y, MouseButton::Right, 1, &ctx)?,
+                PreparedAction::Move { x, y } => move_cursor(x, y, &ctx)?,
+                PreparedAction::Type { text } => type_text(text, &ctx)?,
+                PreparedAction::Key { vk, shift } => {
+                    let modifiers: &[u16] = if shift { &[VK_SHIFT] } else { &[] };
+                    execute_chord(modifiers, vk, &ctx)?
+                }
+                PreparedAction::Hotkey { modifiers, main_vk } => {
+                    execute_chord(&modifiers, main_vk, &ctx)?
+                }
+                PreparedAction::Scroll { point, amount } => scroll(point, amount, &ctx)?,
+                PreparedAction::Wait { ms } => wait_ms(ms, &ctx)?,
+            };
+            total_events += input_events;
+        }
+        Ok(ExecutionReport {
+            input_events: total_events,
+            duration_ms: started.elapsed().as_millis() as u64,
+            interrupted_by: None,
+        })
+    }
+
     pub(super) fn execute_action(
         action: &Action,
         target: &ExternalTarget,
@@ -1047,34 +1218,19 @@ mod imp {
     ) -> Result<ExecutionReport, InputError> {
         let started = Instant::now();
         let prepared = prepare_action(action, monitor)?;
-        activate_target(target)?;
-        let esc_monitor = EscMonitor::start();
-        let ctx = ExecCtx {
-            target,
-            monitor: &esc_monitor,
-        };
-        ctx.verify_foreground()?;
-        let input_events = match prepared {
-            PreparedAction::Click { x, y } => click(x, y, MouseButton::Left, 1, &ctx)?,
-            PreparedAction::DoubleClick { x, y } => click(x, y, MouseButton::Left, 2, &ctx)?,
-            PreparedAction::RightClick { x, y } => click(x, y, MouseButton::Right, 1, &ctx)?,
-            PreparedAction::Move { x, y } => move_cursor(x, y, &ctx)?,
-            PreparedAction::Type { text } => type_text(text, &ctx)?,
-            PreparedAction::Key { vk, shift } => {
-                let modifiers: &[u16] = if shift { &[VK_SHIFT] } else { &[] };
-                execute_chord(modifiers, vk, &ctx)?
-            }
-            PreparedAction::Hotkey { modifiers, main_vk } => {
-                execute_chord(&modifiers, main_vk, &ctx)?
-            }
-            PreparedAction::Scroll { point, amount } => scroll(point, amount, &ctx)?,
-            PreparedAction::Wait { ms } => wait_ms(ms, &ctx)?,
-        };
-        Ok(ExecutionReport {
-            input_events,
-            duration_ms: started.elapsed().as_millis() as u64,
-            interrupted_by: None,
-        })
+        run_prepared_actions(vec![prepared], target, started)
+    }
+
+    pub(super) fn execute_action_sequence(
+        actions: &[Action],
+        target: &ExternalTarget,
+        monitor: &MonitorInfo,
+    ) -> Result<ExecutionReport, InputError> {
+        let started = Instant::now();
+        // Validate/prepare every action before activating the target or
+        // injecting anything.
+        let prepared = prepare_actions(actions, monitor)?;
+        run_prepared_actions(prepared, target, started)
     }
 }
 
@@ -1123,6 +1279,68 @@ mod tests {
         assert_eq!(map_point_to_screen(point(0, 0), &offset), (1920, 200));
         assert_eq!(map_point_to_screen(point(500, 500), &offset), (2420, 450));
         assert_eq!(map_point_to_screen(point(1000, 1000), &offset), (2919, 699));
+    }
+
+    #[test]
+    fn absolute_mouse_coords_primary_screen_mapping() {
+        assert_eq!(absolute_mouse_coords(0, 0, 0, 0, 1920, 1080), (0, 0));
+        assert_eq!(
+            absolute_mouse_coords(1919, 1079, 0, 0, 1920, 1080),
+            (65_535, 65_535)
+        );
+        let (cx, cy) = absolute_mouse_coords(960, 540, 0, 0, 1920, 1080);
+        assert!((cx - 32_768).abs() <= 64, "cx={cx}");
+        assert!((cy - 32_768).abs() <= 64, "cy={cy}");
+        let (next_x, _) = absolute_mouse_coords(961, 0, 0, 0, 1920, 1080);
+        assert!(next_x > cx);
+    }
+
+    #[test]
+    fn absolute_mouse_coords_negative_origin_multi_monitor() {
+        assert_eq!(
+            absolute_mouse_coords(-1920, -1080, -1920, -1080, 3840, 2160),
+            (0, 0)
+        );
+        assert_eq!(
+            absolute_mouse_coords(1919, 1079, -1920, -1080, 3840, 2160),
+            (65_535, 65_535)
+        );
+        let (cx, cy) = absolute_mouse_coords(-1, -1, -1920, -1080, 3840, 2160);
+        assert!((cx - 32_768).abs() <= 64, "cx={cx}");
+        assert!((cy - 32_768).abs() <= 64, "cy={cy}");
+    }
+
+    #[test]
+    fn absolute_mouse_coords_clamps_and_handles_degenerate_extents() {
+        assert_eq!(
+            absolute_mouse_coords(-10_000, 50_000, 0, 0, 1920, 1080),
+            (0, 65_535)
+        );
+        assert_eq!(
+            absolute_mouse_coords(50_000, -10_000, 0, 0, 1920, 1080),
+            (65_535, 0)
+        );
+        assert_eq!(absolute_mouse_coords(500, 500, 0, 0, 0, 0), (0, 0));
+        assert_eq!(absolute_mouse_coords(500, 500, 0, 0, 1, 1), (0, 0));
+        assert_eq!(absolute_mouse_coords(500, 500, 0, 0, -5, 1080).0, 0);
+        assert_eq!(absolute_mouse_coords(500, 500, 0, 0, 1920, -1).1, 0);
+    }
+
+    #[test]
+    fn absolute_mouse_coords_round_trip_is_monotonic() {
+        let left = -1920i32;
+        let width = 3840i32;
+        let mut previous = 0;
+        for step in 0..=64 {
+            let x = left + (width - 1) * step / 64;
+            let (norm, _) = absolute_mouse_coords(x, 0, left, 0, width, 1080);
+            assert!((0..=65_535).contains(&norm));
+            assert!(norm >= previous);
+            let back = left + ((i64::from(norm) * i64::from(width - 1) + 32_767) / 65_535) as i32;
+            assert!((back - x).abs() <= 1, "x={x} norm={norm} back={back}");
+            previous = norm;
+        }
+        assert_eq!(previous, 65_535);
     }
 
     #[test]
@@ -1325,6 +1543,89 @@ mod tests {
         assert!(matches!(
             execute_action(&missing_text, &target, &mon),
             Err(InputError::InvalidAction(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execute_action_sequence_rejects_empty_and_oversized_sequences_before_activation() {
+        let mon = monitor(0, 0, 1920, 1080);
+        // Invalid target proves bounds rejection happens before activation.
+        let target = ExternalTarget::for_test(0, 424_242, "Notepad");
+
+        let empty: [Action; 0] = [];
+        assert!(matches!(
+            execute_action_sequence(&empty, &target, &mon),
+            Err(InputError::InvalidAction(_))
+        ));
+
+        let nine: Vec<Action> = (0..9).map(|_| Action::click(point(500, 500))).collect();
+        assert!(matches!(
+            execute_action_sequence(&nine, &target, &mon),
+            Err(InputError::InvalidAction(_))
+        ));
+
+        // 8 actions are within bounds; validation passes and activation fails
+        // for the invalid target without injecting anything.
+        let eight: Vec<Action> = (0..8).map(|_| Action::click(point(500, 500))).collect();
+        assert!(matches!(
+            execute_action_sequence(&eight, &target, &mon),
+            Err(InputError::TargetUnavailable(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execute_action_sequence_validates_all_actions_before_activation() {
+        let mon = monitor(0, 0, 1920, 1080);
+        // Invalid target proves validation happens before activation.
+        let target = ExternalTarget::for_test(0, 424_242, "Notepad");
+        let click = Action::click(point(500, 500));
+
+        let with_done = [click.clone(), Action::done("done")];
+        assert!(matches!(
+            execute_action_sequence(&with_done, &target, &mon),
+            Err(InputError::InvalidAction(kind)) if kind == "done"
+        ));
+
+        let ask = Action {
+            kind: ActionKind::Ask,
+            point: None,
+            text: Some("which field?".to_string()),
+            key: None,
+            amount: None,
+            reason: None,
+        };
+        let with_ask = [click.clone(), ask];
+        assert!(matches!(
+            execute_action_sequence(&with_ask, &target, &mon),
+            Err(InputError::InvalidAction(kind)) if kind == "ask"
+        ));
+
+        let bad_key = Action {
+            kind: ActionKind::Key,
+            point: None,
+            text: None,
+            key: Some("definitely_not_a_key".to_string()),
+            amount: None,
+            reason: None,
+        };
+        let with_bad_key = [click, bad_key];
+        assert!(matches!(
+            execute_action_sequence(&with_bad_key, &target, &mon),
+            Err(InputError::UnsupportedKey(_))
+        ));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn execute_action_sequence_is_unsupported_off_windows() {
+        let mon = monitor(0, 0, 1920, 1080);
+        let target = ExternalTarget::for_test(0, 424_242, "Notepad");
+        let actions = [Action::click(point(500, 500))];
+        assert!(matches!(
+            execute_action_sequence(&actions, &target, &mon),
+            Err(InputError::Unsupported)
         ));
     }
 

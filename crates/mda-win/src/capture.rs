@@ -1,6 +1,6 @@
 //! Public Windows capture facade.
 
-use crate::pipeline::{EmitReason, PipelineError};
+use crate::pipeline::{EmitReason, LatencySummary, PipelineError};
 use mda_platform::{
     CaptureConfig, Frame, MonitorInfo, PlatformError, PlatformResult, ScreenCapture,
 };
@@ -190,6 +190,14 @@ pub struct StreamStats {
     pub last_encode_ms: u64,
     pub avg_tick_ms: f64,
     pub avg_emit_interval_ms: f64,
+    #[serde(default)]
+    pub recent_capture_ms: LatencySummary,
+    #[serde(default)]
+    pub recent_encode_ms: LatencySummary,
+    #[serde(default)]
+    pub recent_tick_ms: LatencySummary,
+    #[serde(default)]
+    pub recent_emit_interval_ms: LatencySummary,
 }
 
 /// One emitted (change-gated or heartbeat) frame from the capture loop.

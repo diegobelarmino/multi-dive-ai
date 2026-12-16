@@ -5,6 +5,7 @@
 //! gate (sampled luma thumbnail) and a latest-frame-wins ring buffer.
 
 use mda_platform::{CaptureConfig, Frame};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -251,6 +252,73 @@ impl ChangeGate {
     }
 }
 
+/// Bounded latency summary over a recent sample window.
+///
+/// `p95_ms` uses the nearest-rank definition: rank = ceil(0.95 * samples),
+/// clamped to `1..=samples`, picking the value at that 1-based rank in the
+/// ascending sorted samples. An empty window reports all zeros.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LatencySummary {
+    pub samples: u32,
+    pub last_ms: u64,
+    pub avg_ms: f64,
+    pub min_ms: u64,
+    pub max_ms: u64,
+    pub p95_ms: u64,
+}
+
+/// Fixed-capacity sliding window of latency samples (in milliseconds).
+///
+/// Capacity is clamped to `1..=1024`. Recording past capacity evicts the
+/// oldest sample.
+#[derive(Debug, Clone)]
+pub struct LatencyWindow {
+    capacity: usize,
+    samples: VecDeque<u64>,
+}
+
+impl LatencyWindow {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.clamp(1, 1024);
+        Self {
+            capacity,
+            samples: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    pub fn record(&mut self, value_ms: u64) {
+        if self.samples.len() >= self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(value_ms);
+    }
+
+    pub fn summary(&self) -> LatencySummary {
+        if self.samples.is_empty() {
+            return LatencySummary::default();
+        }
+        let count = self.samples.len();
+        let mut sorted: Vec<u64> = self.samples.iter().copied().collect();
+        sorted.sort_unstable();
+        let sum: u128 = sorted.iter().map(|&value| u128::from(value)).sum();
+        // Nearest-rank p95: ceil(95 * count / 100), clamped to 1..=count.
+        let rank = (count as u64 * 95).div_ceil(100).max(1) as usize;
+        LatencySummary {
+            samples: count as u32,
+            last_ms: self.samples.back().copied().unwrap_or(0),
+            avg_ms: sum as f64 / count as f64,
+            min_ms: sorted.first().copied().unwrap_or(0),
+            max_ms: sorted.last().copied().unwrap_or(0),
+            p95_ms: sorted[rank.min(count) - 1],
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+}
+
 /// Bounded, newest-first ring of frames (latest-frame-wins streaming).
 #[derive(Debug, Clone)]
 pub struct FrameRing {
@@ -427,5 +495,65 @@ mod tests {
             .unwrap()
             .as_millis();
         assert!(millis <= now + 1);
+    }
+
+    #[test]
+    fn latency_window_empty_summary_is_zeroed() {
+        let mut window = LatencyWindow::new(64);
+        let summary = window.summary();
+        assert_eq!(summary, LatencySummary::default());
+        assert_eq!(summary.samples, 0);
+        assert_eq!(summary.avg_ms, 0.0);
+        assert_eq!(summary.p95_ms, 0);
+        window.clear();
+        assert_eq!(window.summary(), LatencySummary::default());
+    }
+
+    #[test]
+    fn latency_window_reports_ordered_statistics() {
+        let mut window = LatencyWindow::new(100);
+        for value in 1..=100u64 {
+            window.record(value);
+        }
+        let summary = window.summary();
+        assert_eq!(summary.samples, 100);
+        assert_eq!(summary.last_ms, 100);
+        assert_eq!(summary.min_ms, 1);
+        assert_eq!(summary.max_ms, 100);
+        assert!((summary.avg_ms - 50.5).abs() < f64::EPSILON);
+        // nearest-rank p95 for 100 samples is the 95th value.
+        assert_eq!(summary.p95_ms, 95);
+    }
+
+    #[test]
+    fn latency_window_is_bounded_and_evicts_oldest() {
+        let mut window = LatencyWindow::new(3);
+        for value in [10, 20, 30, 40] {
+            window.record(value);
+        }
+        let summary = window.summary();
+        assert_eq!(summary.samples, 3);
+        assert_eq!(summary.last_ms, 40);
+        assert_eq!(summary.min_ms, 20);
+        assert_eq!(summary.max_ms, 40);
+        assert_eq!(summary.avg_ms, 30.0);
+        assert_eq!(summary.p95_ms, 40);
+    }
+
+    #[test]
+    fn latency_window_capacity_is_clamped() {
+        let mut single = LatencyWindow::new(0);
+        single.record(5);
+        single.record(9);
+        let summary = single.summary();
+        assert_eq!(summary.samples, 1);
+        assert_eq!(summary.min_ms, 9);
+        assert_eq!(summary.max_ms, 9);
+
+        let mut capped = LatencyWindow::new(usize::MAX);
+        for value in 0..1100u64 {
+            capped.record(value);
+        }
+        assert_eq!(capped.summary().samples, 1024);
     }
 }

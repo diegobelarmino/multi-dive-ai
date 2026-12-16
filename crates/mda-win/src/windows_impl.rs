@@ -5,7 +5,7 @@ use crate::capture::{
     CaptureBackend, CaptureError, CapturedFrame, StreamControl, StreamOptions, StreamStats,
     StreamSummary, StreamUpdate,
 };
-use crate::pipeline::{encode_bgra_to_jpeg, luma_thumbnail, ChangeGate};
+use crate::pipeline::{encode_bgra_to_jpeg, luma_thumbnail, ChangeGate, LatencyWindow};
 use mda_platform::{CaptureConfig, MonitorInfo};
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
@@ -519,6 +519,10 @@ where
     let monitors = raw_monitors()?;
     let target = select_monitor(&monitors, options.monitor_id.as_deref())?.clone();
     let mut stats = StreamStats::default();
+    let mut recent_capture = LatencyWindow::new(64);
+    let mut recent_encode = LatencyWindow::new(64);
+    let mut recent_tick = LatencyWindow::new(64);
+    let mut recent_emit_interval = LatencyWindow::new(64);
     let mut gate = ChangeGate::new(options.change_threshold, heartbeat);
     let mut seq = 0u64;
     let mut backend = CaptureBackend::Wgc;
@@ -630,6 +634,7 @@ where
                     Ok((pixels, width, height)) => {
                         last_frame = Some((pixels, width, height));
                         tick_capture_ms = extract_started.elapsed().as_millis() as u64;
+                        recent_capture.record(tick_capture_ms);
                     }
                     Err(err) => return Err(err),
                 }
@@ -653,6 +658,7 @@ where
             let capture_started = Instant::now();
             let (pixels, width, height) = capture_gdi(&target)?;
             tick_capture_ms = capture_started.elapsed().as_millis() as u64;
+            recent_capture.record(tick_capture_ms);
             last_frame = Some((pixels, width, height));
         }
 
@@ -671,10 +677,16 @@ where
             let encode_started = Instant::now();
             let encoded = encode_bgra_to_jpeg(pixels, *width, *height, max_edge, jpeg_quality)?;
             let encode_ms = encode_started.elapsed().as_millis() as u64;
+            recent_encode.record(encode_ms);
             let emitted_at = Instant::now();
-            let emit_interval_ms = last_emit_at
-                .map(|last| emitted_at.duration_since(last).as_millis() as f64)
-                .unwrap_or(0.0);
+            let emit_interval_ms = match last_emit_at {
+                Some(last) => {
+                    let interval_ms = emitted_at.duration_since(last).as_millis() as u64;
+                    recent_emit_interval.record(interval_ms);
+                    interval_ms as f64
+                }
+                None => 0.0,
+            };
             last_emit_at = Some(emitted_at);
             if stats.frames_emitted > 0 {
                 let count = stats.frames_emitted as f64;
@@ -686,6 +698,10 @@ where
             stats.frames_emitted += 1;
             stats.last_encode_ms = encode_ms;
             stats.last_capture_ms = tick_capture_ms;
+            stats.recent_capture_ms = recent_capture.summary();
+            stats.recent_encode_ms = recent_encode.summary();
+            stats.recent_tick_ms = recent_tick.summary();
+            stats.recent_emit_interval_ms = recent_emit_interval.summary();
             seq += 1;
             let update = StreamUpdate {
                 seq,
@@ -712,10 +728,21 @@ where
         }
 
         tick_count += 1;
-        total_tick_ms += tick_started.elapsed().as_secs_f64() * 1000.0;
+        let tick_ms = tick_started.elapsed();
+        total_tick_ms += tick_ms.as_secs_f64() * 1000.0;
+        recent_tick.record(tick_ms.as_millis() as u64);
         stats.avg_tick_ms = total_tick_ms / tick_count as f64;
+        // Materialize the summary only in the emitted-update block above and
+        // in the final summary after the loop, avoiding allocation/sorting on
+        // every skipped tick. Emitted updates and the final summary still
+        // compute from the full recorded window.
         next_tick = advance_tick(next_tick, interval);
     }
+
+    stats.recent_capture_ms = recent_capture.summary();
+    stats.recent_encode_ms = recent_encode.summary();
+    stats.recent_tick_ms = recent_tick.summary();
+    stats.recent_emit_interval_ms = recent_emit_interval.summary();
 
     Ok(StreamSummary {
         frames_seen: stats.frames_seen,

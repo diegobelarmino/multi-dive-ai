@@ -25,5 +25,6 @@ mda-safety = { path = "../crates/mda-safety" }
 mda-provider = { path = "../crates/mda-provider" }
 mda-session = { path = "../crates/mda-session" }
 mda-ocm = { path = "../crates/mda-ocm" }
+mda-mcp = { path = "../crates/mda-mcp" }
 mda-platform = { path = "../crates/mda-platform" }
 mda-win = { path = "../crates/mda-win" }
