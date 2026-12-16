@@ -53,8 +53,22 @@ code comments, commit messages, and technical docs are in English unless noted.
   `continue_cycle=true`) require the same trimmed goal as the stored plan, an opt-in fresh
   screenshot and at least one executed step; only executed steps are summarized (bounded to
   24, truncated) in the history messages, and the previous plan is still cleared/validated
-  as before. Cycles never bypass per-step approval or execute anything. Tests use local TCP
-  mock servers / fake transports, not the real API.
+  as before. Cycles never bypass per-step approval or execute anything; the persisted
+  `auto_replan` toggle only schedules the next cycle after a step is explicitly executed
+  (same goal, opt-in fresh screenshot, Background/Drive mode, key present). Tests use local
+  TCP mock servers / fake transports, not the real API.
+- **Multi-monitor plan contract:** `run_dry_run_plan` selects the monitor containing the
+  target window (center → largest overlap → primary), captures the opt-in screenshot from
+  **that** monitor and stores its exact geometry in `StoredPlan.monitor` (`PlanMonitor`:
+  id + x/y/width/height). Guide/preview overlay and `execute_plan_step` must resolve the
+  stored monitor via `resolve_plan_monitor` and refuse with a new-plan error if the id or
+  geometry changed; planner coordinates are normalized against that monitor (not always
+  the primary). `mda-session` prompt text reflects the target monitor.
+- **Settings persistence:** `PrivacyState` loads/saves `PersistedSettings` at
+  `%APPDATA%\MultiDiveAI\settings.json` (or XDG/HOME fallback) containing only
+  `excluded_processes` (normalized/deduped; invalid entries dropped on load) and
+  `auto_replan`; private mode is intentionally not persisted. `set_excluded_apps` and
+  `set_auto_replan` persist; failures are surfaced as command errors.
 - **Approved execution (`mda-win/src/input.rs`, `uia.rs` + Tauri):** `run_dry_run_plan`
   itself never injects input; execution is the separate `execute_plan_step` command and
   only works in executable modes (`ExecutionMode::{Preview,Guide,Background,Drive}`;

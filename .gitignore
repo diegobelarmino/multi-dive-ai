@@ -10,5 +10,6 @@ target/
 *.tgz
 .DS_Store
 Thumbs.db
+multidive-data/
 src-tauri/gen/
 src-tauri/target/

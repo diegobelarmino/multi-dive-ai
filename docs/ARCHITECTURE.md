@@ -222,8 +222,14 @@ Traits para:
 ### Fluxo de execução aprovada (fase 2, parcial)
 
 1. Um plano concluído e não cancelado é guardado só em memória (`StoredPlan`: id, token,
-   passos, alvo aprovado). Um novo plano limpa o anterior; geração de plano e execução são
-   serializadas por `ExecutionState.phase` (idle/planning/executing, com guard RAII).
+   objetivo, passos, alvo aprovado, `PlanMonitor`). O `PlanMonitor` é escolhido pelo centro
+   do alvo (maior interseção/primário como fallback), a captura opt-in usa esse monitor e
+   coordenadas/overlay/execução exigem id+geometria exatos (senão é preciso novo plano).
+   Um novo plano limpa o anterior; geração de plano e execução são serializadas por
+   `ExecutionState.phase` (idle/planning/executing, com guard RAII). Apps excluídos e o
+   toggle de replanejamento automático são persistidos em `%APPDATA%\MultiDiveAI\settings.json`
+   (modo privado não é persistido). No modo contínuo, após um passo aprovado ser executado,
+   o frontend agenda `run_dry_run_plan(continueCycle=true)` com o mesmo objetivo e frame novo.
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` só
    aceita modo **Background** ou **Drive** (nunca Preview/Guide), token não vazio e fase
    idle. Valida id do plano/token, passo existente e não executado, não

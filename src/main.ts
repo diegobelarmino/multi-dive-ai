@@ -36,6 +36,10 @@ interface PrivacyStatus {
   excludedProcesses: string[];
 }
 
+interface AppSettingsStatus {
+  autoReplan: boolean;
+}
+
 type ExecutionMode = "preview" | "guide" | "background" | "drive";
 
 interface AccessibilityBounds {
@@ -249,6 +253,7 @@ const planCancelBtn = byId<HTMLButtonElement>("plan-cancel-btn");
 const planCycleBtn = byId<HTMLButtonElement>("plan-cycle-btn");
 const overlayHideBtn = byId<HTMLButtonElement>("overlay-hide-btn");
 const planShotSwitch = byId<HTMLInputElement>("plan-shot-switch");
+const planAutoSwitch = byId<HTMLInputElement>("plan-auto-switch");
 const planState = byId<HTMLSpanElement>("plan-state");
 const planHint = byId<HTMLSpanElement>("plan-hint");
 const planSteps = byId<HTMLOListElement>("plan-steps");
@@ -276,6 +281,8 @@ let executionMode: ExecutionMode = "preview";
 let planCycleAvailable = false;
 let lastPlanGoal = "";
 let privacyState: PrivacyStatus = { privateMode: false, excludedProcesses: [] };
+let autoReplanEnabled = false;
+let autoReplanTimer: number | undefined;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -463,6 +470,72 @@ function privacyOutputMessage(message: string, isError: boolean): void {
   privacyOutput.hidden = false;
   privacyOutput.classList.toggle("error", isError);
   privacyOutput.textContent = message;
+}
+
+function applyAutoReplan(enabled: boolean): void {
+  autoReplanEnabled = enabled;
+  planAutoSwitch.checked = enabled;
+}
+
+async function loadAppSettings(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    const status = await invoke<AppSettingsStatus>("get_app_settings");
+    applyAutoReplan(status.autoReplan);
+  } catch (error) {
+    showToast(`Não foi possível ler as configurações: ${String(error)}`);
+  }
+}
+
+async function toggleAutoReplan(enabled: boolean): Promise<void> {
+  if (!isTauri) {
+    applyAutoReplan(enabled);
+    return;
+  }
+  planAutoSwitch.disabled = true;
+  try {
+    const status = await invoke<AppSettingsStatus>("set_auto_replan", { enabled });
+    applyAutoReplan(status.autoReplan);
+    showToast(
+      status.autoReplan
+        ? "Replanejamento automático ativado: após executar um passo aprovado, o próximo plano é gerado com um frame novo (aprovação por passo continua)."
+        : "Replanejamento automático desativado.",
+    );
+  } catch (error) {
+    applyAutoReplan(!enabled);
+    showToast(`Não foi possível salvar a configuração: ${String(error)}`);
+  } finally {
+    planAutoSwitch.disabled = false;
+  }
+}
+
+function scheduleAutoReplan(goal: string, outcome: ExecuteOutcome): void {
+  if (!autoReplanEnabled || outcome.status !== "executed") return;
+  if (executionMode !== "background" && executionMode !== "drive") return;
+  if (!appInfo?.apiKeyPresent) return;
+  if (goal !== lastPlanGoal) return;
+  if (!planShotSwitch.checked) {
+    showToast(
+      "Replanejamento automático requer 'Anexar frame da tela (opt-in)' ativo para capturar a tela atualizada.",
+    );
+    return;
+  }
+  window.clearTimeout(autoReplanTimer);
+  autoReplanTimer = window.setTimeout(() => {
+    if (
+      !autoReplanEnabled ||
+      executionMode === "preview" ||
+      executionMode === "guide" ||
+      planRunning ||
+      planExecuting ||
+      privacyState.privateMode
+    ) {
+      return;
+    }
+    const currentGoal = promptInput.value.trim();
+    if (!currentGoal || currentGoal !== lastPlanGoal) return;
+    void runPlan(true);
+  }, 600);
 }
 
 async function loadPrivacyState(): Promise<void> {
@@ -1618,6 +1691,7 @@ async function executePlanStepClick(
       showToast(
         `Passo ${step.sequence} executado em ${outcome.durationMs} ms (${outcome.inputEvents} eventos de input).`,
       );
+      scheduleAutoReplan(lastPlanGoal, outcome);
       return;
     }
     showToast(outcome.message || `Status da execução: ${outcome.status}`);
@@ -1973,6 +2047,7 @@ async function bootstrap(): Promise<void> {
   }
   void checkOcm();
   void loadPrivacyState();
+  void loadAppSettings();
   void setupGlobalStopEvents();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
@@ -2011,6 +2086,9 @@ liveBtn.addEventListener("click", () => void togglePerception());
 planBtn.addEventListener("click", () => void runPlan());
 planCancelBtn.addEventListener("click", () => void cancelPlan());
 planCycleBtn.addEventListener("click", () => void runPlan(true));
+planAutoSwitch.addEventListener("change", () => {
+  void toggleAutoReplan(planAutoSwitch.checked);
+});
 overlayHideBtn.addEventListener("click", () => void hideGuideOverlay());
 uiaBtn.addEventListener("click", () => void inspectUia());
 

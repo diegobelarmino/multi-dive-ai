@@ -219,8 +219,15 @@ Traits for:
 ### Approved execution flow (Phase 2, partial)
 
 1. A completed, non-cancelled plan is stored in memory only (`StoredPlan`: id, token,
-   steps, approved target). A new plan clears the previous one; plan generation and
-   execution are serialized by `ExecutionState.phase` (idle/planning/executing, RAII guard).
+   goal, steps, approved target, `PlanMonitor`). `PlanMonitor` is chosen from the target
+   center (largest overlap/primary fallback), the opt-in screenshot captures that monitor,
+   and coordinates/overlay/execution require exact id + geometry (otherwise a new plan is
+   required). A new plan clears the previous one; plan generation and execution are
+   serialized by `ExecutionState.phase` (idle/planning/executing, RAII guard). Excluded
+   apps and the auto-replan toggle are persisted to `%APPDATA%\MultiDiveAI\settings.json`
+   (private mode is intentionally not persisted). In continuous mode, after an approved
+   step is executed the frontend schedules `run_dry_run_plan(continueCycle=true)` with the
+   same goal and a fresh frame.
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` only
    accepts **Background** or **Drive** mode (never Preview/Guide), a non-empty token and the
    idle phase. It validates plan id/token, an existing, non-executed,

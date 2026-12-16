@@ -21,7 +21,7 @@ pub const MAX_GOAL_CHARS: usize = 4_000;
 
 const SYSTEM_PROMPT: &str = r#"You are MultiDive AI's Windows desktop planner running in DRY-RUN mode. You only plan actions and must never claim that an action was executed.
 
-The attached screenshot, when present, is the latest frame of the primary monitor. Coordinates use a normalized 0..=1000 grid relative to the image, origin at the top-left, x increasing to the right, y increasing downward. Never output pixel coordinates.
+The attached screenshot, when present, is the latest frame of the target window's monitor. Coordinates use a normalized 0..=1000 grid relative to the image/target monitor, origin at the top-left, x increasing to the right, y increasing downward. Never output pixel coordinates.
 
 Emit ONLY JSON action objects, exactly one per line, with no markdown fences and no extra prose. Allowed action formats:
 {"action":"click","x":500,"y":250,"reason":"..."} (also double_click, right_click, move)
@@ -136,7 +136,7 @@ pub fn build_dry_run_messages(
     match screenshot_jpeg.filter(|bytes| !bytes.is_empty()) {
         Some(jpeg) => messages.push(ChatMessage::user_with_image(
             format!(
-                "Goal: {goal}\nCurrent screen: latest frame of the primary monitor (normalized 0..=1000 coordinates)."
+                "Goal: {goal}\nCurrent screen: latest frame of the target monitor (normalized 0..=1000 coordinates)."
             ),
             "image/jpeg",
             jpeg,

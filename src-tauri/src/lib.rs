@@ -21,6 +21,7 @@ use mda_win::{
     WindowsCapture,
 };
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -69,10 +70,133 @@ impl ExecutionMode {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct PersistedSettings {
+    excluded_processes: Vec<String>,
+    auto_replan: bool,
+}
+
+fn settings_file_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata)
+            .join("MultiDiveAI")
+            .join("settings.json");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg)
+            .join("multi-dive-ai")
+            .join("settings.json");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("multi-dive-ai")
+            .join("settings.json");
+    }
+    PathBuf::from("multidive-settings.json")
+}
+
+fn load_settings_from_path(path: &Path) -> PersistedSettings {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return PersistedSettings::default();
+    };
+    let mut settings: PersistedSettings = serde_json::from_str(&text).unwrap_or_default();
+    let valid: Vec<String> = settings
+        .excluded_processes
+        .iter()
+        .filter_map(|raw| normalize_excluded_apps(std::slice::from_ref(raw)).ok())
+        .flatten()
+        .collect();
+    settings.excluded_processes = normalize_excluded_apps(&valid).unwrap_or_default();
+    settings
+}
+
+fn save_settings_to_path(path: &Path, settings: &PersistedSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("Falha ao criar diretório de configurações: {err}"))?;
+    }
+    let text = serde_json::to_string_pretty(settings)
+        .map_err(|err| format!("Falha ao serializar configurações: {err}"))?;
+    std::fs::write(path, text)
+        .map_err(|err| format!("Falha ao salvar configurações em {}: {err}", path.display()))
+}
+
 struct PrivacyState {
     private_mode: Mutex<bool>,
     excluded_processes: Mutex<Vec<String>>,
+    auto_replan: Mutex<bool>,
+    settings_path: PathBuf,
+}
+
+impl Default for PrivacyState {
+    fn default() -> Self {
+        let settings_path = settings_file_path();
+        let persisted = load_settings_from_path(&settings_path);
+        Self {
+            private_mode: Mutex::new(false),
+            excluded_processes: Mutex::new(persisted.excluded_processes),
+            auto_replan: Mutex::new(persisted.auto_replan),
+            settings_path,
+        }
+    }
+}
+
+impl PrivacyState {
+    fn persist(&self) -> Result<(), String> {
+        let excluded_processes = self
+            .excluded_processes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let auto_replan = *self
+            .auto_replan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        save_settings_to_path(
+            &self.settings_path,
+            &PersistedSettings {
+                excluded_processes,
+                auto_replan,
+            },
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppSettingsStatus {
+    auto_replan: bool,
+}
+
+fn app_settings_status_of(state: &AppState) -> AppSettingsStatus {
+    AppSettingsStatus {
+        auto_replan: *state
+            .privacy
+            .auto_replan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    }
+}
+
+#[tauri::command]
+fn get_app_settings(state: State<AppState>) -> AppSettingsStatus {
+    app_settings_status_of(&state)
+}
+
+#[tauri::command]
+fn set_auto_replan(enabled: bool, state: State<AppState>) -> Result<AppSettingsStatus, String> {
+    {
+        let mut flag = state
+            .privacy
+            .auto_replan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *flag = enabled;
+    }
+    state.privacy.persist()?;
+    Ok(app_settings_status_of(&state))
 }
 
 const MAX_EXCLUDED_APPS: usize = 64;
@@ -250,6 +374,7 @@ fn set_excluded_apps(
     if let Ok(mut guard) = state.privacy.excluded_processes.lock() {
         *guard = normalized;
     }
+    state.privacy.persist()?;
     let excluded = state
         .privacy
         .excluded_processes
@@ -404,6 +529,52 @@ struct ExecutionState {
     last_overlay_payload: Mutex<Option<OverlayPayload>>,
 }
 
+/// Monitor geometry that the planner's normalized coordinates were bound to
+/// when the plan was generated. Capture, overlay and execution must all use
+/// this exact monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PlanMonitor {
+    id: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl PlanMonitor {
+    fn from_info(monitor: &MonitorInfo) -> Self {
+        Self {
+            id: monitor.id.clone(),
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+        }
+    }
+
+    fn matches(&self, monitor: &MonitorInfo) -> bool {
+        self.id == monitor.id
+            && self.x == monitor.x
+            && self.y == monitor.y
+            && self.width == monitor.width
+            && self.height == monitor.height
+    }
+}
+
+fn resolve_plan_monitor(
+    monitors: &[MonitorInfo],
+    stored: &PlanMonitor,
+) -> Result<MonitorInfo, String> {
+    monitors
+        .iter()
+        .find(|monitor| stored.matches(monitor))
+        .cloned()
+        .ok_or_else(|| {
+            "O monitor aprovado do plano não está mais disponível ou mudou de posição/resolução. Gere um novo plano."
+                .to_string()
+        })
+}
+
 #[derive(Clone)]
 struct StoredPlan {
     plan_id: u64,
@@ -415,6 +586,8 @@ struct StoredPlan {
     /// is only allowed while the current external foreground target is the
     /// same window/process.
     target: Option<ExternalTarget>,
+    /// Monitor whose coordinate space the plan steps use.
+    monitor: PlanMonitor,
     pending_confirmation: Option<PendingConfirmation>,
 }
 
@@ -2169,7 +2342,7 @@ fn continue_cycle_history(
 
 /// Capture a fresh frame only when the caller explicitly opts in. Frames from
 /// perception are never reused across requests or kept for later uploads.
-fn acquire_plan_screenshot(include: bool) -> Option<Vec<u8>> {
+fn acquire_plan_screenshot(include: bool, monitor_id: Option<&str>) -> Option<Vec<u8>> {
     if !include {
         return None;
     }
@@ -2177,10 +2350,11 @@ fn acquire_plan_screenshot(include: bool) -> Option<Vec<u8>> {
     let config = CaptureConfig {
         max_edge: 1280,
         jpeg_quality: 78,
+        monitor_id: monitor_id.map(str::to_string),
         ..CaptureConfig::default()
     };
     capture
-        .capture_encoded(None, &config)
+        .capture_encoded(monitor_id, &config)
         .ok()
         .map(|frame| frame.jpeg)
 }
@@ -2419,39 +2593,47 @@ async fn run_dry_run_plan(
     };
     let cancel_capture = cancel.clone();
     let execution_capture = execution.clone();
-    let (screenshot, observed_target) = tauri::async_runtime::spawn_blocking(move || {
-        if cancel_capture.load(Ordering::Relaxed) {
-            return (None, None);
-        }
-        let mut observed_target: Option<ExternalTarget> = None;
-        if include {
-            // Hide our window while capturing so the attached screenshot shows
-            // the previous external target instead of the MultiDive UI. Also
-            // capture the revealed target as the approved execution target.
-            for _ in 0..12 {
-                if cancel_capture.load(Ordering::Relaxed) {
-                    return (None, None);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                if let Some(target) = mda_win::input::external_foreground_target() {
-                    if let Ok(mut slot) = execution_capture.last_target.lock() {
-                        *slot = Some(target.clone());
+    let fallback_target = target_at_plan_start.clone();
+    let (screenshot, observed_target, plan_monitor) =
+        tauri::async_runtime::spawn_blocking(move || {
+            if cancel_capture.load(Ordering::Relaxed) {
+                return (None, None, None);
+            }
+            let mut observed_target: Option<ExternalTarget> = None;
+            if include {
+                // Hide our window while capturing so the attached screenshot shows
+                // the previous external target instead of the MultiDive UI. Also
+                // capture the revealed target as the approved execution target.
+                for _ in 0..12 {
+                    if cancel_capture.load(Ordering::Relaxed) {
+                        return (None, None, None);
                     }
-                    observed_target = Some(target);
-                    std::thread::sleep(Duration::from_millis(40));
-                    break;
+                    std::thread::sleep(Duration::from_millis(20));
+                    if let Some(target) = mda_win::input::external_foreground_target() {
+                        if let Ok(mut slot) = execution_capture.last_target.lock() {
+                            *slot = Some(target.clone());
+                        }
+                        observed_target = Some(target);
+                        std::thread::sleep(Duration::from_millis(40));
+                        break;
+                    }
                 }
             }
-        }
-        let shot = acquire_plan_screenshot(include);
-        if cancel_capture.load(Ordering::Relaxed) {
-            (None, None)
-        } else {
-            (shot, observed_target)
-        }
-    })
-    .await
-    .map_err(|err| format!("plan capture task failed: {err}"))?;
+            let monitor_target = observed_target.clone().or(fallback_target);
+            let target_bounds = monitor_target.as_ref().map(|target| target.bounds());
+            let monitors = WindowsCapture::new().list_monitors().unwrap_or_default();
+            let plan_monitor =
+                select_monitor_for_target(&monitors, target_bounds).map(PlanMonitor::from_info);
+            let shot =
+                acquire_plan_screenshot(include, plan_monitor.as_ref().map(|m| m.id.as_str()));
+            if cancel_capture.load(Ordering::Relaxed) {
+                (None, None, None)
+            } else {
+                (shot, observed_target, plan_monitor)
+            }
+        })
+        .await
+        .map_err(|err| format!("plan capture task failed: {err}"))?;
     if let Some(guard) = reveal_guard.as_mut() {
         guard.reveal();
     }
@@ -2461,6 +2643,8 @@ async fn run_dry_run_plan(
         drop(registration);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
+    let plan_monitor =
+        plan_monitor.ok_or_else(|| "Nenhum monitor disponível para gerar o plano.".to_string())?;
 
     let messages = build_dry_run_messages(&goal, screenshot.as_deref(), &history)
         .map_err(map_session_error)?;
@@ -2566,6 +2750,7 @@ async fn run_dry_run_plan(
                         })
                         .collect(),
                     target: target_snapshot,
+                    monitor: plan_monitor,
                     pending_confirmation: None,
                 };
                 if let Ok(mut slot) = execution.last_plan.lock() {
@@ -2773,7 +2958,7 @@ fn show_step_overlay(
     else {
         return Err("Token de correlação do plano ausente. Gere um novo plano.".to_string());
     };
-    let (action, approved_target) = {
+    let (action, approved_target, plan_monitor) = {
         let last_plan = execution
             .last_plan
             .lock()
@@ -2791,7 +2976,7 @@ fn show_step_overlay(
                     .to_string(),
             );
         };
-        (action, target)
+        (action, target, plan.monitor.clone())
     };
     let target = execution
         .last_target
@@ -2811,12 +2996,10 @@ fn show_step_overlay(
     let monitors = WindowsCapture::new()
         .list_monitors()
         .map_err(|err| format!("Falha ao listar monitores para o overlay: {err}"))?;
-    // Planner coordinates are normalized against the primary monitor (same
-    // contract as the attached dry-run screenshot), so Guide overlay and
-    // execution must map points inside that same monitor.
-    let monitor = select_monitor_for_target(&monitors, None)
-        .ok_or_else(|| "Nenhum monitor disponível para posicionar o overlay.".to_string())?;
-    let annotation = guide_annotation(sequence, &action, target_bounds, monitor);
+    // Planner coordinates are normalized against the monitor stored with the
+    // plan (the target's monitor when the plan was generated).
+    let monitor = resolve_plan_monitor(&monitors, &plan_monitor)?;
+    let annotation = guide_annotation(sequence, &action, target_bounds, &monitor);
     let label = annotation
         .label
         .clone()
@@ -2995,7 +3178,7 @@ async fn execute_plan_step(
         return Err("Token de correlação do plano ausente. Gere um novo plano.".to_string());
     };
 
-    let (decision, approved_target) = {
+    let (decision, approved_target, plan_monitor) = {
         let mut last_plan = execution
             .last_plan
             .lock()
@@ -3007,6 +3190,7 @@ async fn execute_plan_step(
             );
         };
         let approved_target = plan.target.clone();
+        let plan_monitor = plan.monitor.clone();
         let decision = prepare_step_for_execution(
             plan_id,
             plan,
@@ -3016,7 +3200,7 @@ async fn execute_plan_step(
             confirmation_token.as_deref(),
             &gate,
         )?;
-        (decision, approved_target)
+        (decision, approved_target, plan_monitor)
     };
 
     let approved_target = approved_target.ok_or_else(|| {
@@ -3063,11 +3247,8 @@ async fn execute_plan_step(
     let monitors = capture
         .list_monitors()
         .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
-    // Same primary-monitor coordinate space as the dry-run planner contract
-    // and Guide overlay (not the target's monitor, which could be secondary).
-    let monitor = select_monitor_for_target(&monitors, None)
-        .cloned()
-        .ok_or_else(|| "Nenhum monitor disponível para execução.".to_string())?;
+    // Same monitor coordinate space that was stored with the dry-run plan.
+    let monitor = resolve_plan_monitor(&monitors, &plan_monitor)?;
 
     let action_worker = action.clone();
     let target_worker = target.clone();
@@ -3291,6 +3472,8 @@ pub fn run() {
             get_privacy_status,
             set_private_mode,
             set_excluded_apps,
+            get_app_settings,
+            set_auto_replan,
             hide_overlay,
             get_overlay_payload,
             get_uia_snapshot,
@@ -3513,6 +3696,61 @@ mod tests {
     }
 
     #[test]
+    fn persisted_settings_roundtrip_and_drop_invalid_exclusions() {
+        let dir = std::env::temp_dir().join(format!(
+            "mda-settings-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = dir.join("settings.json");
+        let settings = PersistedSettings {
+            excluded_processes: vec!["Notepad.exe".to_string()],
+            auto_replan: true,
+        };
+        save_settings_to_path(&path, &settings).unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(loaded.excluded_processes, vec!["notepad.exe"]);
+        assert!(loaded.auto_replan);
+
+        std::fs::write(
+            &path,
+            r#"{"excludedProcesses":["C:\\evil.exe","ok.exe","ok"],"autoReplan":false}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(loaded.excluded_processes, vec!["ok.exe"]);
+        assert!(!loaded.auto_replan);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            load_settings_from_path(&dir.join("missing.json")).excluded_processes,
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn plan_monitor_requires_exact_id_and_geometry() {
+        let monitors = vec![
+            test_monitor("left", -1920, 0, 1920, 1080, false),
+            test_monitor("primary", 0, 0, 1920, 1080, true),
+        ];
+        let stored = PlanMonitor::from_info(&monitors[0]);
+        assert_eq!(resolve_plan_monitor(&monitors, &stored).unwrap().id, "left");
+        let moved = PlanMonitor {
+            x: -1919,
+            ..stored.clone()
+        };
+        assert!(resolve_plan_monitor(&monitors, &moved)
+            .unwrap_err()
+            .contains("monitor"));
+        let missing = PlanMonitor {
+            id: "gone".to_string(),
+            ..stored
+        };
+        assert!(resolve_plan_monitor(&monitors, &missing).is_err());
+        assert!(resolve_plan_monitor(&[], &PlanMonitor::from_info(&monitors[0])).is_err());
+    }
+
+    #[test]
     fn guide_selects_monitor_by_target_center_then_overlap_then_primary() {
         let monitors = vec![
             test_monitor("left", -1920, 0, 1920, 1080, false),
@@ -3728,7 +3966,7 @@ mod tests {
         assert!(!include_plan_screenshot(None));
         assert!(!include_plan_screenshot(Some(false)));
         assert!(include_plan_screenshot(Some(true)));
-        assert_eq!(acquire_plan_screenshot(false), None);
+        assert_eq!(acquire_plan_screenshot(false, None), None);
     }
 
     fn live_gate() -> SafetyGate {
@@ -3755,6 +3993,13 @@ mod tests {
             goal: "test goal".to_string(),
             steps,
             target: None,
+            monitor: PlanMonitor {
+                id: "primary".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
             pending_confirmation: None,
         }
     }
