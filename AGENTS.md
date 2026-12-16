@@ -82,15 +82,18 @@ code comments, commit messages, and technical docs are in English unless noted.
   target snapshot (handle + PID + window bounds) must match the current external foreground
   target (otherwise require a new plan), and plan/execution are serialized by
   `ExecutionState.phase`. **Drive** additionally keeps exact foreground HWND +
-  `WindowFromPoint` checks, modifier cleanup, and abort on double-Esc (600 ms) or focus
-  takeover. **Background** (`uia.rs`) must stay injection-free: no `SendInput`,
+  `WindowFromPoint` checks, modifier cleanup, clears the takeover flag before
+  `activate_target` (never after activation or inside the action loop, so physical
+  keyboard/mouse input or double-Esc during the activation retry window still aborts),
+  and aborts on physical input/double-Esc (600 ms) or focus takeover. **Background**
+  (`uia.rs`) must stay injection-free: no `SendInput`,
   `SetCursorPos` or `SetForegroundWindow`; it revalidates target handle + PID + bounds
   before pattern calls, rejects points outside the target bounds and
   DoubleClick/Type/Key/Hotkey/Move/Done/Ask before COM, rejects
   password/disabled/offscreen/cross-process elements (including as scroll candidates),
   and only uses Invoke/Toggle/SelectionItem/ExpandCollapse/Scroll patterns plus an
-  interruptible Wait; click/right-click ancestor fallback only walks upward while each
-  ancestor passes the same checks.
+  interruptible Wait (physical keyboard/mouse input or double-Esc abort); click/right-click
+  ancestor fallback only walks upward while each ancestor passes the same checks.
   Snapshots are bounded (depth 1–6, ≤200 nodes, names/ids truncated), never read
   `ValuePattern.CurrentValue` and never expose password field names/ids; cached snapshots
   are invalidated when the target or plan changes. **Guide** (`show_guide_step`) only
@@ -126,30 +129,54 @@ code comments, commit messages, and technical docs are in English unless noted.
   notifications) exposing `observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`.
   `LoopbackHttpServer` serves `POST /mcp` on `127.0.0.1` only with
   `Authorization: Bearer <token>` (constant-time compare, min 16 chars, token never
-  logged or returned in status), 1 MiB body / 8 KiB header caps, 5 s connection
-  deadline, max 8 workers (503 beyond), `Cache-Control: no-store` +
-  `X-Content-Type-Options: nosniff`, and no permissive CORS. `serve_stdio` is
-  library-only (not exposed as a Tauri command). `act` has no confirmation fields and
-  never self-confirms (sensitive/destructive returns `needs_confirmation`; only the UI
-  confirms) and strips any nonce; `run_goal` is dry-run only; `screenshot` respects
+  logged or returned in status), 1 MiB body / 8 KiB header caps, 5 s connection-read
+  deadline (`CONNECTION_DEADLINE`, headers/body) with 2 s socket read/write timeouts,
+  max 8 workers (503 beyond), `Cache-Control: no-store` +
+  `X-Content-Type-Options: nosniff`, and no permissive CORS. `dispatch_request` checks
+  shutdown before dispatching the handler and suppresses the response if shutdown is
+  observed in flight; an already-dispatched backend call is not bounded by the 5 s
+  deadline (own limits: 60 s provider timeout in `run_goal`, action limits in execution)
+  and may outlive `stop_mcp_server` up to that limit. `serve_stdio` is
+  library-only (not exposed as a Tauri command). Plans store `PlanOrigin { Ui, Mcp }`:
+  plans created through MCP `run_goal` (`PlanOrigin::Mcp`) are dry-run only and `act`
+  refuses them (`ensure_mcp_act_allowed`); the UI does not load MCP-origin plans, so to
+  execute a goal through MCP, generate the plan from the MultiDive AI UI (UI-created plans
+  can be acted on if the caller has the UI-issued `clientToken`) — only plans
+  created/approved in the UI (`PlanOrigin::Ui`) can be acted on. `act`
+  has no confirmation fields and never self-confirms (sensitive/destructive returns
+  `needs_confirmation`; only the UI confirms), strips any nonce, and
+  `finalize_mcp_act_outcome` clears `pending_confirmation` only when plan_id + sequence
+  + nonce match the pending entry. Nonce-bearing outcomes (`ExecuteOutcome`,
+  `StepDecision`, `OcmCommandOutcome`) redact tokens in custom `Debug`;
+  `normalize_client_token`/`random_client_token` fail closed on RNG failure (no
+  predictable `plan-{id}` fallback). `run_goal` is dry-run only; `screenshot` respects
   private mode/excluded foreground and stays in memory. Start/stop/status/preset
   commands are main-window only; the token is generated per start and omitted from
-  status responses.
+  status responses. Preset UI renders `redactedJson` by default; the full `configJson`
+  with the bearer token appears only after an explicit click on "Revelar preset completo
+  (contém token)" with a warning, is held only in a JS variable, and is cleared/hidden
+  on error or when the server stops.
 - **Input hooks (`mda-win/src/hooks.rs`):** observe-only `WH_KEYBOARD_LL`/
   `WH_MOUSE_LL` on a dedicated message-loop thread, always calls `CallNextHookEx`,
   ignores injected events (including lower-integrity flags), uses pure
   `DoubleEscapeTracker` (600 ms, ignores auto-repeat, requires key-up), dispatches the
   callback to a bounded worker under `catch_unwind`, serializes registration and
   teardown with a mutex, and exposes the global takeover flag checked by Drive and
-  Background (`takeover_requested`). Registration failure is non-fatal and surfaced in
-  `AppInfo`/onboarding (`hooksReady`/`hooksDetail`); the `Ctrl+Alt+Q`/Esc polling path
-  remains.
+  Background (`takeover_requested`). Each registration carries a unique owner/generation
+  id and a per-registration thread liveness flag: a stale guard must never clear a newer
+  registration or post `WM_QUIT` to a dead/reused thread id; teardown of the hook and
+  hotkey guards runs explicitly on `tauri::RunEvent::Exit`, and `hooks_ready` is set only
+  if the guard was actually stored (poisoned mutex fails closed). Registration failure is
+  non-fatal and surfaced in `AppInfo`/onboarding (`hooksReady`/`hooksDetail`); the
+  `Ctrl+Alt+Q`/Esc polling path remains.
 - **Cursor positioning and action sequences (`mda-win/src/input.rs`):** cursor
   placement uses `SendInput` `MOVE|ABSOLUTE|VIRTUALDESK` (not `SetCursorPos`) so
   injected events are flagged and never trip the takeover hook;
-  `execute_action_sequence` validates every action before activation, clears the
-  takeover flag once per approved execution, and checks abort/foreground between
-  actions.
+  `execute_action_sequence` validates every action before activation, and the shared
+  `run_prepared_actions` path clears the takeover flag once before `activate_target`
+  (never after activation or inside the action loop, so physical keyboard/mouse input or
+  double-Esc during the activation retry window still aborts) and checks abort/foreground
+  between actions.
 - **Pipeline latency stats (`mda-win/src/pipeline.rs`):** `LatencyWindow`/
   `LatencySummary` (capacity 64 in the capture loop) feed
   `StreamStats.recent_capture_ms`, `recent_encode_ms`, `recent_tick_ms` and
@@ -161,19 +188,31 @@ code comments, commit messages, and technical docs are in English unless noted.
   (private mode is never persisted); the first-run dialog can be dismissed for the
   current session only, and this Windows build shows no OS capture/accessibility
   prompt.
-- **OCM automation, preset and launcher (`mda-ocm` + Tauri):** profiles
+- **OCM automation, preset and launcher (`mda-ocm` + Tauri):** `classify_args` is
+  fail-closed: mixed commands (`rules`, `skills`, `mcp`, `worktree`) are `Allow` only
+  bare or with a safe read subcommand (`SAFE_READ_SUBCOMMANDS`) whose trailing tokens
+  are all `SAFE_READ_FLAGS`; `READ_ONLY_COMMANDS` are `Allow` only bare or with only
+  `SAFE_READ_FLAGS`; any other positional/unknown flag => `RequiresApproval`;
+  `secrets reveal`/`--reveal`/`--value*` stay `Denied`. Profiles
   `orchestrate`/`plan` build `/orchestrate`/`/plan` plus an optional bounded task
-  (≤1000 chars; rejects control, line/paragraph separator and `Cf`/bidi characters)
-  and type it plus Enter into the last external foreground target in **Drive** only;
-  both actions get a fresh `SafetyGate` evaluation, sensitive/destructive text
-  requires the backend two-step confirmation (single-use nonce, 5 s TTL, bound to
-  exact command/profile/target snapshot), takeover is checked between type and Enter,
-  and it is refused in Preview/Guide/Background/private mode. `launch_ocm_project`
-  spawns `MDA_OPENCODE_BIN` or `opencode` without a shell in a validated canonical
-  absolute local directory (main window only; rejects UNC/device paths and private
-  mode). `get_ocm_mcp_preset` returns config JSON for server `multidive` with
-  `Authorization: Bearer <token>` plus a structurally redacted version; the UI shows
-  the full token only after an explicit click with a warning. Helpers:
+  (≤1000 chars; rejects control, line/paragraph separator and `Cf`/bidi characters,
+  including `U+13440..=U+13455`) and type it plus Enter into the last external foreground
+  target in **Drive** only; both actions get a fresh `SafetyGate` evaluation,
+  sensitive/destructive text requires the backend two-step confirmation (single-use
+  nonce, 5 s TTL, bound to exact command/profile/target snapshot), takeover is checked
+  between type and Enter, the excluded-apps list is checked before
+  `evaluate_profile_confirmation` (excluded targets fail closed before any confirmation
+  nonce is issued) and re-checked immediately before typing
+  (`ensure_ocm_target_not_excluded`), and it is refused in
+  Preview/Guide/Background/private mode. `launch_ocm_project` spawns `MDA_OPENCODE_BIN`
+  or `opencode` without a shell in a validated canonical absolute local directory; the
+  resolver strips the Windows verbatim prefix (`\\?\C:\...` -> `C:\...`), rejects
+  `\\?\UNC\...`, `\\?\Volume{...}` and other device forms, and re-validates a local
+  absolute non-UNC path (main window only; private mode refused). `get_ocm_mcp_preset`
+  returns config JSON for server `multidive` with `Authorization: Bearer <token>` plus
+  a structurally redacted version; the UI shows the redacted JSON by default and the
+  full token only after an explicit click on "Revelar preset completo (contém token)"
+  with a warning (see MCP bullet for clearing rules). Helpers:
   `validate_mcp_loopback_url`, `validate_mcp_token`, `redact_ocm_mcp_config_json`.
 - **Supply chain and threat model:** `deny.toml` configures cargo-deny
   (advisories, licenses, bans, sources) and `docs/THREAT-MODEL.md` records assets,

@@ -63,23 +63,6 @@ const SAFE_READ_FLAGS: &[&str] = &[
     "--version",
 ];
 
-const MUTATING_SUBCOMMANDS: &[&str] = &[
-    "add",
-    "remove",
-    "enable",
-    "disable",
-    "create",
-    "delete",
-    "update",
-    "reset",
-    "install",
-    "uninstall",
-    "set",
-    "clear",
-    "prune",
-    "sync",
-];
-
 /// Classify `ocm <args...>` before execution.
 pub fn classify_args(args: &[String]) -> OcmAccess {
     let Some(first) = args.first() else {
@@ -120,13 +103,9 @@ pub fn classify_args(args: &[String]) -> OcmAccess {
             return OcmAccess::Allow;
         }
         let first_safe = SAFE_READ_SUBCOMMANDS.contains(&rest[0].as_str());
-        let trailing_safe = rest[1..].iter().all(|arg| {
-            if arg.starts_with('-') {
-                SAFE_READ_FLAGS.contains(&arg.as_str())
-            } else {
-                !MUTATING_SUBCOMMANDS.contains(&arg.as_str())
-            }
-        });
+        let trailing_safe = rest[1..]
+            .iter()
+            .all(|arg| SAFE_READ_FLAGS.contains(&arg.as_str()));
         if first_safe && trailing_safe {
             return OcmAccess::Allow;
         }
@@ -134,7 +113,14 @@ pub fn classify_args(args: &[String]) -> OcmAccess {
     }
 
     if READ_ONLY_COMMANDS.contains(&command) {
-        return OcmAccess::Allow;
+        let rest = &lowered[1..];
+        if rest
+            .iter()
+            .all(|arg| SAFE_READ_FLAGS.contains(&arg.as_str()))
+        {
+            return OcmAccess::Allow;
+        }
+        return OcmAccess::RequiresApproval;
     }
 
     OcmAccess::Denied(format!("command `{command}` is not in the allow-list"))
@@ -339,6 +325,7 @@ fn is_unsafe_task_char(c: char) -> bool {
                 | '\u{110BD}'
                 | '\u{110CD}'
                 | '\u{13430}'..='\u{1343F}'
+                | '\u{13440}'..='\u{13455}'
                 | '\u{1BCA0}'..='\u{1BCA3}'
                 | '\u{1D173}'..='\u{1D17A}'
                 | '\u{E0001}'
@@ -409,16 +396,73 @@ pub fn validate_project_dir_raw(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+const INVALID_LOCAL_PROJECT_DIR: &str =
+    "Use um caminho local absoluto de unidade, ex.: C:\\projetos\\app.";
+
+/// Strip the Windows verbatim prefix (`\\?\`) from canonical drive-letter paths.
+///
+/// `\\?\C:\Users\app` (and forward-slash variants) becomes `C:\Users\app`.
+/// UNC (`\\?\UNC\server\share`) and other device forms such as
+/// `\\?\Volume{guid}\...` are rejected; non-verbatim paths pass through.
+fn strip_verbatim_prefix(path: &Path) -> Result<PathBuf, String> {
+    let Some(text) = path.to_str() else {
+        return Err(INVALID_LOCAL_PROJECT_DIR.to_string());
+    };
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return Ok(path.to_path_buf());
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Ok(PathBuf::from(rest.replace('/', "\\")));
+    }
+    Err(INVALID_LOCAL_PROJECT_DIR.to_string())
+}
+
+fn validate_resolved_project_path(path: &Path) -> Result<(), String> {
+    let Some(text) = path.to_str() else {
+        return Err(INVALID_LOCAL_PROJECT_DIR.to_string());
+    };
+    if text.chars().any(char::is_control)
+        || text.starts_with("\\\\")
+        || text.starts_with("//")
+        || !path.is_absolute()
+    {
+        return Err(INVALID_LOCAL_PROJECT_DIR.to_string());
+    }
+    #[cfg(windows)]
+    {
+        let bytes = text.as_bytes();
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || !matches!(bytes[2], b'\\' | b'/')
+        {
+            return Err(INVALID_LOCAL_PROJECT_DIR.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Validate and resolve an existing project directory to a canonical path.
 ///
-/// The directory does not need to be a git repository.
+/// The directory does not need to be a git repository. Windows verbatim
+/// prefixes are stripped so the returned path works with `cmd.exe` and other
+/// child tooling.
 pub fn resolve_project_dir(raw: &str) -> Result<PathBuf, String> {
     let trimmed = validate_project_dir_raw(raw)?;
     let path = Path::new(&trimmed);
     if !path.is_dir() {
         return Err("project directory does not exist or is not a directory".to_string());
     }
-    std::fs::canonicalize(path).map_err(|err| format!("failed to resolve project directory: {err}"))
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|err| format!("failed to resolve project directory: {err}"))?;
+    let normalized = strip_verbatim_prefix(&canonical)?;
+    validate_resolved_project_path(&normalized)?;
+    Ok(normalized)
 }
 
 /// Server name used for the MultiDive MCP entry in OpenCode/OCM config.
@@ -631,7 +675,10 @@ mod tests {
         assert_eq!(classify_args(&args(&["rules"])), OcmAccess::Allow);
         for items in [
             vec!["skills", "import", "x"],
+            vec!["skills", "list", "import"],
+            vec!["skills", "list", "extra-positional"],
             vec!["rules", "list", "--enable"],
+            vec!["rules", "add", "x"],
             vec!["mcp", "apply", "preset"],
             vec!["worktree", "switch", "other"],
             vec!["skills", "profile", "full"],
@@ -649,6 +696,23 @@ mod tests {
     fn allows_read_only_commands() {
         for command in ["version", "doctor", "list", "models", "memory", "sessions"] {
             assert_eq!(classify_args(&args(&[command])), OcmAccess::Allow);
+        }
+        assert_eq!(classify_args(&args(&["list", "--json"])), OcmAccess::Allow);
+        assert_eq!(
+            classify_args(&args(&["sessions", "--json", "--verbose"])),
+            OcmAccess::Allow
+        );
+        for items in [
+            vec!["memory", "foo"],
+            vec!["sessions", "list"],
+            vec!["list", "extra"],
+            vec!["models", "--enable"],
+        ] {
+            assert_eq!(
+                classify_args(&args(&items)),
+                OcmAccess::RequiresApproval,
+                "expected approval for {items:?}"
+            );
         }
         assert_eq!(
             classify_args(&args(&["secrets", "list", "--json"])),
@@ -830,6 +894,15 @@ mod tests {
             "paragraph\u{2029}separator",
             "arabic\u{061C}letter mark",
             "mongolian\u{180E}vowel separator",
+            "hieroglyph\u{13440}control",
+            "hieroglyph\u{13455}control",
+            "interlinear\u{FFF9}anchor",
+            "shorthand\u{1BCA0}format",
+            "musical\u{1D173}symbol",
+            "tag\u{E0001}char",
+            "tag\u{E0020}space",
+            "kaithi\u{110BD}number",
+            "kaithi\u{110CD}number",
         ] {
             let err = build_ocm_slash_command("plan", Some(task))
                 .expect_err("format/bidi task char must fail");
@@ -884,6 +957,51 @@ mod tests {
             "mda-ocm-test-{label}-{}-{nanos}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn strips_verbatim_prefix_and_rejects_device_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\app")),
+            Ok(PathBuf::from(r"C:\Users\app"))
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:/Users/app")),
+            Ok(PathBuf::from(r"C:\Users\app"))
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Users\app")),
+            Ok(PathBuf::from(r"C:\Users\app"))
+        );
+        for bad in [
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\server\share\dir",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+        ] {
+            let err = strip_verbatim_prefix(Path::new(bad))
+                .expect_err(&format!("expected device path to fail: {bad}"));
+            assert!(err.contains("caminho local"), "{err}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolved_project_dir_has_no_verbatim_prefix() {
+        let dir = unique_temp_dir("strip-verbatim");
+        std::fs::create_dir_all(&dir).expect("create unique temp dir");
+        let resolved = resolve_project_dir(&dir.to_string_lossy()).expect("temp dir resolves");
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = resolved.to_string_lossy().to_string();
+        assert!(!text.starts_with(r"\\?\"), "verbatim prefix leaked: {text}");
+        let bytes = text.as_bytes();
+        assert!(
+            bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && matches!(bytes[2], b'\\' | b'/'),
+            "expected drive-letter path, got {text}"
+        );
     }
 
     #[test]

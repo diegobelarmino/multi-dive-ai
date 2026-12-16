@@ -279,6 +279,22 @@ fn target_is_excluded(target: &ExternalTarget, excluded: &[String]) -> bool {
         .is_some_and(|name| excluded.iter().any(|entry| app_name_matches(entry, name)))
 }
 
+/// Check the resolved OCM automation target against the current excluded apps
+/// list before evaluating confirmation (so excluded targets never receive a
+/// pending nonce) and again right before typing input.
+fn ensure_ocm_target_not_excluded(
+    target: &ExternalTarget,
+    excluded: &[String],
+) -> Result<(), String> {
+    if target_is_excluded(target, excluded) {
+        return Err(
+            "Automação OCM bloqueada: a janela alvo está na lista de exclusões de apps."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn is_private_mode(state: &AppState) -> bool {
     *state
         .privacy
@@ -695,10 +711,19 @@ fn resolve_plan_monitor(
         })
 }
 
+/// Provenance of a completed dry-run plan. Plans generated through the local
+/// MCP server are dry-run only: the MCP `act` tool cannot execute their steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanOrigin {
+    Ui,
+    Mcp,
+}
+
 #[derive(Clone)]
 struct StoredPlan {
     plan_id: u64,
     client_token: String,
+    origin: PlanOrigin,
     /// Original goal of this plan cycle (used to continue the cycle safely).
     goal: String,
     steps: Vec<StoredStep>,
@@ -873,7 +898,7 @@ struct PlanOutcome {
     target_title: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExecuteOutcome {
     plan_id: u64,
@@ -888,7 +913,22 @@ struct ExecuteOutcome {
     confirmation_token: Option<String>,
 }
 
-#[derive(Debug)]
+impl std::fmt::Debug for ExecuteOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let confirmation_token = self.confirmation_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("ExecuteOutcome")
+            .field("plan_id", &self.plan_id)
+            .field("sequence", &self.sequence)
+            .field("status", &self.status)
+            .field("message", &self.message)
+            .field("duration_ms", &self.duration_ms)
+            .field("target_title", &self.target_title)
+            .field("input_events", &self.input_events)
+            .field("confirmation_token", &confirmation_token)
+            .finish()
+    }
+}
+
 enum StepDecision {
     Ready {
         action: Action,
@@ -897,6 +937,19 @@ enum StepDecision {
         reason: String,
         confirmation_token: String,
     },
+}
+
+impl std::fmt::Debug for StepDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready { action } => f.debug_struct("Ready").field("action", action).finish(),
+            Self::NeedsConfirmation { reason, .. } => f
+                .debug_struct("NeedsConfirmation")
+                .field("reason", reason)
+                .field("confirmation_token", &"<redacted>")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1313,8 +1366,12 @@ fn onboarding_status_of(state: &AppState) -> OnboardingStatus {
 }
 
 #[tauri::command]
-fn get_onboarding_status(state: State<AppState>) -> OnboardingStatus {
-    onboarding_status_of(&state)
+fn get_onboarding_status(
+    webview: tauri::Webview,
+    state: State<AppState>,
+) -> Result<OnboardingStatus, String> {
+    ensure_main_webview(&webview)?;
+    Ok(onboarding_status_of(&state))
 }
 
 /// Set a persisted boolean, restoring the previous in-memory value when the
@@ -1801,7 +1858,7 @@ fn ocm_command_preview(args: &[String]) -> String {
     truncate_chars(&redact_sensitive(&args.join(" ")), 160)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OcmCommandOutcome {
     /// "executed" or "approval_required".
@@ -1816,6 +1873,25 @@ struct OcmCommandOutcome {
     stderr: String,
     approval_token: Option<String>,
     expires_in_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for OcmCommandOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let approval_token = self.approval_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("OcmCommandOutcome")
+            .field("status", &self.status)
+            .field("access", &self.access)
+            .field("approved", &self.approved)
+            .field("command", &self.command)
+            .field("message", &self.message)
+            .field("success", &self.success)
+            .field("exit_code", &self.exit_code)
+            .field("stdout", &self.stdout)
+            .field("stderr", &self.stderr)
+            .field("approval_token", &approval_token)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .finish()
+    }
 }
 
 fn ocm_outcome_from_output(
@@ -2441,7 +2517,7 @@ fn plan_step_view(
     }
 }
 
-fn normalize_client_token(token: Option<String>, plan_id: u64) -> String {
+fn normalize_client_token(token: Option<String>) -> Result<String, String> {
     let sanitized: String = token
         .unwrap_or_default()
         .trim()
@@ -2450,23 +2526,21 @@ fn normalize_client_token(token: Option<String>, plan_id: u64) -> String {
         .take(64)
         .collect();
     if sanitized.is_empty() {
-        random_client_token(plan_id)
+        random_client_token()
     } else {
-        sanitized
+        Ok(sanitized)
     }
 }
 
-/// Random non-secret client token for plans without a caller-supplied token
-/// (unpredictable fallback; `plan-{plan_id}` only if the RNG fails).
-fn random_client_token(plan_id: u64) -> String {
+/// Random non-secret client token for plans without a caller-supplied token.
+/// Fails closed if the OS RNG is unavailable instead of using a predictable
+/// `plan-{plan_id}` fallback.
+fn random_client_token() -> Result<String, String> {
     let mut random = [0u8; 8];
-    match getrandom::fill(&mut random) {
-        Ok(()) => {
-            let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            format!("plan-{hex}")
-        }
-        Err(_) => format!("plan-{plan_id}"),
-    }
+    getrandom::fill(&mut random)
+        .map_err(|_| "Falha ao gerar token de correlação do plano.".to_string())?;
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("plan-{hex}"))
 }
 
 fn map_provider_config_error(err: ProviderError) -> String {
@@ -2830,6 +2904,7 @@ async fn run_dry_run_plan(
         include_screenshot,
         continue_cycle,
         client_token,
+        PlanOrigin::Ui,
     )
     .await
 }
@@ -2842,6 +2917,7 @@ async fn run_dry_run_plan_inner(
     include_screenshot: Option<bool>,
     continue_cycle: Option<bool>,
     client_token: Option<String>,
+    origin: PlanOrigin,
 ) -> Result<PlanOutcome, String> {
     let started = Instant::now();
     if is_private_mode(state) {
@@ -2885,7 +2961,7 @@ async fn run_dry_run_plan_inner(
     let phase_guard = ExecutionPhaseGuard::begin_plan(&execution)?;
     let plan_id = registration.plan_id;
     let cancel = registration.cancel.clone();
-    let client_token = normalize_client_token(client_token, plan_id);
+    let client_token = normalize_client_token(client_token)?;
     // A new plan invalidates any previously completed plan's execution slot.
     {
         let mut last_plan = execution
@@ -3117,6 +3193,7 @@ async fn run_dry_run_plan_inner(
                 let stored = StoredPlan {
                     plan_id,
                     client_token: client_token.clone(),
+                    origin,
                     goal: goal.clone(),
                     steps: report
                         .steps
@@ -3819,7 +3896,9 @@ fn mcp_screenshot_gate(private_mode: bool, excluded_foreground: bool) -> Result<
 
 /// Convert an MCP `act` outcome into the JSON returned to the client. The
 /// confirmation nonce is never exposed; when a step needs confirmation the
-/// hidden pending nonce is cleared so only the MultiDive UI can confirm it.
+/// hidden pending nonce is cleared only if the plan id, step sequence and
+/// nonce match the outcome's pending confirmation, so only the MultiDive UI
+/// can confirm it.
 fn finalize_mcp_act_outcome(
     outcome: &ExecuteOutcome,
     plan: Option<&mut StoredPlan>,
@@ -3833,7 +3912,14 @@ fn finalize_mcp_act_outcome(
     if outcome.status == "needs_confirmation" {
         if let Some(plan) = plan {
             if plan.plan_id == outcome.plan_id {
-                plan.pending_confirmation = None;
+                let matches_pending = outcome.confirmation_token.as_deref().is_some_and(|token| {
+                    plan.pending_confirmation.as_ref().is_some_and(|pending| {
+                        pending.sequence == outcome.sequence && pending.nonce == token
+                    })
+                });
+                if matches_pending {
+                    plan.pending_confirmation = None;
+                }
             }
         }
         object.insert(
@@ -3845,6 +3931,20 @@ fn finalize_mcp_act_outcome(
         );
     }
     Ok(value)
+}
+
+/// MCP `act` may execute UI-generated plans, but plans created through MCP
+/// `run_goal` are dry-run only and cannot be executed via MCP.
+fn ensure_mcp_act_allowed(plan: Option<&StoredPlan>, plan_id: u64) -> Result<(), String> {
+    if let Some(plan) = plan {
+        if plan.plan_id == plan_id && plan.origin == PlanOrigin::Mcp {
+            return Err(
+                "Planos gerados via MCP são apenas dry-run e não podem ser executados via MCP. Gere um plano pela interface do MultiDive AI para executar."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Non-secret per-run correlation token for MCP-initiated plans (safe charset
@@ -3990,6 +4090,7 @@ impl TauriMcpBackend {
             Some(request.include_screenshot),
             Some(request.continue_cycle),
             Some(token.clone()),
+            PlanOrigin::Mcp,
         ))?;
         let mut value = serde_json::to_value(&outcome)
             .map_err(|err| format!("Falha ao serializar o plano: {err}"))?;
@@ -4002,6 +4103,14 @@ impl TauriMcpBackend {
 
     fn act_impl(&self, request: mda_mcp::ActRequest) -> Result<Value, String> {
         let state = self.app.state::<AppState>();
+        {
+            let last_plan = state
+                .execution
+                .last_plan
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ensure_mcp_act_allowed(last_plan.as_ref(), request.plan_id)?;
+        }
         let outcome = tauri::async_runtime::block_on(execute_plan_step_inner(
             &state,
             request.plan_id,
@@ -4010,8 +4119,12 @@ impl TauriMcpBackend {
             None,
             None,
         ))?;
-        let mut plan_guard = state.execution.last_plan.lock().ok();
-        let plan = plan_guard.as_mut().and_then(|guard| (**guard).as_mut());
+        let mut plan_guard = state
+            .execution
+            .last_plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plan = plan_guard.as_mut();
         finalize_mcp_act_outcome(&outcome, plan)
     }
 
@@ -4135,8 +4248,12 @@ async fn stop_mcp_server(
 }
 
 #[tauri::command]
-fn get_mcp_server_status(state: State<AppState>) -> McpServerStatus {
-    mcp_status_of(&state)
+fn get_mcp_server_status(
+    webview: tauri::Webview,
+    state: State<AppState>,
+) -> Result<McpServerStatus, String> {
+    ensure_main_webview(&webview)?;
+    Ok(mcp_status_of(&state))
 }
 
 #[derive(Clone, Serialize)]
@@ -4428,6 +4545,15 @@ async fn run_ocm_window_profile(
     let (type_action, enter_action) = ocm_profile_actions(&command_text);
     let actions = [type_action.clone(), enter_action.clone()];
     let now = monotonic_ms();
+    // Fail closed before confirmation: an excluded target must never receive a
+    // pending confirmation nonce.
+    let excluded_now = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    ensure_ocm_target_not_excluded(&target, &excluded_now)?;
     let decision = evaluate_profile_confirmation(
         &state.ocm,
         &actions,
@@ -4464,6 +4590,14 @@ async fn run_ocm_window_profile(
             });
         }
     }
+    // Re-check close to execution in case the exclusions list changed.
+    let excluded_now = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    ensure_ocm_target_not_excluded(&target, &excluded_now)?;
     let monitors = WindowsCapture::new()
         .list_monitors()
         .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
@@ -4693,11 +4827,26 @@ pub fn run() {
             }) {
                 Ok(guard) => {
                     let state = app.state::<AppState>();
-                    if let Ok(mut slot) = state.input_hook.lock() {
-                        *slot = Some(guard);
-                    };
-                    if let Ok(mut ready) = state.hooks_ready.lock() {
-                        *ready = true;
+                    match state.input_hook.lock() {
+                        Ok(mut slot) => {
+                            *slot = Some(guard);
+                            let mut ready = state
+                                .hooks_ready
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *ready = true;
+                        }
+                        Err(_) => {
+                            drop(guard);
+                            let mut slot = state
+                                .hooks_error
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            *slot = Some(
+                                "Falha ao registrar os hooks de entrada: estado indisponível."
+                                    .to_string(),
+                            );
+                        }
                     };
                 }
                 Err(err) => {
@@ -4758,8 +4907,36 @@ pub fn run() {
             cancel_dry_run,
             execute_plan_step
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running MultiDive AI");
+        .build(tauri::generate_context!())
+        .expect("error while building MultiDive AI")
+        .run(|app_handle: &tauri::AppHandle, event: tauri::RunEvent| {
+            if let tauri::RunEvent::Exit = event {
+                // Break the AppState -> InputHookGuard / GlobalStopHotkey
+                // reference cycle on exit so hooks uninstall and worker threads
+                // join. Take the guards out, release each mutex, then drop.
+                let state = app_handle.state::<AppState>();
+                let hook_guard = state
+                    .input_hook
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                let hotkey_guard = state
+                    .global_hotkey
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                *state
+                    .hooks_ready
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                *state
+                    .hotkey_ready
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+                drop(hook_guard);
+                drop(hotkey_guard);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -5150,9 +5327,9 @@ mod tests {
     }
 
     #[test]
-    fn client_token_is_sanitized_and_has_a_fallback() {
-        let fallback_a = normalize_client_token(None, 42);
-        let fallback_b = normalize_client_token(Some("   ".into()), 9);
+    fn client_token_is_sanitized_or_random() {
+        let fallback_a = normalize_client_token(None).unwrap();
+        let fallback_b = normalize_client_token(Some("   ".into())).unwrap();
         assert!(fallback_a.starts_with("plan-"));
         assert!(fallback_b.starts_with("plan-"));
         assert_eq!(fallback_a.len(), "plan-".len() + 16);
@@ -5163,10 +5340,13 @@ mod tests {
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')));
         assert_eq!(
-            normalize_client_token(Some("abc-123_./X Y<script>".into()), 1),
+            normalize_client_token(Some("abc-123_./X Y<script>".into())).unwrap(),
             "abc-123_.XYscript"
         );
-        assert_eq!(normalize_client_token(Some("a".repeat(100)), 1).len(), 64);
+        assert_eq!(
+            normalize_client_token(Some("a".repeat(100))).unwrap().len(),
+            64
+        );
     }
 
     #[test]
@@ -5271,6 +5451,7 @@ mod tests {
         StoredPlan {
             plan_id: 7,
             client_token: "token-abc".to_string(),
+            origin: PlanOrigin::Ui,
             goal: "test goal".to_string(),
             steps,
             target: None,
@@ -6217,6 +6398,76 @@ mod tests {
         assert!(printed.contains("<redacted>"));
     }
 
+    #[test]
+    fn nonce_bearing_outcomes_redact_debug_output() {
+        let nonce = "super-secret-confirmation-nonce-1234";
+        let outcome = act_outcome(7, "needs_confirmation", Some(nonce));
+        let printed = format!("{outcome:?}");
+        assert!(!printed.contains(nonce), "debug leaked nonce: {printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+
+        let decision = StepDecision::NeedsConfirmation {
+            reason: "sensitive".to_string(),
+            confirmation_token: nonce.to_string(),
+        };
+        let printed = format!("{decision:?}");
+        assert!(!printed.contains(nonce), "debug leaked nonce: {printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+
+        let ocm_outcome = OcmCommandOutcome {
+            status: "approval_required".to_string(),
+            access: OcmAccess::Allow,
+            approved: false,
+            command: "rules add common".to_string(),
+            message: "approval required".to_string(),
+            success: false,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            approval_token: Some("approval-secret-xyz".to_string()),
+            expires_in_ms: Some(5000),
+        };
+        let printed = format!("{ocm_outcome:?}");
+        assert!(
+            !printed.contains("approval-secret-xyz"),
+            "debug leaked approval token: {printed}"
+        );
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn mcp_act_blocks_plans_created_via_mcp() {
+        let mut mcp_plan = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        mcp_plan.plan_id = 42;
+        mcp_plan.origin = PlanOrigin::Mcp;
+        let err = ensure_mcp_act_allowed(Some(&mcp_plan), 42).unwrap_err();
+        assert!(err.contains("dry-run"), "{err}");
+        assert!(err.contains("MultiDive AI"), "{err}");
+
+        let ui_plan = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        assert!(ensure_mcp_act_allowed(Some(&ui_plan), 7).is_ok());
+        // Different plan id or no stored plan falls through to normal validation.
+        assert!(ensure_mcp_act_allowed(Some(&mcp_plan), 99).is_ok());
+        assert!(ensure_mcp_act_allowed(None, 42).is_ok());
+    }
+
+    #[test]
+    fn ocm_profile_target_rechecks_exclusions_before_typing() {
+        let excluded = normalize_excluded_apps(&["BankingApp.exe".to_string()]).unwrap();
+        let banking = ExternalTarget::for_test_with_process(1, 42, "Bank", "bankingapp.exe");
+        let notepad = ExternalTarget::for_test_with_process(1, 42, "Doc", "notepad.exe");
+        let err = ensure_ocm_target_not_excluded(&banking, &excluded).unwrap_err();
+        assert!(err.contains("exclusões"), "{err}");
+        assert!(ensure_ocm_target_not_excluded(&notepad, &excluded).is_ok());
+        assert!(ensure_ocm_target_not_excluded(&banking, &[]).is_ok());
+        // Unobservable process names are never assumed excluded.
+        let unknown = ExternalTarget::for_test_with_process(1, 42, "Unknown", "");
+        assert!(ensure_ocm_target_not_excluded(&unknown, &excluded).is_ok());
+        // Excluded check is case-insensitive after normalization.
+        let mixed = normalize_excluded_apps(&["BANKINGAPP.EXE".to_string()]).unwrap();
+        assert!(ensure_ocm_target_not_excluded(&banking, &mixed).is_err());
+    }
+
     fn act_outcome(plan_id: u64, status: &str, confirmation_token: Option<&str>) -> ExecuteOutcome {
         ExecuteOutcome {
             plan_id,
@@ -6266,6 +6517,39 @@ mod tests {
         let value = finalize_mcp_act_outcome(&outcome, Some(&mut other)).unwrap();
         assert!(value.get("confirmationToken").is_none());
         assert!(other.pending_confirmation.is_some());
+
+        // Same plan id but a different pending sequence/nonce must be kept.
+        for (sequence, pending_nonce, outcome_nonce) in
+            [(2, nonce, nonce), (1, "different-pending-nonce", nonce)]
+        {
+            let mut plan = stored_plan(vec![stored_step(
+                1,
+                Action::type_text("meu token é abc"),
+                RiskLevel::Sensitive,
+            )]);
+            plan.pending_confirmation = Some(PendingConfirmation {
+                sequence,
+                nonce: pending_nonce.to_string(),
+                expires_at_ms: u64::MAX,
+            });
+            let outcome = act_outcome(7, "needs_confirmation", Some(outcome_nonce));
+            finalize_mcp_act_outcome(&outcome, Some(&mut plan)).unwrap();
+            assert!(
+                plan.pending_confirmation.is_some(),
+                "pending confirmation for different sequence/nonce must be kept"
+            );
+        }
+
+        // An outcome without a confirmation token must not clear a pending one.
+        let mut plan = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        plan.pending_confirmation = Some(PendingConfirmation {
+            sequence: 1,
+            nonce: nonce.to_string(),
+            expires_at_ms: u64::MAX,
+        });
+        let outcome = act_outcome(7, "needs_confirmation", None);
+        finalize_mcp_act_outcome(&outcome, Some(&mut plan)).unwrap();
+        assert!(plan.pending_confirmation.is_some());
     }
 
     #[test]

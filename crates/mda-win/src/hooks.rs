@@ -15,7 +15,8 @@
 //! flag are portable and pure; only [`register_input_hook`] touches Windows
 //! APIs and automated tests never install real OS hooks.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 /// Virtual-key code for Escape.
@@ -146,12 +147,99 @@ pub fn request_takeover() {
     TAKEOVER_REQUESTED.store(true, Ordering::SeqCst);
 }
 
+/// Sentinel for "no active hook registration".
+const NO_REGISTRATION: u64 = 0;
+
+/// Whether `caller` owns the currently active registration (`current`).
+///
+/// A non-zero `caller` that no longer matches the active owner is stale: its
+/// teardown must not clear the newer registration's state.
+fn owns_active_registration(current: u64, caller: u64) -> bool {
+    caller != NO_REGISTRATION && current == caller
+}
+
+/// Shared liveness flag for one hook-thread registration.
+///
+/// The hook thread clears it right before exiting (including on early return or
+/// unwind) so an `InputHookGuard` never posts `WM_QUIT` to a dead, possibly
+/// reused thread id.
+#[derive(Clone, Debug)]
+struct ThreadLiveness(Arc<AtomicBool>);
+
+impl ThreadLiveness {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    fn is_alive(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn mark_exited(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Whether a guard should post `WM_QUIT` to its stored hook-thread id.
+fn should_signal_hook_thread(liveness: &ThreadLiveness) -> bool {
+    liveness.is_alive()
+}
+
+/// Pure ownership bookkeeping mirroring the registration rules enforced by the
+/// Windows implementation, so stale-owner teardown can be unit-tested without
+/// installing real OS hooks.
+#[cfg(test)]
+#[derive(Debug)]
+struct RegistrationOwnership {
+    next_id: u64,
+    active: u64,
+}
+
+#[cfg(test)]
+impl RegistrationOwnership {
+    fn new() -> Self {
+        Self {
+            next_id: 1,
+            active: NO_REGISTRATION,
+        }
+    }
+
+    /// Reserve a new registration id if none is currently active.
+    fn try_acquire(&mut self) -> Option<u64> {
+        if self.active != NO_REGISTRATION {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.active = id;
+        Some(id)
+    }
+
+    /// Release the active registration only if `owner` owns it.
+    fn release(&mut self, owner: u64) -> bool {
+        if owns_active_registration(self.active, owner) {
+            self.active = NO_REGISTRATION;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn active_owner(&self) -> u64 {
+        self.active
+    }
+}
+
 /// Handle that keeps both low-level hooks installed; dropping it stops the
 /// hook message-loop thread, uninstalls the hooks and joins the callback
 /// worker thread.
 pub struct InputHookGuard {
     #[cfg(windows)]
     thread_id: u32,
+    #[cfg(windows)]
+    owner: u64,
+    #[cfg(windows)]
+    liveness: ThreadLiveness,
     join: Option<JoinHandle<()>>,
     #[cfg(windows)]
     worker: Option<JoinHandle<()>>,
@@ -164,34 +252,39 @@ impl Drop for InputHookGuard {
             // Serialize the whole teardown against register_input_hook so a
             // new registration cannot interleave with our cleanup (race H3).
             let _registration_guard = imp::lock_registration();
-            // Best-effort wake the message loop. The queue exists because the
-            // thread called PeekMessageW before reporting readiness.
-            //
-            // SAFETY: `self.thread_id` is the id of the hook message-loop
-            // thread created by this registration; its message queue was
-            // created with PeekMessageW before the hook reported readiness.
-            // PostThreadMessageW only enqueues WM_QUIT (parameters are
-            // ignored for WM_QUIT); an error is intentionally ignored.
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
-                    self.thread_id,
-                    windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
-                    windows::Win32::Foundation::WPARAM(0),
-                    windows::Win32::Foundation::LPARAM(0),
-                );
+            // Best-effort wake the message loop, but only while this
+            // registration's hook thread is still alive. An old guard whose
+            // hook thread exited early (GetMessageW error or panic) must not
+            // post WM_QUIT to a stale thread id that may have been reused.
+            if should_signal_hook_thread(&self.liveness) {
+                // SAFETY: `self.thread_id` is the id of the hook message-loop
+                // thread created by this registration; its message queue was
+                // created with PeekMessageW before the hook reported readiness,
+                // and `should_signal_hook_thread` confirms the thread has not
+                // reached its exit guard yet. PostThreadMessageW only enqueues
+                // WM_QUIT (parameters are ignored for WM_QUIT); an error is
+                // intentionally ignored.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                        self.thread_id,
+                        windows::Win32::UI::WindowsAndMessaging::WM_QUIT,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
             }
             if let Some(join) = self.join.take() {
                 let _ = join.join();
             }
             // The hook thread's HookThreadState guard only unhooks both hooks;
-            // `ACTIVE` and the static signal sender are owned by registration
-            // lock holders. After joining the hook thread (even if it already
-            // exited unexpectedly), clear them here while still holding the
-            // registration lock, then drop the sender so the worker's recv()
-            // unblocks before we join it. No newer registration can interleave
-            // while we hold the lock, so this can never wipe another
-            // registration's state.
-            imp::teardown_signal();
+            // the active-owner slot and the static signal sender are owned by
+            // registration lock holders. After joining the hook thread (even if
+            // it already exited unexpectedly), release them only if this guard
+            // still owns the active registration, then drop the sender so the
+            // worker's recv() unblocks before we join it. A stale guard (from a
+            // registration whose thread exited early while a newer registration
+            // took over) leaves the newer registration untouched.
+            imp::teardown_signal(self.owner);
             if let Some(worker) = self.worker.take() {
                 let _ = worker.join();
             }
@@ -250,12 +343,14 @@ mod imp {
     ///
     /// Race fixed (H3): `InputHookGuard::drop` could previously interleave with
     /// a concurrent `register_input_hook`, letting the old guard's cleanup
-    /// clear the newer registration's `ACTIVE` flag/signal sender. Holding
+    /// clear the newer registration's active state/signal sender. Holding
     /// this lock across the entire register and drop sequences prevents that.
-    /// Ownership of the static `ACTIVE` flag and signal sender lives strictly
-    /// with holders of this lock: the hook thread only unhooks hooks on exit,
-    /// and `register`/`InputHookGuard::drop` perform sender/`ACTIVE` cleanup
-    /// after joining the hook thread (or on each failure path).
+    /// Ownership of the static active-owner slot and signal sender lives
+    /// strictly with holders of this lock: the hook thread only unhooks hooks
+    /// on exit, and `register`/`InputHookGuard::drop` perform sender/active
+    /// cleanup after joining the hook thread (or on each failure path). Each
+    /// registration also gets a unique owner id and a liveness flag so a stale
+    /// guard can never clear or signal a newer registration.
     ///
     /// Lock order: `REGISTRATION_LOCK` -> hook state / escape sender. Hook
     /// procedures only lock state/sender and never take `REGISTRATION_LOCK`,
@@ -313,17 +408,38 @@ mod imp {
         let _ = try_signal_escape(escape_sender());
     }
 
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    /// Owner id of the active registration (`NO_REGISTRATION` when idle).
+    static ACTIVE_OWNER: AtomicU64 = AtomicU64::new(NO_REGISTRATION);
+    /// Monotonic source of registration owner ids (never zero).
+    static NEXT_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn allocate_registration_id() -> u64 {
+        let id = NEXT_REGISTRATION_ID.fetch_add(1, Ordering::SeqCst);
+        if id == NO_REGISTRATION {
+            NEXT_REGISTRATION_ID.fetch_add(1, Ordering::SeqCst)
+        } else {
+            id
+        }
+    }
 
     /// Clears the static signal sender and releases the active-registration
-    /// flag. Dropping the sender makes the worker's `recv()` return promptly.
+    /// slot, but only if `owner` is still the active registration. Dropping
+    /// the sender makes this registration's worker `recv()` return promptly.
     ///
     /// Callers must hold `REGISTRATION_LOCK` (only `register` failure paths and
     /// `InputHookGuard::drop` call this) so cleanup is owned by the current
-    /// registration and cannot race with a newer one.
-    pub(super) fn teardown_signal() {
-        set_escape_sender(None);
-        ACTIVE.store(false, Ordering::SeqCst);
+    /// registration and cannot race with a newer one. Stale owners are ignored
+    /// so an old guard/thread cleanup never wipes a newer registration.
+    pub(super) fn teardown_signal(owner: u64) {
+        if !owns_active_registration(ACTIVE_OWNER.load(Ordering::SeqCst), owner) {
+            return;
+        }
+        if ACTIVE_OWNER
+            .compare_exchange(owner, NO_REGISTRATION, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            set_escape_sender(None);
+        }
     }
 
     fn handle_event(event: Option<HookEvent>) {
@@ -415,15 +531,26 @@ mod imp {
     }
 
     /// Owns the installed hooks on the hook thread. Dropping it (including on
-    /// early return or unwind) unhooks both hooks. It intentionally does not
-    /// touch `ACTIVE` or the static signal sender: that cleanup is owned by
+    /// early return or unwind) unhooks both hooks and marks this registration's
+    /// hook thread as no longer alive. It intentionally does not touch the
+    /// active-owner slot or the static signal sender: that cleanup is owned by
     /// `REGISTRATION_LOCK` holders (`register` failure paths and
     /// `InputHookGuard::drop`) so an unexpected hook-thread exit cannot race
     /// with a newer registration.
-    #[derive(Default)]
     struct HookThreadState {
         keyboard_hook: Option<HHOOK>,
         mouse_hook: Option<HHOOK>,
+        liveness: ThreadLiveness,
+    }
+
+    impl HookThreadState {
+        fn new(liveness: ThreadLiveness) -> Self {
+            Self {
+                keyboard_hook: None,
+                mouse_hook: None,
+                liveness,
+            }
+        }
     }
 
     impl Drop for HookThreadState {
@@ -444,6 +571,7 @@ mod imp {
                     let _ = UnhookWindowsHookEx(hook);
                 }
             }
+            self.liveness.mark_exited();
         }
     }
 
@@ -451,12 +579,13 @@ mod imp {
     where
         F: Fn() + Send + Sync + 'static,
     {
-        // Hold the registration lock through ACTIVE CAS, worker spawn, sender
+        // Hold the registration lock through owner CAS, worker spawn, sender
         // setup, hook thread spawn/readiness and every failure cleanup, so a
         // concurrent drop of an older guard cannot interleave (race H3).
         let registration_guard = lock_registration();
-        if ACTIVE
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        let owner = allocate_registration_id();
+        if ACTIVE_OWNER
+            .compare_exchange(NO_REGISTRATION, owner, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return Err("hooks de teclado/mouse já estão ativos.".to_string());
@@ -480,7 +609,7 @@ mod imp {
             }) {
             Ok(worker) => worker,
             Err(err) => {
-                teardown_signal();
+                teardown_signal(owner);
                 return Err(format!(
                     "falha ao iniciar worker dos hooks de entrada: {err}"
                 ));
@@ -488,11 +617,13 @@ mod imp {
         };
         set_escape_sender(Some(signal_tx));
 
+        let liveness = ThreadLiveness::new();
+        let thread_liveness = liveness.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
         let spawn_result = std::thread::Builder::new()
             .name("mda-input-hooks".to_string())
             .spawn(move || {
-                let mut hooks = HookThreadState::default();
+                let mut hooks = HookThreadState::new(thread_liveness);
                 let mut msg = MSG::default();
                 // SAFETY: `msg` is a valid, aligned, writable MSG for the
                 // duration of the call; `PeekMessageW` with PM_NOREMOVE does
@@ -557,7 +688,7 @@ mod imp {
         let handle = match spawn_result {
             Ok(handle) => handle,
             Err(err) => {
-                teardown_signal();
+                teardown_signal(owner);
                 let _ = worker.join();
                 return Err(format!(
                     "falha ao iniciar thread dos hooks de entrada: {err}"
@@ -567,18 +698,20 @@ mod imp {
         let result = match ready_rx.recv() {
             Ok(Ok(thread_id)) => Ok(InputHookGuard {
                 thread_id,
+                owner,
+                liveness,
                 join: Some(handle),
                 worker: Some(worker),
             }),
             Ok(Err(err)) => {
                 let _ = handle.join();
-                teardown_signal();
+                teardown_signal(owner);
                 let _ = worker.join();
                 Err(err)
             }
             Err(_) => {
                 let _ = handle.join();
-                teardown_signal();
+                teardown_signal(owner);
                 let _ = worker.join();
                 Err("thread dos hooks de entrada encerrou inesperadamente.".to_string())
             }
@@ -828,6 +961,43 @@ mod tests {
         assert!(takeover_requested());
         clear_takeover();
         assert!(!takeover_requested());
+    }
+
+    #[test]
+    fn stale_owner_teardown_does_not_clear_active_registration() {
+        let mut ownership = RegistrationOwnership::new();
+        let first = ownership.try_acquire().expect("first registration");
+        assert!(first != NO_REGISTRATION);
+        assert!(ownership.try_acquire().is_none());
+
+        // The old registration's hook thread exited early and released its
+        // slot, then a second registration took over.
+        assert!(ownership.release(first));
+        assert_eq!(ownership.active_owner(), NO_REGISTRATION);
+        let second = ownership.try_acquire().expect("second registration");
+        assert!(second != first);
+
+        // A stale teardown from the first registration must not clear the new one.
+        assert!(!ownership.release(first));
+        assert_eq!(ownership.active_owner(), second);
+        assert!(!owns_active_registration(NO_REGISTRATION, NO_REGISTRATION));
+        assert!(!owns_active_registration(second, NO_REGISTRATION));
+        assert!(owns_active_registration(second, second));
+
+        // The current owner can still release normally.
+        assert!(ownership.release(second));
+        assert_eq!(ownership.active_owner(), NO_REGISTRATION);
+    }
+
+    #[test]
+    fn stale_guard_does_not_signal_dead_thread() {
+        let liveness = ThreadLiveness::new();
+        assert!(should_signal_hook_thread(&liveness));
+        liveness.mark_exited();
+        assert!(!should_signal_hook_thread(&liveness));
+        // Clones share the per-registration liveness flag.
+        let clone = liveness.clone();
+        assert!(!should_signal_hook_thread(&clone));
     }
 
     #[test]

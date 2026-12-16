@@ -68,7 +68,7 @@ interface OcmMcpPresetView {
 }
 
 interface OcmAutomationOutcome {
-  status: "executed" | "needs_confirmation" | string;
+  status: "executed" | "needs_confirmation" | (string & {});
   profile: string;
   command: string;
   message: string;
@@ -298,7 +298,9 @@ const mcpDetail = byId<HTMLSpanElement>("mcp-detail");
 const mcpStartBtn = byId<HTMLButtonElement>("mcp-start-btn");
 const mcpStopBtn = byId<HTMLButtonElement>("mcp-stop-btn");
 const mcpPresetBtn = byId<HTMLButtonElement>("mcp-preset-btn");
+const mcpPresetRevealBtn = byId<HTMLButtonElement>("mcp-preset-reveal-btn");
 const mcpPresetOutput = byId<HTMLPreElement>("mcp-preset-output");
+const onboardingCard = byId<HTMLDivElement>("onboarding-card");
 const ocmProfileSelect = byId<HTMLSelectElement>("ocm-profile-select");
 const ocmProfileTask = byId<HTMLInputElement>("ocm-profile-task");
 const ocmProfileRunBtn = byId<HTMLButtonElement>("ocm-profile-run-btn");
@@ -358,6 +360,7 @@ let onboardingPreviousFocus: HTMLElement | null = null;
 let mcpBusy = false;
 let mcpLoaded = false;
 let mcpStatusGeneration = 0;
+let mcpFullPresetJson: string | null = null;
 let mcpState: McpServerStatus = {
   running: false,
   port: null,
@@ -369,6 +372,7 @@ let ocmProfileBusy = false;
 let ocmProfileArmed = false;
 let ocmProfileApprovalToken: string | null = null;
 let ocmProfileArmTimer: number | undefined;
+let ocmProfileArmGeneration = 0;
 let ocmLaunchBusy = false;
 
 type HTMLStrongElement = HTMLElement;
@@ -397,7 +401,7 @@ function mockAppInfo(): AppInfo {
       { id: "provider", label: "DeepSeek vision payload + SSE", status: "ready", detail: "Payload multimodal, thinking desligado e decoder SSE incremental testados." },
       { id: "ocm", label: "Ponte opencode-master", status: "ready", detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm." },
       { id: "capture", label: "Captura WGC/D3D11 + loop change-gated", status: "ready", detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória." },
-      { id: "input", label: "Execução aprovada: Drive SendInput + Background UIA", status: "ready", detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide destaca o passo num overlay click-through sem executar nada." },
+      { id: "input", label: "Execução aprovada: Drive SendInput + Background UIA", status: "ready", detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint); teclado/mouse físicos, Esc 2× ou troca de foco interrompem. Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide destaca o passo num overlay click-through sem executar nada." },
       { id: "hooks", label: "Hooks de baixo nível + parada global", status: "ready", detail: "Atalho global Ctrl+Alt+Q e hooks de entrada para interromper o agente com segurança." },
       { id: "mcp", label: "Servidor MCP local", status: "ready", detail: "Servidor MCP em 127.0.0.1 com bearer token e ferramentas observe, screenshot, act, run_goal, status e stop." },
       { id: "ocm-automation", label: "OCM Automação & perfis", status: "ready", detail: "Executa perfis /orchestrate e /plan na janela do OpenCode em modo Drive e abre projetos sem shell." },
@@ -1189,9 +1193,7 @@ function renderOnboardingChecklist(status: OnboardingStatus): void {
       : "Defina DEEPSEEK_API_KEY ou configure no cartão Modelo & Provider.",
   );
 
-  const hotkeyReady =
-    status.globalHotkey === "Ctrl+Alt+Q" ||
-    (status.globalHotkey ?? "").trim() === "Ctrl+Alt+Q";
+  const hotkeyReady = status.globalHotkey.trim() === "Ctrl+Alt+Q";
   const hotkeyText = hotkeyReady ? status.globalHotkey : "Atalho global não registrado";
   const hooksText = status.hooksReady
     ? "hooks ativos"
@@ -1202,6 +1204,39 @@ function renderOnboardingChecklist(status: OnboardingStatus): void {
     "Parada global e hooks de entrada",
     `${hotkeyText} · ${hooksText}`,
   );
+}
+
+function onboardingFocusableElements(): HTMLElement[] {
+  const selector =
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+  return Array.from(onboardingCard.querySelectorAll<HTMLElement>(selector)).filter(
+    (element) =>
+      !element.hasAttribute("disabled") &&
+      !element.hidden &&
+      element.getAttribute("aria-hidden") !== "true" &&
+      element.getClientRects().length > 0,
+  );
+}
+
+function trapOnboardingFocus(event: KeyboardEvent): void {
+  const focusables = onboardingFocusableElements();
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const outside = !(active instanceof Node) || !onboardingCard.contains(active);
+  if (event.shiftKey) {
+    if (outside || active === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (outside || active === last) {
+    event.preventDefault();
+    first.focus();
+  }
 }
 
 function showOnboarding(): void {
@@ -1302,6 +1337,16 @@ function refreshMcpButtons(): void {
   mcpStartBtn.disabled = mcpBusy || !mcpLoaded || running;
   mcpStopBtn.disabled = mcpBusy || !mcpLoaded || !running;
   mcpPresetBtn.disabled = mcpBusy || !mcpLoaded || !running;
+  mcpPresetRevealBtn.disabled =
+    mcpBusy || !mcpLoaded || !running || mcpFullPresetJson === null;
+}
+
+function clearMcpPresetOutput(): void {
+  mcpFullPresetJson = null;
+  mcpPresetOutput.hidden = true;
+  mcpPresetOutput.textContent = "";
+  mcpPresetOutput.classList.remove("error");
+  mcpPresetRevealBtn.hidden = true;
 }
 
 function applyMcpStatus(status: McpServerStatus): void {
@@ -1317,11 +1362,10 @@ function applyMcpStatus(status: McpServerStatus): void {
     parts.push(status.tokenConfigured ? "token local configurado" : "token local ausente");
   }
   mcpDetail.textContent = parts.join(" · ") || "Servidor MCP local desligado.";
-  refreshMcpButtons();
   if (!status.running) {
-    mcpPresetOutput.hidden = true;
-    mcpPresetOutput.textContent = "";
+    clearMcpPresetOutput();
   }
+  refreshMcpButtons();
 }
 
 async function loadMcpStatus(): Promise<void> {
@@ -1356,11 +1400,12 @@ async function controlMcpServer(action: "start" | "stop"): Promise<void> {
   }
   if (!mcpLoaded) return;
   mcpBusy = true;
-  mcpStatusGeneration += 1;
+  const generation = ++mcpStatusGeneration;
   refreshMcpButtons();
   const command = action === "start" ? "start_mcp_server" : "stop_mcp_server";
   try {
     const status = await invoke<McpServerStatus>(command);
+    if (generation !== mcpStatusGeneration) return;
     applyMcpStatus(status);
     if (action === "start") {
       showToast(
@@ -1372,6 +1417,7 @@ async function controlMcpServer(action: "start" | "stop"): Promise<void> {
       showToast(status.running ? "Servidor MCP local ainda ativo." : "Servidor MCP local parado.");
     }
   } catch (error) {
+    if (generation !== mcpStatusGeneration) return;
     const message = `Falha ao ${action === "start" ? "iniciar" : "parar"} o servidor MCP: ${String(error)}`;
     applyMcpStatus({ ...mcpState, detail: message });
     showToast(message);
@@ -1379,6 +1425,23 @@ async function controlMcpServer(action: "start" | "stop"): Promise<void> {
     mcpBusy = false;
     refreshMcpButtons();
   }
+}
+
+const MCP_PRESET_REDACTED_WARNING =
+  'Preset redigido (sem o token bearer local). Use "Revelar preset completo (contém token)" para ver o token — não compartilhe nem cole em repositórios.';
+const MCP_PRESET_FULL_WARNING =
+  "AVISO: o JSON abaixo contém o token bearer local do servidor MCP (127.0.0.1). Não compartilhe nem cole em repositórios.";
+
+function revealFullOcmPreset(): void {
+  if (!mcpState.running || mcpFullPresetJson === null) {
+    showToast("Gere o preset OCM com o servidor MCP ativo antes de revelar o token.");
+    return;
+  }
+  mcpPresetOutput.classList.remove("error");
+  mcpPresetOutput.textContent = `${MCP_PRESET_FULL_WARNING}\n\n${mcpFullPresetJson}`;
+  mcpPresetOutput.hidden = false;
+  mcpPresetRevealBtn.hidden = true;
+  showToast("Preset completo exibido com token local — não compartilhe.");
 }
 
 async function generateOcmPreset(): Promise<void> {
@@ -1389,19 +1452,23 @@ async function generateOcmPreset(): Promise<void> {
   }
   if (!mcpLoaded) return;
   mcpBusy = true;
-  mcpStatusGeneration += 1;
+  const generation = ++mcpStatusGeneration;
   refreshMcpButtons();
   try {
     const preset = await invoke<OcmMcpPresetView>("get_ocm_mcp_preset");
-    const warning =
-      "AVISO: o JSON abaixo contém o token bearer local do servidor MCP (127.0.0.1). Não compartilhe nem cole em repositórios.";
+    if (generation !== mcpStatusGeneration) return;
     const header = [`Servidor: ${preset.serverName} · ${preset.url}`];
     if (preset.detail) header.push(preset.detail);
+    mcpFullPresetJson = preset.configJson;
     mcpPresetOutput.classList.remove("error");
-    mcpPresetOutput.textContent = `${warning}\n${header.join(" · ")}\n\n${preset.configJson}`;
+    mcpPresetOutput.textContent = `${MCP_PRESET_REDACTED_WARNING}\n${header.join(" · ")}\n\n${preset.redactedConfigJson}`;
     mcpPresetOutput.hidden = false;
-    showToast("Preset OCM gerado (com token local — exibido apenas no cartão).");
+    mcpPresetRevealBtn.hidden = false;
+    showToast("Preset OCM redigido gerado. Use o botão de revelar para exibir o token local.");
   } catch (error) {
+    if (generation !== mcpStatusGeneration) return;
+    clearMcpPresetOutput();
+    mcpPresetOutput.classList.add("error");
     showToast(`Falha ao gerar preset OCM: ${String(error)}`);
   } finally {
     mcpBusy = false;
@@ -1415,12 +1482,13 @@ const OCM_PROFILE_BUTTON_LABEL = "Executar perfil no OpenCode (Drive)";
 const OCM_PROFILE_ARMED_LABEL = "Confirmar perfil OCM";
 
 function disarmProfileApproval(resetText = true): void {
+  ocmProfileArmGeneration += 1;
   window.clearTimeout(ocmProfileArmTimer);
   ocmProfileArmTimer = undefined;
   ocmProfileArmed = false;
   ocmProfileApprovalToken = null;
   ocmProfileRunBtn.classList.remove("arm");
-  if (resetText) {
+  if (resetText && !ocmProfileBusy) {
     ocmProfileRunBtn.textContent = OCM_PROFILE_BUTTON_LABEL;
   }
 }
@@ -1445,6 +1513,8 @@ async function runOcmProfile(): Promise<void> {
   const task = taskRaw.length > 0 ? taskRaw : null;
   const confirmRisk = ocmProfileArmed;
   const confirmationToken = ocmProfileApprovalToken;
+  const hadFocus = document.activeElement === ocmProfileRunBtn;
+  const generation = ocmProfileArmGeneration;
   window.clearTimeout(ocmProfileArmTimer);
   ocmProfileArmTimer = undefined;
   setOcmProfileBusy(true);
@@ -1459,13 +1529,29 @@ async function runOcmProfile(): Promise<void> {
         })
       : mockOcmAutomationOutcome(profile, task);
     if (outcome.status === "needs_confirmation") {
+      if (generation !== ocmProfileArmGeneration) {
+        renderOcmAutomationOutput(
+          "Confirmação do perfil OCM descartada: o modo ou o estado de privacidade mudou durante a solicitação. Execute o perfil novamente.",
+          true,
+        );
+        return;
+      }
+      const token = outcome.confirmationToken;
+      if (typeof token !== "string" || token.length === 0) {
+        disarmProfileApproval(false);
+        const message = "Resposta de confirmação inválida: token ausente. Execute o perfil novamente.";
+        renderOcmAutomationOutput(message, true);
+        showToast(message);
+        return;
+      }
       ocmProfileArmed = true;
-      ocmProfileApprovalToken = outcome.confirmationToken ?? null;
+      ocmProfileApprovalToken = token;
       ocmProfileRunBtn.classList.add("arm");
       ocmProfileRunBtn.textContent = OCM_PROFILE_ARMED_LABEL;
-      const ttl = outcome.expiresInMs ?? 5000;
+      const ttl = outcome.expiresInMs && outcome.expiresInMs > 0 ? outcome.expiresInMs : 5000;
       window.clearTimeout(ocmProfileArmTimer);
       ocmProfileArmTimer = window.setTimeout(() => {
+        if (generation !== ocmProfileArmGeneration) return;
         disarmProfileApproval();
         renderOcmAutomationOutput(
           "Confirmação do perfil OCM expirada. Clique em Executar perfil no OpenCode (Drive) para gerar uma nova confirmação.",
@@ -1504,6 +1590,9 @@ async function runOcmProfile(): Promise<void> {
         ? OCM_PROFILE_ARMED_LABEL
         : OCM_PROFILE_BUTTON_LABEL;
     }
+    if (hadFocus && !ocmProfileRunBtn.disabled) {
+      ocmProfileRunBtn.focus();
+    }
   }
 }
 
@@ -1522,6 +1611,9 @@ async function launchOcmProject(): Promise<void> {
   if (ocmLaunchBusy) return;
   const projectDir = ocmProjectDir.value.trim();
   if (!projectDir) {
+    ocmLaunchOutput.hidden = true;
+    ocmLaunchOutput.textContent = "";
+    ocmLaunchOutput.classList.remove("error");
     showToast("Informe o caminho absoluto do projeto (ex.: C:\\projetos\\meu-app).");
     ocmProjectDir.focus();
     return;
@@ -1545,9 +1637,10 @@ async function launchOcmProject(): Promise<void> {
     );
   } catch (error) {
     const message = `Falha ao abrir projeto no OpenCode: ${String(error)}`;
-    ocmLaunchOutput.hidden = false;
-    ocmLaunchOutput.classList.add("error");
-    ocmLaunchOutput.textContent = message;
+    renderOcmLaunchOutcome(
+      { status: "error", projectDir, program: "", pid: 0, message },
+      true,
+    );
     showToast(message);
   } finally {
     ocmLaunchBusy = false;
@@ -2003,7 +2096,7 @@ function refreshExecUi(): void {
             ? `Guide ativo · clique em Destacar para mostrar o passo num overlay click-through sobre o alvo: ${target} · nada é executado.`
             : mode === "background"
               ? `Background ativo · UI Automation sem mover o mouse · alvo: ${target} · aprovação por passo · teclado/movimento exigem Drive.`
-              : `Drive ativo · alvo: ${target} · aprovação por passo · Esc 2× ou troca de foco interrompem.`;
+              : `Drive ativo · alvo: ${target} · aprovação por passo · teclado/mouse físicos, Esc 2× ou troca de foco interrompem.`;
     }
   }
   document.querySelectorAll<HTMLButtonElement>(".plan-exec-btn").forEach((btn) => {
@@ -2673,14 +2766,20 @@ onboardingPrivacyLink.addEventListener("click", () => {
   }
 });
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  if (onboardingBackdrop.hidden || onboardingBusy) return;
-  event.preventDefault();
-  dismissOnboardingForSession();
+  if (event.defaultPrevented || event.isComposing) return;
+  if (event.key === "Escape") {
+    if (onboardingBackdrop.hidden || onboardingBusy) return;
+    event.preventDefault();
+    dismissOnboardingForSession();
+    return;
+  }
+  if (event.key !== "Tab" || onboardingBackdrop.hidden) return;
+  trapOnboardingFocus(event);
 });
 mcpStartBtn.addEventListener("click", () => void controlMcpServer("start"));
 mcpStopBtn.addEventListener("click", () => void controlMcpServer("stop"));
 mcpPresetBtn.addEventListener("click", () => void generateOcmPreset());
+mcpPresetRevealBtn.addEventListener("click", () => revealFullOcmPreset());
 ocmProfileSelect.addEventListener("change", () => disarmProfileApproval());
 ocmProfileTask.addEventListener("input", () => disarmProfileApproval());
 ocmProfileTask.addEventListener("keydown", (event) => {

@@ -1168,11 +1168,16 @@ mod imp {
         target: &ExternalTarget,
         started: Instant,
     ) -> Result<ExecutionReport, InputError> {
-        activate_target(target)?;
-        // Start each approved execution with a clean takeover flag. The hook
-        // ignores synthetic/injected events, so only physical user input sets
-        // it afterwards; validation errors above never reach this point.
+        // Start each approved execution with a clean takeover flag, before
+        // activating the target. The UI click that initiated this command
+        // predates it, while physical user input observed during
+        // `activate_target` (which may retry `SetForegroundWindow` for up to
+        // ~800 ms) must stay visible to the abort checks below. The flag is
+        // therefore never cleared again after activation or inside the action
+        // loop. The hook ignores synthetic/injected events, so only physical
+        // user input sets it; validation errors above never reach this point.
         crate::hooks::clear_takeover();
+        activate_target(target)?;
         let esc_monitor = EscMonitor::start();
         let ctx = ExecCtx {
             target,

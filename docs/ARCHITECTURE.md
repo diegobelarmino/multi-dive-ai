@@ -107,17 +107,29 @@ apenas para estudar ideias de arquitetura, segurança e UX.
   `AgentBackend` é implementado pela app Tauri.
 - Ferramentas: `observe` (modo, percepção, alvo e resumo do plano sem segredos/tokens),
   `screenshot` (captura nova em memória, respeita modo privado e apps excluídos, nunca
-  logada/cacheada/persistida), `act` (executa só um passo de plano existente pelo mesmo
-  `execute_plan_step`; sem campos de confirmação e nunca se autoconfirma — sensível/
-  destrutivo retorna `needs_confirmation` sem token/nonce e a confirmação ocorre só na UI;
-  Preview/Guide/Blocked/modo privado continuam bloqueados), `run_goal` (só gera plano
-  dry-run, sem executar, e devolve `clientToken` não secreto), `status` (somente leitura,
-  sem segredos/tokens) e `stop` (aciona a parada global).
+  logada/cacheada/persistida), `act` (executa só um passo de plano criado/aprovado na UI
+  pelo mesmo `execute_plan_step`; planos gerados via MCP `run_goal` são dry-run only e
+  `act` os recusa — a UI não carrega planos de origem MCP, então para executar é preciso
+  gerar o plano na UI do MultiDive AI, e planos da UI podem ser executados por quem tiver
+  o `clientToken` emitido por ela; sem campos de
+  confirmação e nunca se autoconfirma — sensível/destrutivo retorna `needs_confirmation`
+  sem token/nonce e a confirmação ocorre só na UI; só limpa o pending quando
+  plano/sequência/nonce coincidem; Preview/Guide/Blocked/modo privado continuam
+  bloqueados), `run_goal` (só gera plano dry-run, sem executar, marca origem MCP e devolve
+  `clientToken` não secreto), `status` (somente leitura, sem segredos/tokens) e `stop`
+  (aciona a parada global).
 - Transporte HTTP/1.1 em loopback (`http://127.0.0.1:<porta efêmera>/mcp`), com bearer
   token validado (16+ chars, comparação em tempo constante, nunca logado/ecoado/exposto no
-  status), limites de 1 MiB de corpo / 8 KiB de headers, deadline absoluto de 5 s por
-  conexão, `Cache-Control: no-store` + `X-Content-Type-Options: nosniff`, sem CORS
-  permissivo e tratamento de erro de parse (401 antes de rotas, 404/405/400 coerentes).
+  status), limites de 1 MiB de corpo / 8 KiB de headers, deadline de 5 s
+  (`CONNECTION_DEADLINE`) limitando a leitura da conexão (headers/corpo) e timeout de
+  socket de 2 s para leitura/escrita, `Cache-Control: no-store` +
+  `X-Content-Type-Options: nosniff`, sem CORS permissivo e tratamento de erro de parse
+  (401 antes de rotas, 404/405/400 coerentes).
+- `dispatch_request` checa shutdown antes de despachar o handler e suprime a resposta
+  (503) se o shutdown for observado durante a chamada; uma chamada de backend já
+  despachada não é limitada pelo deadline de 5 s — roda em worker destacado com seus
+  próprios limites (ex.: `run_goal` usa o timeout de 60 s do provider; execução limitada
+  pelas ações) e pode sobreviver ao `stop_mcp_server` até esse limite.
 - Conexões atendidas em worker threads concorrentes limitadas (máximo 8 ativas; acima disso
   o accept loop responde 503 estático com os headers de hardening); accept loop nonblocking
   com polling de shutdown a cada 10 ms, panic de worker isolado com `catch_unwind` (fecha só
@@ -133,18 +145,26 @@ apenas para estudar ideias de arquitetura, segurança e UX.
   `sessions`, `instincts`, `worktree`, `agentshield`, `canvas`, `secrets exec`).
 - Operações de maior impacto exigem aprovação explícita em duas etapas
   (`run_ocm_command`: nonce de uso único de 10 s vinculado aos argumentos exatos; saída
-  redigida; `secrets reveal`/`--value` sempre negados).
+  redigida; `secrets reveal`/`--reveal`/`--value*` sempre negados).
+- `classify_args` é fail-closed: comandos desconhecidos são `Denied`; comandos mistos
+  (`rules`, `skills`, `mcp`, `worktree`) só são `Allow` sem argumentos ou com subcomando de
+  leitura (`SAFE_READ_SUBCOMMANDS`) e todos os tokens seguintes em `SAFE_READ_FLAGS`; os
+  demais (outro posicional/flag desconhecida) viram `RequiresApproval`. Comandos de leitura
+  (`READ_ONLY_COMMANDS`) só são `Allow` sem argumentos ou apenas com `SAFE_READ_FLAGS`;
+  qualquer outro argumento exige aprovação.
 - Helpers puros de automação: enum `OcmAutomationProfile` (`orchestrate`/`plan`) e
   `build_ocm_slash_command` (rejeita caracteres de controle/bidi/formatação, objetivo
   limitado a 1000 chars); `validate_project_dir_raw`/`resolve_project_dir` (caminho
-  absoluto em unidade local, rejeita UNC/dispositivo/controle/linha longa);
+  absoluto em unidade local, rejeita UNC/dispositivo/controle/linha longa; remove o
+  prefixo verbatim `\\?\C:\...` -> `C:\...`, rejeita `\\?\UNC\...`/`\\?\Volume{...}` e
+  revalida que o caminho canônico é local, absoluto e não-UNC);
   `validate_mcp_loopback_url` (esquema http, host minúsculo `127.0.0.1`/`localhost`/
   `[::1]`, porta 1..65535, caminho exato `/mcp`, sem userinfo/query/fragmento);
   `validate_mcp_token` (16..=512, sem espaços/controle/aspas); `build_ocm_mcp_preset`
   para o servidor `multidive` com `Authorization: Bearer <token>` e `Debug` redigido que
   nunca imprime o token, além de `redact_ocm_mcp_config_json`. A validação de tarefa também
   rejeita separadores Unicode `U+2028`/`U+2029` e faixas de formatação invisível/bidi da
-  categoria `Cf` (listadas em `is_unsafe_task_char`).
+  categoria `Cf` (listadas em `is_unsafe_task_char`, incluindo `U+13440..=U+13455`).
 - A UI/backend usam esses helpers para o perfil de janela (digitação de `/orchestrate`/
   `/plan` + Enter no modo Drive, com confirmação em duas etapas) e para o preset OCM do
   servidor MCP local.
@@ -184,10 +204,12 @@ Traits para:
   igual ao alvo) antes de injetar. O posicionamento do cursor usa `SendInput` com
   `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` (não `SetCursorPos`),
   para que os movimentos o app gere carreguem o flag de injetado e sejam ignorados pelo hook
-  de takeover. `execute_action_sequence` limpa o takeover uma vez antes da sequência e
-  checa abort entre ações (usado pelo perfil OCM type+Enter). `Esc` duas vezes em até
-  600 ms (poll por `GetAsyncKeyState`), troca de foco ou perda do alvo abortam e soltam
-  modificadores.
+  de takeover. O takeover é limpo uma vez antes de `activate_target` (nunca depois da
+  ativação nem dentro do loop de ações), então input físico durante a janela de retry de
+  ativação (até ~800 ms) ainda aborta; `Esc` duas vezes em até 600 ms (poll por
+  `GetAsyncKeyState`), teclado/mouse físicos (flag de takeover), troca de foco ou perda do
+  alvo abortam e soltam modificadores. `execute_action_sequence` usa o mesmo caminho
+  (limpa antes da ativação e checa abort entre ações; usado pelo perfil OCM type+Enter).
 - Testes são puros (mapeamento de ponto, parsing de teclas/atalhos, rejeição de alvo/ação
   inválidos antes da injeção, observação de foreground nunca retorna o próprio processo);
   a injeção real via SendInput não é exercitada por testes automatizados.
@@ -220,13 +242,18 @@ Traits para:
   ignora `code < 0` e eventos injetados (incluindo `LLKHF_INJECTED`/`LLKHF_LOWER_IL_INJECTED`/
   `LLMHF_INJECTED`/`LLMHF_LOWER_IL_INJECTED`). `DoubleEscapeTracker` é puro (600 ms) e
   ignora auto-repeat do teclado enquanto `Esc` está pressionado (exige soltar e pressionar
-  de novo); registro e teardown são serializados por mutex de registro. Input físico marca o
-  flag global de takeover (limpo após validação/ativação no Drive e no
-  Background, que checam takeover nos caminhos de abort). O callback de `Esc` 2× é
-  despachado num worker limitado (canal `try_send`), fora da thread do hook, com
-  `catch_unwind`; falha de registro é não fatal e aparece em `AppInfo`/onboarding. O polling
-  de `Esc` 2× e `Ctrl+Alt+Q` continuam. Testes automatizados são puros — hooks reais,
-  `Esc` 2× e takeover ainda exigem validação manual no desktop Windows.
+  de novo); registro e teardown são serializados por mutex de registro. Cada registro tem
+  id de dono/geração e um flag de liveness por registro (limpo quando a thread do hook
+  encerra), então um guard obsoleto não limpa um registro mais novo nem posta `WM_QUIT` numa
+  thread id morta/reutilizada; o teardown explícito dos guards de hooks e hotkey roda em
+  `tauri::RunEvent::Exit`, e `hooks_ready` só é marcado se o guard foi realmente guardado
+  (mutex envenenado falha fechado). Input físico marca o flag global de takeover (limpo
+  antes da ativação no Drive e após validação no Background; os dois checam takeover nos
+  caminhos de abort). O callback de `Esc` 2× é despachado num worker limitado (canal
+  `try_send`), fora da thread do hook, com `catch_unwind`; falha de registro é não fatal e
+  aparece em `AppInfo`/onboarding. O polling de `Esc` 2× e `Ctrl+Alt+Q` continuam. Testes
+  automatizados são puros — hooks reais, `Esc` 2× e takeover ainda exigem validação manual
+  no desktop Windows.
 - `hotkey.rs`: registra `Ctrl+Alt+Q` via `RegisterHotKey` numa thread própria com message
   loop (`GetMessageW`); o handle desregistra ao ser solto. Falha de registro (atalho em uso
   ou fora do Windows) é retornada ao chamador e não derruba o app. O app Tauri usa esse
@@ -315,9 +342,9 @@ Traits para:
    backend). O passo marcado como executado não roda de novo e o resultado retorna
    `ExecuteOutcome` (`executed`|`needs_confirmation`, mensagem, duração, título do alvo,
    eventos de input, token). Erros do executor viram mensagens na UI.
-5. Em Drive, `Esc` duas vezes (600 ms) ou troca de foco interrompem e liberam modificadores;
-   em Background, `Esc` 2× interrompe cliques/scroll/espera e o alvo é revalidado por
-   handle/PID/bounds. Um passo executado durante o qual o plano mudou retorna erro pedindo
+5. Em Drive, teclado/mouse físicos, `Esc` duas vezes (600 ms) ou troca de foco interrompem
+   e liberam modificadores; em Background, teclado/mouse físicos ou `Esc` 2× interrompem
+   cliques/scroll/espera e o alvo é revalidado por handle/PID/bounds. Um passo executado durante o qual o plano mudou retorna erro pedindo
    novo plano. A barra de execução da UI mostra dicas por modo e a barra lateral indica
    Preview/Guide/Background/Drive ativo. O cartão "Árvore acessível do alvo" chama
    `get_uia_snapshot(refresh?)` sob demanda (snapshot cacheado em memória e invalidado
@@ -335,9 +362,10 @@ Traits para:
 
 ### Onboarding, automação OCM e MCP (fase 2/4)
 
-1. **Onboarding:** `get_onboarding_status` retorna modo de execução, presença/origem da
-   chave DeepSeek, atalho global, status dos hooks (`hooksReady`/`hooksDetail`) e
-   `completed`; `set_onboarding_completed` (somente janela `main`) persiste a flag. A UI
+1. **Onboarding:** `get_onboarding_status` (somente janela `main`) retorna modo de
+   execução, presença/origem da chave DeepSeek, atalho global, status dos hooks
+   (`hooksReady`/`hooksDetail`) e `completed`; `set_onboarding_completed` (somente janela
+   `main`) persiste a flag. A UI
    mostra um diálogo na primeira execução (`role="dialog"`, `aria-modal`) com checklist e
    link para privacidade/exclusões; **Concluir configuração** persiste no backend,
    **Agora não**/`Escape` dispensam só na sessão; reabrir a chave/modo atualiza o checklist.
@@ -350,23 +378,35 @@ Traits para:
    `needs_confirmation` com nonce de uso único de 5 s emitido pelo backend e vinculado ao
    comando, perfil e snapshot exato do alvo (tentativa inválida/expirada falha). O pending é
    limpo em troca de modo, modo privado ou parada global; o takeover é checado entre digitar
-   e pressionar Enter.
+   e pressionar Enter; a lista de apps excluídos é checada antes de
+   `evaluate_profile_confirmation` (alvo excluído falha fechado antes de qualquer nonce de
+   confirmação) e rechecada imediatamente antes de digitar
+   (`ensure_ocm_target_not_excluded`).
 3. **Abrir projeto:** `launch_ocm_project` (janela `main`) valida diretório absoluto local
-   (rejeita UNC/dispositivo/controle), recusa modo privado e inicia `MDA_OPENCODE_BIN` ou
-   `opencode` direto, sem shell, sem argumentos, com o diretório como `current_dir`; o
-   runner é injetável para testes puros (nenhum processo real é iniciado nos testes).
-4. **Servidor MCP:** `start_mcp_server`/`stop_mcp_server` (somente janela `main`) e
-   `get_mcp_server_status`; start é idempotente, gera token hex de 32 bytes aleatórios só
-   em memória, escolhe porta efêmera em `127.0.0.1` e para o servidor no stop/drop. O status
-   expõe `running`/`port`/`url`/`tokenConfigured`, nunca o token. `act` do MCP chama o mesmo
-   `execute_plan_step` sem campos de confirmação, remove `confirmationToken` da resposta e,
-   em `needs_confirmation`, descarta o nonce pendente do plano; `run_goal` só planeja em
-   dry-run e devolve `clientToken` de correlação não secreto; `screenshot` respeita modo
-   privado e fica só em memória; `observe`/`status` não expõem segredos/tokens.
+   (rejeita UNC/dispositivo/controle), remove o prefixo verbatim `\\?\C:\...` -> `C:\...`,
+   rejeita `\\?\UNC\...`/`\\?\Volume{...}` e revalida o caminho canônico local não-UNC,
+   recusa modo privado e inicia `MDA_OPENCODE_BIN` ou `opencode` direto, sem shell, sem
+   argumentos, com o diretório como `current_dir`; o runner é injetável para testes puros
+   (nenhum processo real é iniciado nos testes).
+4. **Servidor MCP:** `start_mcp_server`/`stop_mcp_server`/`get_mcp_server_status` (somente
+   janela `main`); start é idempotente, gera token hex de 32 bytes aleatórios só em memória,
+   escolhe porta efêmera em `127.0.0.1` e para o servidor no stop/drop. O status expõe
+   `running`/`port`/`url`/`tokenConfigured`, nunca o token. `act` do MCP chama o mesmo
+   `execute_plan_step` sem campos de confirmação, recusa planos gerados via MCP `run_goal`
+   (`PlanOrigin::Mcp`; a UI não carrega planos de origem MCP, então executar via MCP exige
+   gerar o plano na UI do MultiDive AI e portar o `clientToken` emitido pela UI), remove
+   `confirmationToken` da resposta e, em `needs_confirmation`, só descarta o nonce pendente do plano quando
+   plano/sequência/nonce coincidem; `run_goal` só planeja em dry-run e devolve `clientToken`
+   de correlação não secreto (fallback aleatório falha fechado se o RNG falhar); `screenshot`
+   respeita modo privado e fica só em memória; `observe`/`status` não expõem segredos/tokens.
+   Resultados com nonce (`ExecuteOutcome`, `StepDecision`, `OcmCommandOutcome`) redigem o
+   token no `Debug`.
 5. **Preset OCM:** `get_ocm_mcp_preset` (janela `main`) exige servidor ativo e devolve o
    JSON de configuração remota para o servidor `multidive` com
-   `Authorization: Bearer <token>` e uma versão estruturalmente redigida; a UI só mostra o
-   config completo após clique explícito com aviso de que o token é secreto, nunca loga nem
+   `Authorization: Bearer <token>` e uma versão estruturalmente redigida; a UI mostra a
+   versão redigida por padrão e só exibe o config completo ao clicar em **Revelar preset
+   completo (contém token)** com aviso de que o token é secreto; o JSON completo fica só
+   numa variável JS e é limpo/ocultado em erro ou quando o servidor para; nunca loga nem
    armazena o token.
 
 ## Segurança e privacidade
@@ -378,14 +418,20 @@ Traits para:
 - Servidor MCP local: só loopback, bearer token de sessão obrigatório (comparação em tempo
   constante; 401 antes de revelar rotas), sem CORS permissivo, `Cache-Control: no-store`,
   `X-Content-Type-Options: nosniff`, limites de 1 MiB de corpo e 8 KiB de headers, deadline
-  absoluto de 5 s por conexão, erro de parse tratado; token nunca é logado, ecoado ou
-  devolvido pelo status. O MCP não pode confirmar ações sensíveis/destrutivas (`act` remove
-  o token e limpa o nonce pendente; `confirm_risk`/`confirmation_token` são rejeitados no
+  de 5 s para leitura da conexão (headers/corpo; timeout de socket de 2 s), erro de parse
+  tratado; token nunca é logado, ecoado ou devolvido pelo status. `dispatch_request` checa
+  shutdown antes do handler e suprime a resposta se o shutdown ocorrer em voo; uma chamada
+  de backend já despachada não é limitada pelo deadline de 5 s (limites próprios: 60 s do
+  provider em `run_goal`, limites de ação na execução) e pode sobreviver ao
+  `stop_mcp_server` até esse limite. O MCP não pode confirmar ações sensíveis/destrutivas
+  (`act` recusa planos `PlanOrigin::Mcp`, remove o token e só limpa o nonce pendente quando
+  plano/sequência/nonce coincidem; `confirm_risk`/`confirmation_token` são rejeitados no
   schema) — o modelo/agente externo nunca aprova a si mesmo.
 - Perfil OCM e abertura de projeto: somente janela principal, bloqueados em modo privado;
-  perfil só no Drive com `SafetyGate` fresco, nonce de 5 s vinculado a comando/perfil/alvo e
-  checagem de takeover entre digitar e Enter; lançamento sem shell, sem argumentos e com
-  diretório local absoluto validado.
+  perfil só no Drive com `SafetyGate` fresco, nonce de 5 s vinculado a comando/perfil/alvo,
+  checagem da lista de apps excluídos antes da confirmação (sem nonce para alvo excluído) e
+  recheque antes de digitar, além de checagem de takeover entre digitar e Enter; lançamento sem shell, sem argumentos e com diretório local absoluto validado
+  (prefixo verbatim removido; `\\?\UNC\...`/dispositivo rejeitados).
 - Modelo de ameaças, fronteiras de confiança e riscos residuais: [`docs/THREAT-MODEL.md`](THREAT-MODEL.md).
 - Modelo nunca pode aprovar a si mesmo; confirmação vem do usuário/UI.
 - Bloqueio de `type` em campos de senha e comandos destrutivos; modos `Preview` e `Guide`
@@ -396,7 +442,8 @@ Traits para:
 - Execução aprovada é fail-closed: confirmação em duas etapas com nonce emitido pelo
   backend (5 s, uso único) para sensível/destrutivo, reavaliação fresca do `SafetyGate`,
   vínculo ao alvo em foco (handle + PID + bounds), `WindowFromPoint` em cliques/scroll no
-  Drive, limpeza de modificadores e interrupção por `Esc` 2× em 600 ms ou troca de foco.
+  Drive, limpeza de modificadores e interrupção por `Esc` 2× em 600 ms, teclado/mouse
+  físicos (takeover limpo antes da ativação do alvo) ou troca de foco.
   Background revalida handle/PID/bounds, rejeita campos de senha/desabilitados/outro
   processo e não ativa a janela. Snapshots UIA nunca leem valores nem nome/id de senhas.
   Bloqueados nunca rodam; o próprio app e a shell nunca são alvo.
@@ -456,9 +503,12 @@ Traits para:
   JSON legado), perfil OCM (nonce vinculado a comando/perfil/alvo, limpeza de pending,
   bloqueio por modo/privacidade, takeover), lançador de projeto (runner injetável, sem
   processo real) e servidor MCP (start idempotente, status sem token, `act` sem
-  autoconfirmação, `run_goal` dry-run, preset redigido).
+  autoconfirmação e recusando planos `PlanOrigin::Mcp`, `run_goal` dry-run, match de
+  pending por plano/sequência/nonce, `Debug` redigido de resultados com nonce, token de
+  cliente fail-closed, preset redigido).
 - `mda-win::secret`/`hotkey`/`hooks`: validação da chave (tamanho/caracteres), alvo apenas
-  para DeepSeek, rótulo do atalho global, `DoubleEscapeTracker`/flag de takeover puros;
+  para DeepSeek, rótulo do atalho global, `DoubleEscapeTracker`/flag de takeover puros e
+  semântica de dono obsoleto/liveness de thread;
   testes não gravam credenciais, não registram atalhos reais nem instalam hooks reais no SO
   (comportamento real de hooks/`Esc` 2×/takeover exige validação manual em desktop).
   `mda-provider` testa o fallback de chave do cofre vs `DEEPSEEK_API_KEY`.
@@ -468,9 +518,11 @@ Traits para:
   headers de segurança, requisições concorrentes com backend bloqueado, limite de 8
   conexões com 503, isolamento de panic de worker e shutdown no drop) e `serve_stdio`;
   nenhuma chamada real de input é feita.
-- `mda-ocm`: helpers puros de perfil (allowlist, rejeição de controle/bidi, limite de 1000
-  chars), diretório de projeto (absoluto local, sem UNC/dispositivo), URL loopback MCP
-  estrita, token seguro para header e preset JSON com redação estrutural/`Debug`.
+- `mda-ocm`: helpers puros de perfil (allowlist fail-closed sem posicional/flag fora da
+  lista de leitura, rejeição de controle/bidi incluindo `U+13440..=U+13455`, limite de 1000
+  chars), diretório de projeto (absoluto local, sem UNC/dispositivo, prefixo verbatim
+  removido), URL loopback MCP estrita, token seguro para header e preset JSON com redação
+  estrutural/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` com frames BGRA sintéticos cobre change gate,
   JPEG, frame ring e latência (sem captura real de tela).
 - Verificação executada neste ciclo: `cargo test --workspace` (233 passed, 0 failed, 1

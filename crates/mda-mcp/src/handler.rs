@@ -187,7 +187,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "act",
-            "description": "Execute one previously approved step from the current MultiDive dry-run plan. Sensitive or destructive steps can only be confirmed by the user in the MultiDive AI UI; the MCP client cannot self-confirm, pass confirmation flags or bypass two-step confirmation.",
+            "description": "Execute one step of a plan that was created or approved in the MultiDive AI UI (plans created or approved in the UI can be acted on if the caller has the UI-issued client token). Plans generated through MCP run_goal are dry-run only and cannot be executed via act; to execute actions, generate a plan in the MultiDive AI UI. Sensitive or destructive steps still require user confirmation in the MultiDive AI UI; the MCP client cannot self-confirm, pass confirmation flags or bypass two-step confirmation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -214,7 +214,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "run_goal",
-            "description": "Plan a goal in dry-run mode only; it never executes actions or injects input. Execution requires separate per-step approval in the MultiDive AI UI.",
+            "description": "Plan a goal in dry-run mode only; it never executes actions or injects input. Plans created this way are dry-run only and cannot be executed via MCP act; to execute actions, generate a plan in the MultiDive AI UI and call act with the UI-issued client token. Returns the dry-run plan including planId, steps and the clientToken bound to that plan.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -586,6 +586,13 @@ mod tests {
         assert!(description.contains("multidive"));
         assert!(description.contains("ui"));
         assert!(description.contains("cannot self-confirm"));
+        assert!(description.contains("created or approved in the multidive ai ui"));
+        assert!(description.contains("ui-issued client token"));
+        assert!(description.contains("run_goal"));
+        assert!(description.contains("dry-run only"));
+        assert!(description.contains("cannot be executed via act"));
+        assert!(description.contains("generate a plan in the multidive ai ui"));
+        assert!(!description.contains("user must review"));
 
         let properties = act["inputSchema"]["properties"]
             .as_object()
@@ -607,6 +614,11 @@ mod tests {
             .to_ascii_lowercase();
         assert!(run_goal_description.contains("dry-run"));
         assert!(run_goal_description.contains("never executes"));
+        assert!(run_goal_description.contains("generate a plan in the multidive ai ui"));
+        assert!(run_goal_description.contains("ui-issued client token"));
+        assert!(run_goal_description.contains("cannot be executed via mcp act"));
+        assert!(!run_goal_description.contains("user review"));
+        assert!(run_goal_description.contains("clienttoken"));
         let screenshot_description = tools[1]["description"]
             .as_str()
             .expect("screenshot description")
