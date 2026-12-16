@@ -42,3 +42,31 @@ write real OS credentials or drive real UI Automation actions.
   `README.md` / `README.en.md` and `AGENTS.md` when behavior or invariants change.
 - The UI and end-user docs are bilingual (Portuguese and English); source identifiers,
   comments and technical docs are in English unless noted.
+
+## Publishing the npm package
+
+The frontend/app metadata is published as the public npm package `multi-dive-ai`
+(`dist/` + README/LICENSE/NOTICE/clean-room record; no binary entrypoint). Long-lived npm
+tokens are not used: releases use **Trusted Publishing (OIDC)**.
+
+1. **First publish (manual):** an npm Trusted Publisher can only be configured after the
+   package exists. Run locally on a machine logged in as `diegobelarmino`:
+   ```bash
+   npm login
+   npm ci
+   npm run build
+   npm publish --access public
+   ```
+2. **Configure Trusted Publishing:** on npmjs.com → package `multi-dive-ai` → Settings →
+   Trusted Publisher → GitHub Actions:
+   - Organization or user: `diegobelarmino`
+   - Repository: `multi-dive-ai`
+   - Workflow filename: `publish-npm.yml`
+   - Environment name: leave empty
+3. **Following releases:** publish a GitHub Release (or run the `Publish npm` workflow
+   manually). `.github/workflows/publish-npm.yml` builds `dist/` and runs
+   `npm publish --provenance --access public` using OIDC (`id-token: write`), with no npm
+   token stored in the repository.
+4. `prepack` rebuilds `dist/` automatically, and `package.json#files` limits the tarball
+   to `dist/`, README files, `LICENSE`, `NOTICE` and `docs/CLEAN-ROOM.md`. Verify with
+   `npm pack --dry-run` before publishing.

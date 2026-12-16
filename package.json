@@ -1,6 +1,6 @@
 {
   "name": "multi-dive-ai",
-  "private": true,
+  "private": false,
   "version": "0.1.0",
   "description": "MultiDive AI - lightweight Windows desktop agent with Rust, Tauri 2, WebView2, DeepSeek and opencode-master",
   "license": "MIT",
@@ -23,9 +23,25 @@
     "opencode-master"
   ],
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "NOTICE",
+    "docs/CLEAN-ROOM.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "prepack": "npm run build",
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "cargo test --workspace",
