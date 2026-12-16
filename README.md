@@ -40,6 +40,12 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 | MCP | Servidor local stdio/HTTP com token bearer, mesmo safety gate |
 | Segredos | Windows Credential Manager / DPAPI; env `DEEPSEEK_API_KEY` também suportada |
 
+## Status atual (em construção)
+
+- **Fase 0 concluída:** núcleo Rust, safety gate fail-closed, payload/SSE DeepSeek, ponte OCM com allowlist/redação, UI Tauri elegante, CI e instaladores NSIS (~2,2 MiB) / MSI (~3,3 MiB).
+- **Fase 1 em andamento:** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, JPEG 1280 px em memória e prévia no app validados em desktop 1920×1080; change gate, ring buffer e downscale implementados e testados.
+- **Próximos passos:** sessão WGC persistente (~4 fps change-gated), loop dry-run com `deepseek-flash` em streaming, UI Automation, overlay nativo e voz.
+
 ## Estrutura inicial
 
 ```text
@@ -51,7 +57,8 @@ multi-dive-ai/
 │  ├─ mda-safety/          # Política de risco, regras Windows, confirmação fail-closed
 │  ├─ mda-provider/        # DeepSeek, payload multimodal, parser SSE incremental
 │  ├─ mda-ocm/             # Ponte tipada/allowlist para o CLI do opencode-master
-│  └─ mda-platform/        # Traits de captura, input, a11y, áudio, overlay, segredos
+│  ├─ mda-platform/        # Traits de captura, input, a11y, áudio, overlay, segredos
+│  └─ mda-win/             # WGC + D3D11 + fallback GDI, JPEG, change gate e frame ring
 ├─ docs/
 │  ├─ ARCHITECTURE.md      # Arquitetura detalhada (PT-BR)
 │  ├─ en/ARCHITECTURE.md   # Architecture (EN)

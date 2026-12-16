@@ -16,9 +16,12 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 mda-core = { path = "../crates/mda-core" }
 mda-safety = { path = "../crates/mda-safety" }
 mda-provider = { path = "../crates/mda-provider" }
 mda-ocm = { path = "../crates/mda-ocm" }
+mda-platform = { path = "../crates/mda-platform" }
+mda-win = { path = "../crates/mda-win" }

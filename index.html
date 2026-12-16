@@ -159,6 +159,38 @@
           </div>
         </section>
 
+        <section class="capture-card" id="capture">
+          <div class="capture-copy">
+            <span class="eyebrow">Fase 1 · percepção nativa</span>
+            <h2>Veja a tela com WGC + D3D11</h2>
+            <p>
+              Captura real do monitor principal pelo Windows Graphics Capture, com
+              fallback automático para GDI. O frame vira JPEG redimensionado para até
+              1280 px e fica <strong>apenas em memória</strong> — nada é gravado em disco.
+            </p>
+            <div class="capture-actions">
+              <button class="send-btn capture-btn" id="capture-btn" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2l1.2-1.6h4.6L15.5 6h2A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-8Z" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="3.2"/></svg>
+                <span>Capturar tela agora</span>
+              </button>
+              <span class="capture-hint">1 clique · sem upload automático para nuvem</span>
+            </div>
+            <div class="capture-meta" id="capture-meta" hidden></div>
+            <p class="card-note">
+              Próximo passo da Fase 1: loop contínuo change-gated (~4 fps), ring buffer
+              e envio de frames ao <code>deepseek-flash</code> em streaming.
+            </p>
+          </div>
+          <div class="capture-preview" id="capture-preview">
+            <div class="capture-placeholder" id="capture-placeholder">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="4.5" width="19" height="13" rx="2.5"/><path d="M8.5 21h7M12 17.5V21" stroke-linecap="round"/><path d="m8 11 2.5 2.5L16 8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <strong>Prévia da captura</strong>
+              <span>Clique em “Capturar tela agora” para testar o backend nativo.</span>
+            </div>
+            <img id="capture-image" alt="Prévia do frame capturado do desktop" hidden />
+          </div>
+        </section>
+
         <section class="grid-cards">
           <article class="card" id="model">
             <div class="card-head">

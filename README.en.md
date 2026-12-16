@@ -33,12 +33,18 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 | --- | --- |
 | Desktop app | Tauri 2 + WebView2 (Windows), future WKWebView/WebKitGTK |
 | Frontend | Vite + plain TypeScript + custom CSS (no heavy framework) |
-| Core | Rust workspace (`mda-core`, `mda-safety`, `mda-provider`, `mda-ocm`, `mda-platform`) |
+| Core | Rust workspace (`mda-core`, `mda-safety`, `mda-provider`, `mda-ocm`, `mda-platform`, `mda-win`) |
 | Windows | `windows` crate: WGC/D3D11, UI Automation, SendInput, WASAPI, WIC |
 | Models | DeepSeek Chat Completions SSE (`deepseek-flash`, vision, thinking off) |
 | Voice | WASAPI + optional local STT (Whisper/ONNX) or DeepSeek ASR |
 | MCP | Local stdio/HTTP server with bearer token and the same safety gate |
 | Secrets | Windows Credential Manager / DPAPI; `DEEPSEEK_API_KEY` env also supported |
+
+## Current status (work in progress)
+
+- **Phase 0 complete:** Rust core, fail-closed safety gate, DeepSeek payload/SSE, allow-listed/redacted OCM bridge, elegant Tauri UI, CI, NSIS (~2.2 MiB) and MSI (~3.3 MiB) installers.
+- **Phase 1 in progress:** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, in-memory 1280 px JPEG and in-app preview validated on a 1920×1080 desktop; change gate, frame ring and downscale implemented and tested.
+- **Next:** persistent WGC session (~4 fps change-gated), DeepSeek `deepseek-flash` streaming dry-run loop, UI Automation, native overlay and voice.
 
 ## Documentation
 

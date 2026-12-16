@@ -6,6 +6,7 @@ members = [
   "crates/mda-provider",
   "crates/mda-ocm",
   "crates/mda-platform",
+  "crates/mda-win",
   "src-tauri",
 ]
 
@@ -21,3 +22,5 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 regex = "1"
+base64 = "0.22"
+jpeg-encoder = "0.6"

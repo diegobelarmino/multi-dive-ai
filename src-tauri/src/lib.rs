@@ -1,7 +1,10 @@
+use base64::Engine as _;
 use mda_core::{Action, ActionKind};
 use mda_ocm::{redact_sensitive, OcmBridge};
+use mda_platform::CaptureConfig;
 use mda_provider::{DeepSeekConfig, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL};
 use mda_safety::{PolicyConfig, RiskLevel, SafetyGate, Verdict};
+use mda_win::WindowsCapture;
 use serde::Serialize;
 use std::sync::Mutex;
 use tauri::State;
@@ -101,9 +104,9 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
             },
             FeatureView {
                 id: "capture",
-                label: "Captura Windows WGC + D3D11",
-                status: "next",
-                detail: "Próxima fase: captura change-gated, ring buffer e overlay nativo.",
+                label: "Captura Windows WGC + D3D11/GDI",
+                status: "ready",
+                detail: "Captura JPEG sob demanda validada (1920×1080 → 1280×720, WGC com fallback GDI). Loop contínuo change-gated é o próximo passo.",
             },
             FeatureView {
                 id: "input",
@@ -267,6 +270,89 @@ fn check_ocm() -> OcmCheck {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct CapturePreview {
+    monitor_id: String,
+    width: u32,
+    height: u32,
+    source_width: u32,
+    source_height: u32,
+    backend: String,
+    duration_ms: u64,
+    jpeg_bytes: usize,
+    data_url: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MonitorView {
+    id: String,
+    name: Option<String>,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    primary: bool,
+}
+
+#[tauri::command]
+fn list_displays() -> Result<Vec<MonitorView>, String> {
+    let capture = WindowsCapture::new();
+    let monitors = capture.list_monitors().map_err(|err| err.to_string())?;
+    Ok(monitors
+        .into_iter()
+        .map(|monitor| MonitorView {
+            id: monitor.id,
+            name: monitor.name,
+            x: monitor.x,
+            y: monitor.y,
+            width: monitor.width,
+            height: monitor.height,
+            primary: monitor.primary,
+        })
+        .collect())
+}
+
+/// Capture the selected/primary monitor once and return a base64 JPEG data
+/// URL for the UI preview. Frames stay in memory and are never written to disk
+/// or logged by the app.
+#[tauri::command]
+async fn capture_screen_preview(
+    monitor_id: Option<String>,
+    max_edge: Option<u32>,
+    quality: Option<u8>,
+) -> Result<CapturePreview, String> {
+    let max_edge = max_edge.unwrap_or(1280).clamp(320, 2560);
+    let quality = quality.unwrap_or(78).clamp(40, 90);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut capture = WindowsCapture::new();
+        let config = CaptureConfig {
+            max_edge,
+            jpeg_quality: quality,
+            monitor_id: monitor_id.clone(),
+            ..CaptureConfig::default()
+        };
+        let frame = capture
+            .capture_encoded(monitor_id.as_deref(), &config)
+            .map_err(|err| err.to_string())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+        Ok(CapturePreview {
+            monitor_id: frame.monitor_id,
+            width: frame.width,
+            height: frame.height,
+            source_width: frame.source_width,
+            source_height: frame.source_height,
+            backend: format!("{:?}", frame.backend).to_ascii_lowercase(),
+            duration_ms: frame.duration_ms,
+            jpeg_bytes: frame.jpeg.len(),
+            data_url: format!("data:image/jpeg;base64,{encoded}"),
+        })
+    })
+    .await
+    .map_err(|err| format!("capture task failed: {err}"))?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ActionPreview {
     kind: &'static str,
     normalized: bool,
@@ -290,7 +376,9 @@ pub fn run() {
             dry_run_intent,
             set_preview_mode,
             check_ocm,
-            describe_action_kind
+            describe_action_kind,
+            list_displays,
+            capture_screen_preview
         ])
         .run(tauri::generate_context!())
         .expect("error while running MultiDive AI");
@@ -311,5 +399,22 @@ mod tests {
     fn redaction_guards_preview_text() {
         let redacted = redact_sensitive("use DEEPSEEK_API_KEY=sk-1234567890abcdef");
         assert!(!redacted.contains("sk-1234567890abcdef"));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop session"]
+    fn capture_command_works_on_a_real_desktop() {
+        let preview =
+            tauri::async_runtime::block_on(capture_screen_preview(None, Some(1280), Some(78)))
+                .expect("capture should succeed on an interactive desktop");
+        assert!(preview.width <= 1280);
+        assert!(preview.height <= 1280);
+        assert!(preview.jpeg_bytes > 512);
+        assert!(preview.data_url.starts_with("data:image/jpeg;base64,"));
+        assert!(
+            preview.backend == "wgc" || preview.backend == "gdi",
+            "unexpected backend {}",
+            preview.backend
+        );
     }
 }

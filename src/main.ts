@@ -38,6 +38,28 @@ interface OcmCheck {
   exitCode: number | null;
 }
 
+interface CapturePreview {
+  monitorId: string;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  backend: string;
+  durationMs: number;
+  jpegBytes: number;
+  dataUrl: string;
+}
+
+interface MonitorView {
+  id: string;
+  name: string | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
 const isTauri = "__TAURI_INTERNALS__" in window;
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -69,6 +91,10 @@ const ocmDetail = byId<HTMLSpanElement>("ocm-detail");
 const ocmCheckBtn = byId<HTMLButtonElement>("ocm-check-btn");
 const featureGrid = byId<HTMLDivElement>("feature-grid");
 const toast = byId<HTMLDivElement>("toast");
+const captureBtn = byId<HTMLButtonElement>("capture-btn");
+const captureImage = byId<HTMLImageElement>("capture-image");
+const capturePlaceholder = byId<HTMLDivElement>("capture-placeholder");
+const captureMeta = byId<HTMLDivElement>("capture-meta");
 
 type HTMLStrongElement = HTMLElement;
 
@@ -92,7 +118,7 @@ function mockAppInfo(): AppInfo {
       { id: "safety", label: "Safety gate fail-closed", status: "ready", detail: "Regras de risco, bloqueio de comandos destrutivos e confirmação humana." },
       { id: "provider", label: "DeepSeek vision payload + SSE", status: "ready", detail: "Payload multimodal, thinking desligado e decoder SSE incremental testados." },
       { id: "ocm", label: "Ponte opencode-master", status: "ready", detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm." },
-      { id: "capture", label: "Captura Windows WGC + D3D11", status: "next", detail: "Próxima fase: captura change-gated, ring buffer e overlay nativo." },
+      { id: "capture", label: "Captura Windows WGC + D3D11/GDI", status: "ready", detail: "Captura JPEG sob demanda validada (1920×1080 → 1280×720, WGC com fallback GDI). Loop contínuo change-gated é o próximo passo." },
       { id: "input", label: "UI Automation + SendInput", status: "next", detail: "Próxima fase: ações em background e Drive com interrupção do usuário." },
       { id: "voice", label: "Voz WASAPI + STT", status: "planned", detail: "Fase 3: captura de áudio, transcrição parcial e barge-in." },
     ],
@@ -333,6 +359,65 @@ async function checkOcm(): Promise<void> {
   }
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function renderCaptureMeta(monitor: MonitorView | null, preview: CapturePreview): void {
+  const backendLabel = preview.backend === "wgc" ? "WGC · D3D11" : "GDI · fallback";
+  const monitorLabel = monitor
+    ? `${preview.monitorId}${monitor.name ? ` (${monitor.name.replace(/^[\\\\.]+/, "")})` : ""}`
+    : preview.monitorId;
+  captureMeta.hidden = false;
+  captureMeta.innerHTML = `
+    <span class="meta-chip ${preview.backend === "wgc" ? "mint" : "amber"}">${escapeHtml(backendLabel)}</span>
+    <span class="meta-chip">${escapeHtml(monitorLabel)}</span>
+    <span class="meta-chip">${preview.sourceWidth}×${preview.sourceHeight} → ${preview.width}×${preview.height}</span>
+    <span class="meta-chip">${preview.durationMs} ms</span>
+    <span class="meta-chip">${formatBytes(preview.jpegBytes)} JPEG</span>
+  `;
+}
+
+async function captureScreen(): Promise<void> {
+  captureBtn.disabled = true;
+  const labelSpan = captureBtn.querySelector("span");
+  const originalLabel = labelSpan?.textContent ?? "Capturar tela agora";
+  if (labelSpan) labelSpan.textContent = "Capturando...";
+  try {
+    if (!isTauri) {
+      showToast("A captura nativa WGC/GDI só funciona dentro do app Tauri no Windows.");
+      return;
+    }
+    let monitor: MonitorView | null = null;
+    try {
+      const monitors = await invoke<MonitorView[]>("list_displays");
+      monitor =
+        monitors.find((item) => item.primary) ?? monitors[0] ?? null;
+    } catch {
+      monitor = null;
+    }
+    const preview = await invoke<CapturePreview>("capture_screen_preview", {
+      monitorId: monitor?.id ?? null,
+      maxEdge: 1280,
+      quality: 78,
+    });
+    captureImage.src = preview.dataUrl;
+    captureImage.hidden = false;
+    capturePlaceholder.hidden = true;
+    renderCaptureMeta(monitor, preview);
+    showToast(
+      `Captura ${preview.backend.toUpperCase()} em ${preview.durationMs} ms (${preview.width}×${preview.height}).`,
+    );
+  } catch (error) {
+    showToast(`Falha na captura: ${String(error)}`);
+  } finally {
+    captureBtn.disabled = false;
+    if (labelSpan) labelSpan.textContent = originalLabel;
+  }
+}
+
 async function bootstrap(): Promise<void> {
   try {
     const info = isTauri
@@ -349,6 +434,7 @@ async function bootstrap(): Promise<void> {
 sendBtn.addEventListener("click", () => void runDryRun());
 previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
+captureBtn.addEventListener("click", () => void captureScreen());
 
 promptInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {

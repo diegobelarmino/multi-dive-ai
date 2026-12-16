@@ -1,6 +1,7 @@
 # Roadmap — MultiDive AI
 
-Status: **Phase 0 + 1 (foundation)** complete in this initial repository.
+Status: **Phase 0 complete; Phase 1 in progress** (real Windows capture validated on a
+1920×1080 desktop: WGC + D3D11 staging with GDI fallback, 1280×720 JPEG at ~200 KB).
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -13,12 +14,14 @@ Status: **Phase 0 + 1 (foundation)** complete in this initial repository.
 - [x] Elegant Tauri UI shell (dashboard, composer, model/safety/OCM cards)
 
 ## Phase 1 — Windows perception & dry-run
-- [ ] `mda-win`: Windows Graphics Capture + D3D11 staging + WIC JPEG; fallback PrintWindow/GDI
-- [ ] Change-gated frame ring + latest-frame-wins stream
+- [x] `mda-win`: Windows Graphics Capture + D3D11 staging + pure-Rust JPEG (`jpeg-encoder`); automatic GDI `BitBlt` fallback
+- [x] `mda-win`: change gate (sampled-luma diff + heartbeat), latest-frame-wins `FrameRing` and BGRA→RGB downscale (pure logic + tests); live capture loop not wired yet
+- [x] UI "Capturar tela agora" preview with backend/resolution/latency chips and in-memory base64 frame
+- [ ] Persistent WGC session for low-latency continuous ~4 fps capture (avoid rebuilding device/session per frame)
 - [ ] UI Automation cached snapshots (exclude password/values; map elements)
-- [ ] Overlay transparent always-on-top window + comment rings/annotations
-- [ ] Dry-run loop with DeepSeek `deepseek-flash` streaming over SSE
-- [ ] Windows fixture integration tests + latency instrumentation
+- [ ] Native overlay controller (transparent always-on-top window + rings/annotations)
+- [ ] Dry-run loop with DeepSeek `deepseek-flash` streaming over SSE (HTTP + streaming request path)
+- [ ] Windows fixture integration tests + continuous latency instrumentation
 
 ## Phase 2 — Live control & safety
 - [ ] SendInput driver with target tagging, pacing, modifier guards, held-key release
@@ -34,13 +37,15 @@ Status: **Phase 0 + 1 (foundation)** complete in this initial repository.
 - [ ] Start acting on partial transcript; interrupt with voice/user input
 
 ## Phase 4 — opencode-master integration
-- [ ] Complete `mda-ocm` runtime bridge (process spawning, redacted output, allow-list checks)
+- [x] `mda-ocm` allow-list, shell-free execution, redacted output, `secrets reveal` denial
+- [ ] Confirmation flow for mutating OCM commands (`secrets exec`, `rules add`, `skills enable`, …)
 - [ ] OpenCode/OCM window automation profile (`/orchestrate`, `/plan`, project launcher)
 - [ ] Bidirectional MCP server (`observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`)
 - [ ] OCM preset/command to connect to MultiDive MCP
 
 ## Phase 5 — Packaging & hardening
-- [ ] Tauri Windows bundle NSIS/MSI, icons, Authenticode signing, updater
+- [x] Tauri Windows bundle NSIS/MSI + generated app icons
+- [ ] Authenticode signing + signed updater
 - [ ] `cargo deny`/`cargo audit`, threat model, secret-handling review
 - [ ] Budgets: installer size, idle memory, first-action latency, capture CPU
 - [ ] Beta on Windows 11 + Windows 10
