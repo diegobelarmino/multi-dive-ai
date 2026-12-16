@@ -609,6 +609,14 @@ fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<Executi
     if execution.phase.load(Ordering::Acquire) == PHASE_EXECUTING {
         return Err("Aguarde a ação aprovada terminar antes de trocar o modo.".to_string());
     }
+    // Any pending two-step confirmation belongs to the previous mode/gate
+    // snapshot and must not survive a mode transition (Drive -> Guide ->
+    // Drive within the nonce TTL).
+    if let Ok(mut plan) = execution.last_plan.lock() {
+        if let Some(plan) = plan.as_mut() {
+            plan.pending_confirmation = None;
+        }
+    }
     {
         let mut gate = state
             .safety
@@ -812,11 +820,15 @@ fn hide_overlay_window(app: &AppHandle) {
     }
 }
 
-fn clear_overlay_state(state: &AppState, app: &AppHandle) {
-    if let Ok(mut cached) = state.execution.last_overlay_payload.lock() {
+fn clear_overlay_for(execution: &ExecutionState, app: &AppHandle) {
+    if let Ok(mut cached) = execution.last_overlay_payload.lock() {
         *cached = None;
     }
     hide_overlay_window(app);
+}
+
+fn clear_overlay_state(state: &AppState, app: &AppHandle) {
+    clear_overlay_for(&state.execution, app);
 }
 
 #[tauri::command]
@@ -1915,6 +1927,18 @@ fn guide_step_action(
     Ok(step.action.clone())
 }
 
+/// Guide is bound to the target approved when the plan completed; the current
+/// foreground target must still be the exact same window (handle + PID + bounds).
+fn guide_target_matches(
+    approved: Option<&ExternalTarget>,
+    current: Option<&ExternalTarget>,
+) -> bool {
+    matches!(
+        (approved, current),
+        (Some(approved), Some(current)) if current.same_window(approved)
+    )
+}
+
 /// Highlight one step of the last completed plan on the native click-through
 /// overlay in Guide mode. Never injects input or executes the step.
 #[tauri::command]
@@ -1926,23 +1950,20 @@ fn show_guide_step(
     state: State<AppState>,
 ) -> Result<GuideOutcome, String> {
     let execution = state.execution.clone();
-    let _phase_guard = {
-        let _mode_lock = execution
-            .mode_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mode = *state
-            .execution_mode
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if mode != ExecutionMode::Guide {
-            return Err(
-                "Modo Guide não está ativo: ative Guide para destacar passos no overlay."
-                    .to_string(),
-            );
-        }
-        ExecutionPhaseGuard::begin_execution(&execution)?
-    };
+    let _mode_lock = execution
+        .mode_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mode = *state
+        .execution_mode
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if mode != ExecutionMode::Guide {
+        return Err(
+            "Modo Guide não está ativo: ative Guide para destacar passos no overlay.".to_string(),
+        );
+    }
+    let _phase_guard = ExecutionPhaseGuard::begin_execution(&execution)?;
     let Some(token) = client_token
         .as_deref()
         .map(str::trim)
@@ -1950,7 +1971,7 @@ fn show_guide_step(
     else {
         return Err("Token de correlação do plano ausente. Gere um novo plano.".to_string());
     };
-    let action = {
+    let (action, approved_target) = {
         let last_plan = execution
             .last_plan
             .lock()
@@ -1961,19 +1982,37 @@ fn show_guide_step(
                     .to_string(),
             );
         };
-        guide_step_action(plan, plan_id, token, sequence)?
+        let action = guide_step_action(plan, plan_id, token, sequence)?;
+        let Some(target) = plan.target.clone() else {
+            return Err(
+                "O plano não tem janela alvo aprovada para o Guide. Gere um novo plano com a janela alvo em foco."
+                    .to_string(),
+            );
+        };
+        (action, target)
     };
     let target = execution
         .last_target
         .lock()
         .ok()
-        .and_then(|guard| guard.clone());
-    let target_bounds = target.as_ref().map(|target| target.bounds());
-    let target_title = target.as_ref().map(|target| target.title().to_string());
+        .and_then(|guard| guard.clone())
+        .filter(|target| {
+            target.handle_is_valid()
+                && guide_target_matches(Some(&approved_target), Some(target))
+        })
+        .ok_or_else(|| {
+            "A janela alvo mudou desde o plano aprovado. Gere um novo plano com a janela correta em foco."
+                .to_string()
+        })?;
+    let target_bounds = Some(target.bounds());
+    let target_title = Some(target.title().to_string());
     let monitors = WindowsCapture::new()
         .list_monitors()
         .map_err(|err| format!("Falha ao listar monitores para o overlay: {err}"))?;
-    let monitor = select_monitor_for_target(&monitors, target_bounds)
+    // Planner coordinates are normalized against the primary monitor (same
+    // contract as the attached dry-run screenshot), so Guide overlay and
+    // execution must map points inside that same monitor.
+    let monitor = select_monitor_for_target(&monitors, None)
         .ok_or_else(|| "Nenhum monitor disponível para posicionar o overlay.".to_string())?;
     let annotation = guide_annotation(sequence, &action, target_bounds, monitor);
     let label = annotation
@@ -1988,35 +2027,64 @@ fn show_guide_step(
         sequence,
         annotations: vec![annotation],
     };
-    let overlay = app
-        .get_webview_window("overlay")
-        .ok_or_else(|| "Janela de overlay indisponível no app.".to_string())?;
-    overlay
-        .set_ignore_cursor_events(true)
-        .map_err(|err| format!("Overlay não pôde ficar click-through: {err}"))?;
-    overlay
-        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-            monitor.x, monitor.y,
-        )))
-        .map_err(|err| format!("Falha ao posicionar o overlay: {err}"))?;
-    overlay
-        .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
-            monitor.width.max(1),
-            monitor.height.max(1),
-        )))
-        .map_err(|err| format!("Falha ao redimensionar o overlay: {err}"))?;
-    overlay
-        .set_always_on_top(true)
-        .map_err(|err| format!("Falha ao fixar o overlay no topo: {err}"))?;
-    overlay
-        .show()
-        .map_err(|err| format!("Falha ao mostrar o overlay: {err}"))?;
-    if let Ok(mut cached) = execution.last_overlay_payload.lock() {
-        *cached = Some(payload.clone());
+    let overlay = match app.get_webview_window("overlay") {
+        Some(overlay) => overlay,
+        None => {
+            clear_overlay_state(&state, &app);
+            return Err("Janela de overlay indisponível no app.".to_string());
+        }
+    };
+    let apply_result = (|| -> Result<(), String> {
+        overlay
+            .set_ignore_cursor_events(true)
+            .map_err(|err| format!("Overlay não pôde ficar click-through: {err}"))?;
+        overlay
+            .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                monitor.x, monitor.y,
+            )))
+            .map_err(|err| format!("Falha ao posicionar o overlay: {err}"))?;
+        overlay
+            .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+                monitor.width.max(1),
+                monitor.height.max(1),
+            )))
+            .map_err(|err| format!("Falha ao redimensionar o overlay: {err}"))?;
+        overlay
+            .set_always_on_top(true)
+            .map_err(|err| format!("Falha ao fixar o overlay no topo: {err}"))?;
+        let _ = overlay.set_focusable(false);
+        overlay
+            .show()
+            .map_err(|err| format!("Falha ao mostrar o overlay: {err}"))?;
+        Ok(())
+    })();
+    if let Err(err) = apply_result {
+        clear_overlay_state(&state, &app);
+        return Err(err);
     }
-    overlay
-        .emit("overlay://annotations", payload)
-        .map_err(|err| format!("Falha ao enviar anotação ao overlay: {err}"))?;
+    if let Err(err) = overlay.emit("overlay://annotations", payload.clone()) {
+        clear_overlay_state(&state, &app);
+        return Err(format!("Falha ao enviar anotação ao overlay: {err}"));
+    }
+    let still_current = execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .is_some_and(|current| {
+            current.handle_is_valid()
+                && guide_target_matches(Some(&approved_target), Some(&current))
+        });
+    if !still_current {
+        clear_overlay_state(&state, &app);
+        return Err(
+            "A janela alvo mudou durante o destaque do Guide. Gere um novo plano com a janela correta em foco."
+                .to_string(),
+        );
+    }
+    if let Ok(mut cached) = execution.last_overlay_payload.lock() {
+        *cached = Some(payload);
+    }
     let monitor_id = monitor.id.clone();
     let monitor_x = monitor.x;
     let monitor_y = monitor.y;
@@ -2157,10 +2225,9 @@ async fn execute_plan_step(
     let monitors = capture
         .list_monitors()
         .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
-    let monitor = monitors
-        .iter()
-        .find(|monitor| monitor.primary)
-        .or_else(|| monitors.first())
+    // Same primary-monitor coordinate space as the dry-run planner contract
+    // and Guide overlay (not the target's monitor, which could be secondary).
+    let monitor = select_monitor_for_target(&monitors, None)
         .cloned()
         .ok_or_else(|| "Nenhum monitor disponível para execução.".to_string())?;
 
@@ -2271,29 +2338,59 @@ fn describe_action_kind(kind: String) -> Option<ActionPreview> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::default();
-    let tracker_state = state.execution.clone();
-    // Track the last external foreground window (not this app) for the
-    // approved-action target hint and executor.
-    let _ = std::thread::Builder::new()
-        .name("mda-foreground".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(120));
-            if let Some(target) = external_foreground_target() {
-                if let Ok(mut guard) = tracker_state.last_target.lock() {
-                    let changed = guard
-                        .as_ref()
-                        .is_none_or(|previous| !previous.same_window(&target));
-                    *guard = Some(target);
-                    if changed {
-                        if let Ok(mut cache) = tracker_state.last_uia_snapshot.lock() {
-                            *cache = None;
-                        }
-                    }
-                }
-            }
-        });
     tauri::Builder::default()
         .manage(state)
+        .setup(|app| {
+            let tracker_state = app.state::<AppState>().execution.clone();
+            let app_handle = app.handle().clone();
+            // Track the last external foreground window (not this app) for the
+            // approved-action target hint, executor and Guide overlay. Target
+            // changes/closure also invalidate caches and hide stale overlays.
+            let _ = std::thread::Builder::new()
+                .name("mda-foreground".to_string())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let observed = external_foreground_target();
+                    let mut invalidate = false;
+                    // Serialize target updates and payload/cache invalidation with
+                    // show_guide_step (which holds mode_lock across show/emit).
+                    // Window APIs are only called after mode_lock is released so
+                    // a main-thread command can never deadlock against the tracker.
+                    {
+                        let _mode_guard = tracker_state
+                            .mode_lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Ok(mut guard) = tracker_state.last_target.lock() {
+                            if let Some(target) = observed {
+                                let changed = guard
+                                    .as_ref()
+                                    .is_none_or(|previous| !previous.same_window(&target));
+                                *guard = Some(target);
+                                invalidate = changed;
+                            } else if guard
+                                .as_ref()
+                                .is_some_and(|previous| !previous.handle_is_valid())
+                            {
+                                *guard = None;
+                                invalidate = true;
+                            }
+                        }
+                        if invalidate {
+                            if let Ok(mut cache) = tracker_state.last_uia_snapshot.lock() {
+                                *cache = None;
+                            }
+                            if let Ok(mut cached) = tracker_state.last_overlay_payload.lock() {
+                                *cached = None;
+                            }
+                        }
+                    }
+                    if invalidate {
+                        hide_overlay_window(&app_handle);
+                    }
+                });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             dry_run_intent,

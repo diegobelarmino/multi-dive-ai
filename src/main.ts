@@ -343,6 +343,10 @@ function normalizeExecutionMode(raw: string | undefined, previewOnly: boolean): 
 
 function applyExecutionMode(mode: ExecutionMode): void {
   executionMode = mode;
+  disarmExecButtons(true);
+  document
+    .querySelectorAll(".plan-step.guided")
+    .forEach((item) => item.classList.remove("guided"));
   const previewOnly = mode === "preview";
   const canExecute = mode === "background" || mode === "drive";
   previewSwitch.setAttribute("aria-checked", String(previewOnly));
@@ -504,9 +508,11 @@ async function setExecutionMode(mode: ExecutionMode): Promise<void> {
     showToast(
       parsed === "preview"
         ? "Preview ativado: nada será executado no desktop."
-        : parsed === "background"
-          ? "Background ativado: cliques/scroll usam UI Automation sem mover o mouse."
-          : "Drive ativado: execução real só com aprovação explícita por passo.",
+        : parsed === "guide"
+          ? "Guide ativado: o overlay destaca passos e nada é executado."
+          : parsed === "background"
+            ? "Background ativado: cliques/scroll usam UI Automation sem mover o mouse."
+            : "Drive ativado: execução real só com aprovação explícita por passo.",
     );
   } catch (error) {
     showToast(`Não foi possível alterar o modo: ${String(error)}`);

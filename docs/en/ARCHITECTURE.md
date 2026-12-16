@@ -233,11 +233,14 @@ Traits for:
    the target/plan changes; no values or frames are logged).
 6. In **Guide**, `show_guide_step(planId, sequence, clientToken)` validates mode, phase and
    token, converts the step into a normalized annotation (ring/ripple at the approved point
-   or a text note at the target center), picks the target monitor (center → largest overlap
-   → primary), and shows the click-through `overlay` window (`set_ignore_cursor_events`)
-   positioned on that monitor, emitting `overlay://annotations`. `src/overlay.ts` draws the
-   ring, ripple or note without capturing the screen; nothing is injected or executed.
-   `hide_overlay`, mode change, new plan or stop clear the overlay.
+   or a text note at the target center), requires the current target to still be the same
+   window approved in the plan (handle + PID + bounds; otherwise asks for a new plan),
+   positions the overlay on the primary monitor (same normalized space as the planner /
+   screenshot), and shows the click-through, non-focusable `overlay` window
+   (`set_ignore_cursor_events`), emitting `overlay://annotations`. `src/overlay.ts` draws the ring, ripple or note without
+   capturing the screen; nothing is injected or executed. `hide_overlay`, mode change (which
+   also clears pending confirmations), new plan, target change/closure or stop clear the
+   overlay.
 
 ## Security and privacy
 

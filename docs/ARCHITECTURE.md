@@ -236,11 +236,14 @@ Traits para:
    quando o alvo/plano muda; nada de valores ou frames é logado).
 6. Em **Guide**, `show_guide_step(planId, sequence, clientToken)` valida modo, fase e
    token, converte o passo numa anotação normalizada (anel/ripple no ponto aprovado ou nota
-   textual no centro do alvo), escolhe o monitor do alvo (centro → maior interseção →
-   primário) e mostra a janela `overlay` click-through (`set_ignore_cursor_events`)
-   posicionada nesse monitor, emitindo `overlay://annotations`. `src/overlay.ts` desenha
-   anel, ripple ou nota sem capturar tela; nada é injetado nem executado. `hide_overlay`,
-   troca de modo, novo plano ou parada limpam o overlay.
+   textual no centro do alvo), exige que o alvo atual ainda seja a mesma janela aprovada no
+   plano (handle + PID + bounds; senão pede novo plano), posiciona o overlay no monitor
+   primário (mesmo espaço normalizado do planner/screenshot) e mostra a janela `overlay`
+   click-through (`set_ignore_cursor_events`, não-focável), emitindo
+   `overlay://annotations`. `src/overlay.ts` desenha anel, ripple ou nota sem capturar tela;
+   nada é injetado nem executado. `hide_overlay`, troca de modo (que também limpa
+   confirmações pendentes), novo plano, mudança/fechamento do alvo ou parada limpam o
+   overlay.
 
 ## Segurança e privacidade
 
