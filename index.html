@@ -103,7 +103,7 @@
               <button class="mode-btn active" data-mode="preview" type="button">Preview</button>
               <button class="mode-btn" data-mode="guide" type="button" disabled title="Disponível na Fase 2">Guide</button>
               <button class="mode-btn" data-mode="background" type="button" disabled title="Disponível na Fase 2">Background</button>
-              <button class="mode-btn" data-mode="drive" type="button" disabled title="Disponível na Fase 2">Drive</button>
+              <button class="mode-btn" data-mode="drive" type="button" title="Modo Drive: execução real somente com aprovação explícita por passo">Drive</button>
             </div>
           </div>
 
@@ -174,7 +174,7 @@
               <div>
                 <span class="eyebrow">Fase 1 · raciocínio em nuvem</span>
                 <h2>Plano dry-run com DeepSeek</h2>
-                <p>Envia o frame mais recente + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate — nada é executado.</p>
+                <p>Envia o frame + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate. Planejar nunca executa: em <strong>Drive</strong>, passos aprovados podem rodar um a um, com confirmação e janela alvo em primeiro plano.</p>
               </div>
             </div>
             <div class="plan-state-wrap">
@@ -200,11 +200,13 @@
             </div>
             <div>
               <strong>Nenhum plano gerado ainda</strong>
-              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória.</span>
+              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória. Para executar passos aprovados, ative <strong>Drive</strong> e aprove cada um.</span>
             </div>
           </div>
 
           <ol class="plan-steps" id="plan-steps" aria-live="polite"></ol>
+
+          <div class="plan-exec-bar" id="plan-exec-bar" hidden></div>
 
           <div class="plan-result" id="plan-result" hidden>
             <p class="plan-narrative" id="plan-narrative"></p>

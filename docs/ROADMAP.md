@@ -3,8 +3,10 @@
 Status: **Phase 0 complete; Phase 1 in progress** — real Windows capture and a persistent
 change-gated loop are validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback,
 1280×720 JPEG; release steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly).
-The DeepSeek dry-run planner now streams over real HTTP/SSE (`mda-provider` + `mda-session`)
-into the Tauri UI with opt-in screenshots and safety classification; nothing is executed yet.
+The DeepSeek dry-run planner streams over real HTTP/SSE (`mda-provider` + `mda-session`)
+into the Tauri UI with opt-in screenshots and safety classification. Plan generation never
+executes anything; separately, approved steps of the last plan can be executed in Drive
+mode with per-step approval and backend-enforced confirmation.
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -27,15 +29,16 @@ into the Tauri UI with opt-in screenshots and safety classification; nothing is 
 - [x] Dry-run loop with DeepSeek `deepseek-flash` streaming over SSE (real HTTP/SSE transport)
 - [x] `mda-provider` streaming clients: blocking `DeepSeekClient` (`ureq` 2 + rustls) and cancellable async `DeepSeekAsyncClient` (`reqwest` 0.12 rustls + tokio, abort flags polled at least every 25 ms, stalled-mock cancel tests <450 ms); shared HTTPS remote / loopback-only HTTP policy, no redirects, wall-clock deadline (60 s in Tauri), 2 MiB response and 1 MiB SSE buffer caps, sanitized/truncated errors, local TCP mock tests
 - [x] `mda-session`: strict planner prompt + `build_dry_run_messages`, `PlannerTransport` (with `flush_trailing` so interrupted streams never synthesize trailing actions), `run_dry_run`/`run_dry_run_messages` (incremental `ActionStreamParser` + `SafetyGate` classification, 24 steps / 48k stream chars / 4000 goal chars bounds, never injects input)
-- [x] Tauri plan commands (`run_dry_run_plan`/`cancel_dry_run`, single-flight registration kept alive by the session worker, session worker ↔ async network task over `mpsc`, `plan://step` events correlated by `planId`/`clientToken`, early cancel without upload, `PlanOutcome`) and UI "Plano DeepSeek" card with token-filtered/deduplicated streaming steps, safety verdicts, cancel and opt-in screenshot (off by default, memory-only)
-- [ ] Approval/confirmation UI for planned steps + actual execution path
+- [x] Tauri plan commands (`run_dry_run_plan`/`cancel_dry_run`, single-flight registration kept alive by the session worker, session worker ↔ async network task over `mpsc`, `plan://step` events correlated by `planId`/`clientToken`, early cancel without upload, `PlanOutcome`) and UI "Plano DeepSeek" card with token-filtered/deduplicated streaming steps, safety verdicts, cancel and opt-in screenshot (off by default: fresh capture with the app window hidden, no frame cache, memory-only)
+- [x] Plan approval + approved execution path: completed plan stored in memory, per-step "Executar" button, Preview/Drive modes, backend-enforced two-step confirmation, target-bound foreground execution (see Phase 2); background/Guide modes remain pending
 - [ ] Windows fixture integration tests + continuous latency instrumentation
 
 ## Phase 2 — Live control & safety
-- [ ] SendInput driver with target tagging, pacing, modifier guards, held-key release
-- [ ] Keyboard/mouse low-level hooks: double-Esc stop, user takeover
+- [x] `mda-win/src/input.rs` foreground executor: `ExternalTarget` observation (own process/invisible/empty title/shell classes rejected), target activation re-validated by exact HWND/foreground, SendInput Click/DoubleClick/RightClick/Move/Type (Unicode)/Key/Hotkey (modifiers + held-key cleanup)/Scroll/Wait, `WindowFromPoint` guard, double-Esc poll (600 ms) and foreground takeover abort; pure validation/mapping tests only (no real SendInput in automated tests)
+- [x] Drive approval UI: Preview/Drive sync, per-step "Executar", backend-issued single-use nonce for sensitive/destructive (5 s TTL, two clicks), fresh `SafetyGate` re-evaluation, target snapshot bound to handle+PID, executed steps cannot rerun, new plan invalidates old plan; `set_preview_mode` refused during execution
+- [ ] Keyboard/mouse low-level hooks (global hook; double-Esc poll + foreground takeover already covered by the executor monitor)
 - [ ] Background UIA patterns (invoke/toggle/selection/value) with target revalidation
-- [ ] Confirmation UI (preview target, Allow once/Cancel), Preview/Guide/Background/Drive modes
+- [ ] Guide/Background modes (currently only Preview/Drive) and target preview before execution
 - [ ] Permission onboarding + app exclusion/private-window mode
 
 ## Phase 3 — Voice & realtime

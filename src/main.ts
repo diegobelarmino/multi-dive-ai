@@ -169,12 +169,18 @@ const planEmpty = byId<HTMLDivElement>("plan-empty");
 const planResult = byId<HTMLDivElement>("plan-result");
 const planNarrative = byId<HTMLParagraphElement>("plan-narrative");
 const planSummary = byId<HTMLDivElement>("plan-summary");
+const planExecBar = byId<HTMLDivElement>("plan-exec-bar");
 
 let perceptionRunning = false;
 let perceptionEventsReady = false;
 let planRunning = false;
 let planEventsReady = false;
+let planEventsAttached = false;
 let activePlanToken: string | null = null;
+let planExecuting = false;
+let currentPlan: CurrentPlan | null = null;
+let execArmTimer: number | undefined;
+let armedExecButton: HTMLButtonElement | null = null;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -199,7 +205,7 @@ function mockAppInfo(): AppInfo {
       { id: "provider", label: "DeepSeek vision payload + SSE", status: "ready", detail: "Payload multimodal, thinking desligado e decoder SSE incremental testados." },
       { id: "ocm", label: "Ponte opencode-master", status: "ready", detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm." },
       { id: "capture", label: "Captura WGC/D3D11 + loop change-gated", status: "ready", detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória." },
-      { id: "input", label: "UI Automation + SendInput", status: "next", detail: "Próxima fase: ações em background e Drive com interrupção do usuário." },
+      { id: "input", label: "Executor aprovado (SendInput · Drive)", status: "ready", detail: "Execução por passo com aprovação explícita, alvo em primeiro plano revalidado; Esc 2× ou troca de foco interrompem. UI Automation em background fica para a próxima fase." },
       { id: "voice", label: "Voz WASAPI + STT", status: "planned", detail: "Fase 3: captura de áudio, transcrição parcial e barge-in." },
     ],
   };
@@ -282,13 +288,19 @@ function applyPreviewState(previewOnly: boolean): void {
   sidebarPill.classList.toggle("live", !previewOnly);
   const strong = sidebarPill.querySelector("strong");
   const span = sidebarPill.querySelector("span");
-  if (strong) strong.textContent = previewOnly ? "Preview ativo" : "Execução real";
+  if (strong) strong.textContent = previewOnly ? "Preview ativo" : "Drive ativo";
   if (span) {
     span.textContent = previewOnly
       ? "Nada é executado sem aprovação"
-      : "Executor de desktop entra na Fase 1";
+      : "Execução real só com aprovação por passo";
   }
   if (appInfo) appInfo.previewOnly = previewOnly;
+  document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
+    const mode = button.dataset.mode;
+    if (mode === "preview") button.classList.toggle("active", previewOnly);
+    else if (mode === "drive") button.classList.toggle("active", !previewOnly);
+  });
+  refreshExecUi();
 }
 
 function renderAppInfo(info: AppInfo): void {
@@ -396,15 +408,17 @@ function renderResult(result: DryRunResult): void {
     blocked: "Bloqueado pela política — nada foi executado",
     confirm: "Ação retida aguardando confirmação humana",
     preview: "Dry-run concluído — nenhum input foi injetado",
-    allowed: "Permitido pela política — executor real chega na Fase 1",
+    allowed: "Permitido pela política — use o plano DeepSeek e aprove em Drive",
   };
   sessionState.textContent = stateByStatus[result.status] ?? "Aguardando seu comando";
 }
 
-async function togglePreview(): Promise<void> {
+async function setPreviewMode(next: boolean): Promise<void> {
   if (!appInfo) return;
-  const current = previewSwitch.getAttribute("aria-checked") === "true";
-  const next = !current;
+  if (planExecuting) {
+    showToast("Aguarde a ação aprovada atual terminar antes de trocar o modo.");
+    return;
+  }
   try {
     const enabled = isTauri
       ? await invoke<boolean>("set_preview_mode", { enabled: next })
@@ -413,11 +427,17 @@ async function togglePreview(): Promise<void> {
     showToast(
       enabled
         ? "Preview ativado: nada será executado no desktop."
-        : "Preview desativado: ações seguras passariam pela política. O executor real ainda não está conectado.",
+        : "Drive ativado: execução real só com aprovação explícita por passo.",
     );
   } catch (error) {
     showToast(`Não foi possível alterar o modo: ${String(error)}`);
   }
+}
+
+async function togglePreview(): Promise<void> {
+  if (!appInfo) return;
+  const current = previewSwitch.getAttribute("aria-checked") === "true";
+  await setPreviewMode(!current);
 }
 
 async function checkOcm(): Promise<void> {
@@ -537,6 +557,25 @@ interface PlanOutcome {
   truncated: boolean;
   stoppedByCallback: boolean;
   chunks: number;
+  targetTitle: string | null;
+}
+
+interface ExecuteOutcome {
+  planId: number;
+  sequence: number;
+  status: "executed" | "needs_confirmation" | string;
+  message: string;
+  durationMs: number;
+  targetTitle: string | null;
+  inputEvents: number;
+  confirmationToken: string | null;
+}
+
+interface CurrentPlan {
+  planId: number;
+  clientToken: string;
+  steps: PlanStepEvent[];
+  targetTitle: string | null;
 }
 
 const REASON_LABELS: Record<string, string> = {
@@ -755,7 +794,51 @@ function describePlanStep(step: PlanStepEvent): string {
   }
 }
 
-function appendPlanStep(step: PlanStepEvent): void {
+function disarmExecButtons(resetText = true): void {
+  window.clearTimeout(execArmTimer);
+  execArmTimer = undefined;
+  if (armedExecButton) {
+    armedExecButton.classList.remove("arm");
+    armedExecButton.dataset.armed = "false";
+    delete armedExecButton.dataset.confirmationToken;
+    if (resetText && armedExecButton.dataset.executed !== "true") {
+      armedExecButton.textContent = "Executar";
+    }
+    armedExecButton = null;
+  }
+}
+
+function refreshExecUi(): void {
+  if (planBtn) {
+    planBtn.disabled = planRunning || planExecuting || !planEventsAttached;
+  }
+  const previewOnly = appInfo?.previewOnly ?? true;
+  const steps = currentPlan?.steps ?? [];
+  const hasMutableStep =
+    currentPlan !== null &&
+    steps.some((step) => step.actionKind !== "done" && step.actionKind !== "ask");
+  if (planExecBar) {
+    if (!currentPlan || !hasMutableStep) {
+      planExecBar.hidden = true;
+    } else {
+      planExecBar.hidden = false;
+      planExecBar.classList.toggle("drive", !previewOnly);
+      const target = currentPlan.targetTitle
+        ? `«${currentPlan.targetTitle}»`
+        : "nenhuma janela alvo aprovada neste plano — gere um novo plano com a janela alvo em foco";
+      planExecBar.textContent = previewOnly
+        ? "Modo Preview ativo — ative Drive no topo para executar passos aprovados. Nada roda sem aprovação."
+        : `Drive ativo · alvo: ${target} · aprovação por passo · Esc 2× ou troca de foco interrompem.`;
+    }
+  }
+  document.querySelectorAll<HTMLButtonElement>(".plan-exec-btn").forEach((btn) => {
+    if (btn.dataset.executed === "true") return;
+    const executable = btn.dataset.executable === "true";
+    btn.disabled = !executable || previewOnly || planExecuting;
+  });
+}
+
+function appendPlanStep(step: PlanStepEvent, executablePlan = false): void {
   const parts: string[] = [];
   if (step.point) {
     parts.push(`ponto <code>${step.point.x}, ${step.point.y}</code>`);
@@ -794,8 +877,109 @@ function appendPlanStep(step: PlanStepEvent): void {
       <span class="verdict-pill ${escapeHtml(step.verdict)}">${escapeHtml(VERDICT_LABELS[step.verdict] ?? step.verdict)}</span>
     </div>
   `;
+  if (
+    executablePlan &&
+    step.actionKind !== "done" &&
+    step.actionKind !== "ask"
+  ) {
+    const blocked = step.risk === "blocked" || step.verdict === "block";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "plan-exec-btn";
+    button.dataset.sequence = String(step.sequence);
+    button.dataset.executable = String(!blocked);
+    button.dataset.executed = "false";
+    button.dataset.armed = "false";
+    button.textContent = blocked ? "Bloqueado" : "Executar";
+    button.disabled = true;
+    if (!blocked) {
+      button.addEventListener("click", () => {
+        void executePlanStepClick(button, step);
+      });
+    }
+    item.querySelector(".plan-step-badges")?.appendChild(button);
+  }
   planSteps.appendChild(item);
 }
+
+async function executePlanStepClick(
+  button: HTMLButtonElement,
+  step: PlanStepEvent,
+): Promise<void> {
+  if (!isTauri || !currentPlan || planExecuting) return;
+  if (button.dataset.executed === "true") return;
+  const plan = currentPlan;
+  const confirmRisk = button.dataset.armed === "true";
+  const confirmationToken = confirmRisk
+    ? button.dataset.confirmationToken ?? null
+    : null;
+  // Starting any execution disarms every pending step so only one approval
+  // can be pending at a time; the clicked button's state was captured above.
+  disarmExecButtons(true);
+  planExecuting = true;
+  refreshExecUi();
+  try {
+    const outcome = await invoke<ExecuteOutcome>("execute_plan_step", {
+      planId: plan.planId,
+      sequence: step.sequence,
+      clientToken: plan.clientToken,
+      confirmRisk,
+      confirmationToken,
+    });
+    if (outcome.targetTitle) {
+      plan.targetTitle = outcome.targetTitle;
+    }
+    if (outcome.status === "needs_confirmation") {
+      planExecuting = false;
+      refreshExecUi();
+      disarmExecButtons();
+      armedExecButton = button;
+      button.dataset.armed = "true";
+      button.dataset.confirmationToken = outcome.confirmationToken ?? "";
+      button.classList.add("arm");
+      button.textContent =
+        step.risk === "destructive"
+          ? "Confirmar destrutiva"
+          : step.risk === "sensitive"
+            ? "Confirmar sensível"
+            : "Confirmar execução";
+      button.disabled = appInfo?.previewOnly ?? true;
+      showToast(
+        `Confirmação obrigatória: ${outcome.message} — clique novamente para confirmar.`,
+      );
+      execArmTimer = window.setTimeout(() => {
+        disarmExecButtons();
+        refreshExecUi();
+      }, 4500);
+      return;
+    }
+    if (outcome.status === "executed") {
+      planExecuting = false;
+      button.dataset.executed = "true";
+      button.classList.remove("arm");
+      button.classList.add("executed");
+      button.textContent = "Executado";
+      button.disabled = true;
+      button.closest(".plan-step")?.classList.add("executed");
+      refreshExecUi();
+      showToast(
+        `Passo ${step.sequence} executado em ${outcome.durationMs} ms (${outcome.inputEvents} eventos de input).`,
+      );
+      return;
+    }
+    showToast(outcome.message || `Status da execução: ${outcome.status}`);
+  } catch (error) {
+    disarmExecButtons();
+    planExecuting = false;
+    refreshExecUi();
+    showToast(`Execução recusada: ${String(error)}`);
+  } finally {
+    planExecuting = false;
+    refreshExecUi();
+  }
+}
+
+
 
 function setPlanRunningUi(running: boolean): void {
   planRunning = running;
@@ -807,6 +991,9 @@ function setPlanRunningUi(running: boolean): void {
     label.textContent = running ? "Gerando plano..." : "Plano DeepSeek";
   }
   if (running) {
+    currentPlan = null;
+    disarmExecButtons();
+    refreshExecUi();
     planState.className = "plan-state running";
     planState.textContent = "Planejando";
     planEmpty.hidden = true;
@@ -841,11 +1028,22 @@ function renderPlanError(message: string): void {
   planNarrative.className = "plan-error";
 }
 
-function renderPlanOutcome(outcome: PlanOutcome): void {
+function renderPlanOutcome(outcome: PlanOutcome, clientToken: string): void {
+  disarmExecButtons();
+  currentPlan =
+    outcome.ok && !outcome.cancelled && outcome.steps.length > 0
+      ? {
+          planId: outcome.planId,
+          clientToken,
+          steps: outcome.steps,
+          targetTitle: outcome.targetTitle,
+        }
+      : null;
+  const executablePlan = currentPlan !== null;
   planNarrative.className = "plan-narrative";
   planSteps.innerHTML = "";
   for (const step of outcome.steps) {
-    appendPlanStep(step);
+    appendPlanStep(step, executablePlan);
   }
   const counts = { allow: 0, confirm: 0, block: 0 };
   for (const step of outcome.steps) {
@@ -880,6 +1078,9 @@ function renderPlanOutcome(outcome: PlanOutcome): void {
   if (outcome.finishReason) {
     chips.push(`<span class="meta-chip">finish: ${escapeHtml(outcome.finishReason)}</span>`);
   }
+  if (outcome.targetTitle) {
+    chips.push(`<span class="meta-chip">alvo: ${escapeHtml(outcome.targetTitle)}</span>`);
+  }
   planSummary.innerHTML = chips.join("");
 
   if (!outcome.ok) {
@@ -900,6 +1101,7 @@ function renderPlanOutcome(outcome: PlanOutcome): void {
       `Plano concluído em ${outcome.durationMs} ms · ${outcome.steps.length} passo(s) · nada foi executado`,
     );
   }
+  refreshExecUi();
 }
 
 async function setupPlanEvents(): Promise<void> {
@@ -918,14 +1120,21 @@ async function setupPlanEvents(): Promise<void> {
       appendPlanStep(step);
       planHint.textContent = `Recebendo plano em streaming... ${planSteps.children.length} passo(s)`;
     });
+    planEventsAttached = true;
+    refreshExecUi();
   } catch (error) {
     planEventsReady = false;
+    planEventsAttached = false;
     showToast(`Não foi possível assinar eventos do plano: ${String(error)}`);
   }
 }
 
 async function runPlan(): Promise<void> {
   if (planRunning) return;
+  if (planExecuting) {
+    showToast("Aguarde a execução da ação aprovada terminar antes de gerar um novo plano.");
+    return;
+  }
   if (!isTauri) {
     showToast("O plano DeepSeek só funciona dentro do app Tauri no Windows.");
     return;
@@ -946,11 +1155,13 @@ async function runPlan(): Promise<void> {
       clientToken: token,
     });
     activePlanToken = null;
-    renderPlanOutcome(outcome);
+    renderPlanOutcome(outcome, token);
   } catch (error) {
     activePlanToken = null;
+    currentPlan = null;
     renderPlanError(String(error));
     finishPlanUi("error", `Falha no plano: ${String(error)}`);
+    refreshExecUi();
   } finally {
     activePlanToken = null;
   }
@@ -1002,7 +1213,7 @@ async function bootstrap(): Promise<void> {
   void checkOcm();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
-    if (!planRunning) planBtn.disabled = false;
+    refreshExecUi();
   });
 }
 
@@ -1033,8 +1244,16 @@ document.querySelectorAll<HTMLButtonElement>(".quick-chip").forEach((chip) => {
 document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
   button.addEventListener("click", () => {
     if (button.disabled) return;
-    showToast("Preview é o único modo conectado nesta build de fundação.");
+    const mode = button.dataset.mode;
+    if (mode === "preview") {
+      if (appInfo && !appInfo.previewOnly) void setPreviewMode(true);
+      else showToast("Preview já está ativo: nada é executado no desktop.");
+    } else if (mode === "drive") {
+      if (appInfo && appInfo.previewOnly) void setPreviewMode(false);
+      else showToast("Drive já está ativo — aprove cada passo individualmente.");
+    }
   });
 });
+
 
 void bootstrap();

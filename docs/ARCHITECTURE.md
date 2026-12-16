@@ -118,6 +118,27 @@ Traits para:
 - `SecretStore` (Credential Manager/DPAPI; Keychain; libsecret)
 - `InputMonitor` (hooks de teclado/mouse para `Esc` duas vezes e takeover)
 
+### `mda-win` — captura e execução aprovada
+- Captura: WGC + D3D11 com fallback GDI, JPEG em memória, change gate e frame ring
+  (detalhes na implementação e nos testes do crate).
+- `input.rs`: `ExternalTarget` (handle, PID, título) e `external_foreground_target()`,
+  que ignora o próprio app, janelas invisíveis/sem título e as classes shell
+  (`Progman`, `WorkerW`, `Shell_TrayWnd`).
+- `execute_action(action, target, monitor)`: valida ação/campos/teclas **antes** de
+  qualquer injeção; converte coordenadas normalizadas 0..1000 usando origem/tamanho do
+  monitor; suporta Click, DoubleClick, RightClick, Move, Type (Unicode UTF-16), Key,
+  Hotkey (teclas nomeadas, F1–F24, letras/dígitos com Shift para maiúsculas/pontuação,
+  modificadores ctrl/shift/alt/win com limpeza), Scroll (roda; negativo = baixo) e Wait
+  (0–5000 ms em fatias). `Done`/`Ask`/desconhecidos são rejeitados antes de ativar.
+- Execução: restaura se minimizada, chama `SetForegroundWindow` com retries (até 800 ms)
+  e exige `GetForegroundWindow` igual ao HWND alvo; revalida o foco entre fases, blocos
+  de digitação e espera; cliques/scroll verificam `WindowFromPoint(x, y)` (ancestral raiz
+  igual ao alvo) antes de injetar. `Esc` duas vezes em até 600 ms (poll por
+  `GetAsyncKeyState`), troca de foco ou perda do alvo abortam e soltam modificadores.
+- Testes são puros (mapeamento de ponto, parsing de teclas/atalhos, rejeição de alvo/ação
+  inválidos antes da injeção, observação de foreground nunca retorna o próprio processo);
+  a injeção real via SendInput não é exercitada por testes automatizados.
+
 ## Fluxo da sessão
 
 1. Usuário digita ou fala; STT parcial pode iniciar a interpretação antes do fim.
@@ -134,10 +155,11 @@ Traits para:
 
 1. O usuário digita o objetivo e clica em **Plano DeepSeek** — nada é enviado
    automaticamente.
-2. Screenshot é **opt-in** (switch desligado por padrão): quando ligado, reutiliza o
-   JPEG da percepção ao vivo se o loop estiver rodando; caso contrário faz uma captura
-   única. Nunca reaproveita frame em cache de uma sessão parada; `stop_perception` e a
-   saída do worker limpam o frame/evento em memória.
+2. Screenshot é **opt-in** (switch desligado por padrão). Quando ligado, o app oculta a
+   própria janela principal durante uma captura nova (um guard RAII restaura mostrar+foco
+   em sucesso, erro, cancelamento ou drop) e usa esse frame JPEG só em memória. Não existe
+   cache de frames: a percepção guarda apenas o último evento para a UI (limpo ao parar) e
+   nunca há reaproveitamento de frame antigo.
 3. Prompt + histórico + objetivo (+ JPEG) seguem para `POST /chat/completions` com
    streaming SSE pelo `DeepSeekAsyncClient` (`thinking` desligado, deadline de 60 s,
    limites de 2 MiB/1 MiB, erros sanitizados). A chave vem apenas de `DEEPSEEK_API_KEY`.
@@ -155,19 +177,49 @@ Traits para:
    final ou parada de callback liga `session_stop`, descartando a resposta de rede em
    ~25 ms; `run_dry_run_plan` é single-flight (o guard só é liberado quando o worker de
    sessão termina) e `cancel_dry_run` interrompe o plano ativo.
-6. Nenhum input é injetado no desktop e frames não são logados nem gravados.
+6. Nenhum input é injetado no desktop durante o plano e frames não são logados nem
+   persistidos (não há cache de frames).
+
+### Fluxo de execução aprovada (fase 2, parcial)
+
+1. Um plano concluído e não cancelado é guardado só em memória (`StoredPlan`: id, token,
+   passos, alvo aprovado). Um novo plano limpa o anterior; geração de plano e execução são
+   serializadas por `ExecutionState.phase` (idle/planning/executing, com guard RAII).
+2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` só
+   aceita modo **Drive** (`preview_only=false`), token não vazio e fase idle. Valida id do
+   plano/token, passo existente e não executado, não `Blocked`/`Done`/`Ask`, reavalia a ação
+   com o `SafetyGate` atual e exige que o alvo salvo (handle + PID) ainda seja a janela
+   externa em foco; senão é preciso gerar um novo plano. Só o monitor principal é usado.
+3. Bloqueado nunca executa. `Allow` executa no clique explícito em **Executar**.
+   Sensível/destrutivo retorna `needs_confirmation` com um nonce de uso único emitido pelo
+   backend (validade 5 s, um por plano, ligado a sequência+nonce); o segundo clique envia
+   `confirmRisk=true` + nonce válido e consome o nonce. `confirmRisk=true` isolado é
+   rejeitado — a confirmação em duas etapas é garantida no backend, não só na UI.
+4. A execução roda em thread bloqueante (`execute_action`); o passo marcado como executado
+   não roda de novo e o resultado retorna `ExecuteOutcome` (`executed`|`needs_confirmation`,
+   mensagem, duração, título do alvo, eventos de input, token). Erros do executor viram
+   mensagens PT na UI.
+5. `Esc` duas vezes (600 ms) ou troca de foco interrompem e liberam modificadores; um passo
+   executado durante o qual o plano mudou retorna erro pedindo novo plano. `set_preview_mode`
+   recusa trocar o modo durante execução.
 
 ## Segurança e privacidade
 
 - Modelo nunca pode aprovar a si mesmo; confirmação vem do usuário/UI.
 - Bloqueio de `type` em campos de senha e comandos destrutivos; modo `Preview` não
-  injeta input; `Drive` exige consentimento explícito.
+  injeta input; `Drive` exige consentimento explícito e é o único modo que executa.
+- Execução aprovada é fail-closed: confirmação em duas etapas com nonce emitido pelo
+  backend (5 s, uso único) para sensível/destrutivo, reavaliação fresca do `SafetyGate`,
+  vínculo ao alvo em foco (handle + PID), `WindowFromPoint` em cliques/scroll, limpeza de
+  modificadores e interrupção por `Esc` 2× em 600 ms ou troca de foco. Bloqueados nunca
+  rodam; o próprio app e a shell nunca são alvo.
 - Chaves apenas em env ou cofre do SO; saída de CLI redigida; logs de auditoria sem segredos.
   Hoje o plano dry-run lê somente `DEEPSEEK_API_KEY`; a UI do Credential Manager/DPAPI
   permanece como passo futuro.
 - Sem gravação de tela/áudio por padrão; retenção opcional de transcrição/resumo
   apenas para diagnóstico local. O plano dry-run usa screenshot opt-in (padrão
-  desligado), mantém frames só em memória e sanitiza/trunca erros do provider.
+  desligado, captura nova com a janela oculta), não mantém cache de frames e
+  sanitiza/trunca erros do provider.
 - Um plano dry-run por vez; `Cancelar` sinaliza parada ao transporte (cliente async
   descarta o stream em ~25 ms, sem esperar socket/headers) e o registro ativo é liberado
   quando o worker de sessão termina, mesmo em erro. Cancelar antes do envio não manda
@@ -188,7 +240,13 @@ Traits para:
 - Unitários Rust: parser, safety rules, payload DeepSeek, SSE incremental, allowlist OCM.
 - Clientes DeepSeek HTTP/SSE (bloqueante e async) com servidor TCP mock local (limites de
   bytes, deadline, redirects, sanitização de erros, cancelamento em servidor travado <450 ms)
-  e loop dry-run com transporte fake.
+  e loop dry-run com transporte fake; `mda-safety` testa `set_preview_only` preservando
+  termos sensíveis customizados.
+- `mda-win::input` puro: mapeamento de ponto, parsing de teclas/atalhos, rejeição de
+  ação/alvo inválidos antes de injetar, observação de foreground sem o próprio processo
+  (sem SendInput real).
+- Tauri: testes de aprovação/execução (nonce de duas etapas, alvo, fases, plano alterado)
+  e de `set_preview_mode`.
 - Integração: provedor fake + desktop fake; fixture de janela Windows para captura/UIA/SendInput.
 - Windows CI: type-check + testes de plataforma em desktop real quando habilitado.
 - Frontend: `tsc --noEmit` + build Vite; smoke visual/manual.
@@ -197,7 +255,9 @@ Traits para:
 ## Riscos conhecidos
 
 - Captura/overlay/input no Windows variam entre apps GPU/Chromium, DPI e privilégios
-  elevados; WGC + fallback + testes em janela real são obrigatórios.
+  elevados; WGC + fallback + testes em janela real são obrigatórios. A injeção foreground
+  depende de foco/ordem Z: por isso o alvo é revalidado a cada fase e o usuário sempre vence
+  via `Esc` 2×/troca de foco; testes automatizados não exercitam SendInput real.
 - Latência de nuvem (DeepSeek) é variável; mitigar com captura change-gated, downscale,
   comandos locais instantâneos, streaming incremental e decisor rápido local. O plano
   dry-run tem deadline de 60 s e limites de bytes; streams longos são truncados.

@@ -40,11 +40,27 @@ code comments, commit messages, and technical docs are in English unless noted.
   `false` so trailing actions are never synthesized). Correlate `plan://step` events and
   `PlanOutcome.steps` by `planId` + per-run `clientToken`, and check cancellation before
   capture, during/after capture and before sending so an early cancel uploads nothing.
-  Screenshot attachment is opt-in and off by default (`include_screenshot.unwrap_or(false)`),
-  frames stay in memory (never logged or persisted), and a stopped session's cached frame must
-  never be reused. Keep the 24-step / 48k stream-char / 4000 goal-char bounds and
-  `cancel_dry_run` working. Tests use local TCP mock servers / fake transports, not the
+  Screenshot attachment is opt-in and off by default (`include_screenshot.unwrap_or(false)`):
+  when enabled it is a fresh capture taken while the app's main window is hidden behind an
+  RAII reveal guard (always restores show+focus). There is no frame cache — perception keeps
+  only the latest event for the UI (cleared on stop) — and frames stay in memory (never
+  logged, cached or persisted). Keep the 24-step / 48k stream-char / 4000 goal-char bounds
+  and `cancel_dry_run` working. Tests use local TCP mock servers / fake transports, not the
   real API.
+- **Approved execution (`mda-win/src/input.rs` + Tauri):** `run_dry_run_plan` itself never
+  injects input; execution is the separate `execute_plan_step` command and only works in
+  Drive mode (`preview_only=false`). Never weaken these invariants: fresh `SafetyGate`
+  re-evaluation, `Blocked`/`Done`/`Ask` never executed, backend-enforced two-step
+  confirmation (single-use nonce, 5 s TTL) for sensitive/destructive — `confirmRisk=true`
+  alone must stay rejected, target snapshot (handle + PID) must match the current external
+  foreground window (otherwise require a new plan), exact foreground HWND + `WindowFromPoint`
+  checks, modifier cleanup, and abort on double-Esc (600 ms) or focus takeover. Plan and
+  execution are serialized by `ExecutionState.phase`; a new plan invalidates the old plan;
+  `set_preview_mode` must refuse toggling during execution and preserve custom sensitive
+  terms. Tests must remain pure (point mapping, key/hotkey parsing, invalid
+  target/action rejection before injection, foreground observation never own process); do
+  not add automated tests that inject real SendInput; actual Windows injection is validated
+  manually only.
 
 ## Layout
 
@@ -63,10 +79,13 @@ code comments, commit messages, and technical docs are in English unless noted.
 - `crates/mda-ocm` — allow-listed, redacted bridge to the opencode-master `ocm` CLI
 - `crates/mda-platform` — portable traits for capture, input, accessibility, audio, overlay,
   secret storage and process integration
-- `crates/mda-win` — Windows perception backend: WGC + D3D11 staging, GDI fallback,
-  persistent change-gated capture loop (`run_capture_stream`), BGRA→JPEG downscale,
-  luma-thumbnail change gate and latest-frame-wins ring buffer (pure pipeline logic
-  stays platform-independent and unit-tested)
+- `crates/mda-win` — Windows perception and input backend: WGC + D3D11 staging, GDI
+  fallback, persistent change-gated capture loop (`run_capture_stream`), BGRA→JPEG
+  downscale, luma-thumbnail change gate and latest-frame-wins ring buffer (pure pipeline
+  logic stays platform-independent and unit-tested); `input.rs` provides
+  `ExternalTarget`/`external_foreground_target` and the approved SendInput executor
+  `execute_action` (target activation, foreground/point guards, double-Esc + takeover
+  abort; pure validation/mapping tests only)
 - `docs/` — architecture, clean-room record and roadmap (PT + EN where applicable)
 
 ## opencode-master usage

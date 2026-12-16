@@ -157,6 +157,12 @@ impl SafetyGate {
         &self.config
     }
 
+    /// Toggle Preview/dry-run without discarding other policy fields such as
+    /// the user's custom sensitive terms.
+    pub fn set_preview_only(&mut self, preview_only: bool) {
+        self.config.preview_only = preview_only;
+    }
+
     pub fn evaluate(&self, action: &Action) -> Evaluation {
         let risk = classify(action, &self.config);
         let verdict = self.verdict_for(action, risk);
@@ -362,5 +368,23 @@ mod tests {
         assert!(decision.held.is_empty());
         assert!(decision.allowed.is_empty());
         assert_eq!(decision.blocked.len(), 1);
+    }
+
+    #[test]
+    fn preview_toggle_preserves_custom_sensitive_terms() {
+        let mut gate = SafetyGate::new(PolicyConfig {
+            preview_only: true,
+            sensitive_terms: vec!["cliente".to_string()],
+        });
+        gate.set_preview_only(false);
+        assert!(!gate.config().preview_only);
+        assert_eq!(gate.config().sensitive_terms, vec!["cliente".to_string()]);
+        assert_eq!(
+            gate.evaluate(&Action::type_text("dados do cliente")).risk,
+            RiskLevel::Sensitive
+        );
+        gate.set_preview_only(true);
+        assert!(gate.config().preview_only);
+        assert_eq!(gate.config().sensitive_terms, vec!["cliente".to_string()]);
     }
 }

@@ -1202,6 +1202,92 @@ textarea::placeholder {
 .verdict-pill.confirm { color: var(--amber); border-color: rgba(255, 200, 107, 0.24); background: rgba(255, 200, 107, 0.08); }
 .verdict-pill.block { color: #ffb2bc; border-color: rgba(255, 124, 140, 0.24); background: rgba(255, 124, 140, 0.08); }
 
+.plan-exec-bar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--text-soft);
+  background: rgba(255, 255, 255, 0.028);
+  border: 1px solid rgba(148, 180, 220, 0.12);
+}
+
+.plan-exec-bar[hidden] {
+  display: none;
+}
+
+.plan-exec-bar::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.plan-exec-bar.drive {
+  border-color: rgba(255, 200, 107, 0.26);
+  background: rgba(255, 200, 107, 0.055);
+  color: #ffe6bd;
+}
+
+.plan-exec-bar.drive::before {
+  background: var(--amber);
+  box-shadow: 0 0 0 4px rgba(255, 200, 107, 0.12);
+}
+
+.plan-exec-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 82px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(88, 245, 212, 0.24);
+  background: rgba(88, 245, 212, 0.08);
+  color: #d9fff8;
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 150ms ease, border-color 150ms ease, transform 150ms ease;
+}
+
+.plan-exec-btn:hover:not(:disabled) {
+  background: rgba(88, 245, 212, 0.15);
+  border-color: rgba(88, 245, 212, 0.42);
+}
+
+.plan-exec-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.plan-exec-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.plan-exec-btn.arm {
+  border-color: rgba(255, 200, 107, 0.5);
+  background: rgba(255, 200, 107, 0.14);
+  color: #ffe6bd;
+}
+
+.plan-exec-btn.executed {
+  border-color: rgba(99, 230, 168, 0.28);
+  background: rgba(99, 230, 168, 0.1);
+  color: var(--green);
+  opacity: 1;
+}
+
+.plan-step.executed {
+  border-color: rgba(99, 230, 168, 0.22);
+  opacity: 0.82;
+}
+
 .plan-result {
   display: flex;
   flex-direction: column;

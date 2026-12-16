@@ -11,17 +11,18 @@ use mda_session::{
     build_dry_run_messages, run_dry_run_messages, DryRunOptions, DryRunStep, PlannerTransport,
     SessionError, StreamFlow, MAX_GOAL_CHARS,
 };
+use mda_win::input::{execute_action, external_foreground_target, ExternalTarget, InputError};
 use mda_win::pipeline::EmitReason;
 use mda_win::{
     run_capture_stream, CaptureBackend, StreamControl, StreamOptions, StreamStats, StreamSummary,
     WindowsCapture,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 struct AppState {
     safety: Mutex<SafetyGate>,
@@ -29,6 +30,7 @@ struct AppState {
     perception: Arc<PerceptionShared>,
     capture_thread: Mutex<Option<ActiveCapture>>,
     dry_run: Arc<DryRunShared>,
+    execution: Arc<ExecutionState>,
 }
 
 impl Default for AppState {
@@ -39,7 +41,96 @@ impl Default for AppState {
             perception: Arc::new(PerceptionShared::default()),
             capture_thread: Mutex::new(None),
             dry_run: Arc::new(DryRunShared::default()),
+            execution: Arc::new(ExecutionState::default()),
         }
+    }
+}
+
+const PHASE_IDLE: u8 = 0;
+const PHASE_PLANNING: u8 = 1;
+const PHASE_EXECUTING: u8 = 2;
+
+#[derive(Default)]
+struct ExecutionState {
+    last_plan: Mutex<Option<StoredPlan>>,
+    last_target: Arc<Mutex<Option<ExternalTarget>>>,
+    /// 0 idle, 1 planning, 2 executing — serializes plan generation and
+    /// approved execution so they cannot overlap.
+    phase: Arc<AtomicU8>,
+    /// Serializes `set_preview_mode` against execution phase acquisition and
+    /// its mode/gate snapshot.
+    mode_lock: Mutex<()>,
+}
+
+#[derive(Clone)]
+struct StoredPlan {
+    plan_id: u64,
+    client_token: String,
+    steps: Vec<StoredStep>,
+    /// Target window identity snapshotted when the plan completed; execution
+    /// is only allowed while the current external foreground target is the
+    /// same window/process.
+    target: Option<ExternalTarget>,
+    pending_confirmation: Option<PendingConfirmation>,
+}
+
+#[derive(Clone)]
+struct PendingConfirmation {
+    sequence: u64,
+    nonce: String,
+    expires_at_ms: u64,
+}
+
+#[derive(Clone)]
+struct StoredStep {
+    sequence: u64,
+    action: Action,
+    risk: RiskLevel,
+    #[allow(dead_code)]
+    verdict: Verdict,
+    executed: bool,
+}
+
+struct ExecutionPhaseGuard(Arc<AtomicU8>);
+
+impl ExecutionPhaseGuard {
+    fn begin_plan(execution: &ExecutionState) -> Result<Self, String> {
+        match execution.phase.compare_exchange(
+            PHASE_IDLE,
+            PHASE_PLANNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(Self(execution.phase.clone())),
+            Err(PHASE_PLANNING) => {
+                Err("Já existe um plano em execução. Aguarde ou cancele o plano atual.".to_string())
+            }
+            Err(_) => Err(
+                "Aguarde a execução da ação aprovada terminar antes de gerar um novo plano."
+                    .to_string(),
+            ),
+        }
+    }
+
+    fn begin_execution(execution: &ExecutionState) -> Result<Self, String> {
+        match execution.phase.compare_exchange(
+            PHASE_IDLE,
+            PHASE_EXECUTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(Self(execution.phase.clone())),
+            Err(PHASE_PLANNING) => {
+                Err("Aguarde o plano atual terminar antes de executar ações.".to_string())
+            }
+            Err(_) => Err("Já existe uma ação aprovada em execução. Aguarde terminar.".to_string()),
+        }
+    }
+}
+
+impl Drop for ExecutionPhaseGuard {
+    fn drop(&mut self) {
+        self.0.store(PHASE_IDLE, Ordering::Release);
     }
 }
 
@@ -140,15 +231,41 @@ struct PlanOutcome {
     truncated: bool,
     stopped_by_callback: bool,
     chunks: u64,
+    /// Title of the last external foreground window, used as the execution
+    /// target hint while the user works in the app.
+    target_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecuteOutcome {
+    plan_id: u64,
+    sequence: u64,
+    /// "executed" or "needs_confirmation".
+    status: String,
+    message: String,
+    duration_ms: u64,
+    target_title: Option<String>,
+    input_events: usize,
+    /// Backend-issued one-time nonce required on the confirming second call.
+    confirmation_token: Option<String>,
+}
+
+#[derive(Debug)]
+enum StepDecision {
+    Ready {
+        action: Action,
+    },
+    NeedsConfirmation {
+        reason: String,
+        confirmation_token: String,
+    },
 }
 
 #[derive(Default)]
 struct PerceptionShared {
     status: Mutex<PerceptionStatus>,
     latest: Mutex<Option<PerceptionFrameEvent>>,
-    /// Raw JPEG bytes of the latest emitted perception frame, kept in memory
-    /// so dry-run planning can reuse it without base64 decoding.
-    latest_jpeg: Mutex<Option<Vec<u8>>>,
 }
 
 struct ActiveCapture {
@@ -343,9 +460,9 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
             },
             FeatureView {
                 id: "input",
-                label: "UI Automation + SendInput",
-                status: "next",
-                detail: "Próxima fase: ações em background e Drive com interrupção do usuário.",
+                label: "Executor aprovado (SendInput · Drive)",
+                status: "ready",
+                detail: "Execução por passo com aprovação explícita, alvo em primeiro plano revalidado; Esc 2× ou troca de foco interrompem. UI Automation em background fica para a próxima fase.",
             },
             FeatureView {
                 id: "voice",
@@ -439,21 +556,28 @@ fn dry_run_intent(text: String, state: State<AppState>) -> DryRunResult {
 }
 
 #[tauri::command]
-fn set_preview_mode(enabled: bool, state: State<AppState>) -> bool {
+fn set_preview_mode(enabled: bool, state: State<AppState>) -> Result<bool, String> {
+    let execution = state.execution.clone();
+    let _mode = execution
+        .mode_lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if execution.phase.load(Ordering::Acquire) == PHASE_EXECUTING {
+        return Err("Aguarde a ação aprovada terminar antes de trocar o modo.".to_string());
+    }
+    {
+        let mut gate = state
+            .safety
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gate.set_preview_only(enabled);
+    }
     let mut preview = state
         .preview_only
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *preview = enabled;
-    let mut gate = state
-        .safety
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *gate = SafetyGate::new(PolicyConfig {
-        preview_only: enabled,
-        sensitive_terms: Vec::new(),
-    });
-    enabled
+    Ok(enabled)
 }
 
 #[derive(Serialize)]
@@ -647,11 +771,6 @@ fn start_perception(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *latest = None;
-        let mut latest_jpeg = shared
-            .latest_jpeg
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *latest_jpeg = None;
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -711,9 +830,6 @@ fn start_perception(
                     status.last_reason = Some(reason.to_string());
                     status.last_seq = Some(update.seq);
                 }
-                if let Ok(mut latest_jpeg) = shared_cb.latest_jpeg.lock() {
-                    *latest_jpeg = Some(update.jpeg);
-                }
                 if let Ok(mut latest) = shared_cb.latest.lock() {
                     *latest = Some(event.clone());
                 }
@@ -751,12 +867,9 @@ fn start_perception(
                     }
                 }
             };
-            // Frames stay in memory only: release the cached JPEG/timestamp as
-            // soon as a capture session ends so a stopped session cannot feed
-            // a later cloud plan request.
-            if let Ok(mut latest_jpeg) = shared_thread.latest_jpeg.lock() {
-                *latest_jpeg = None;
-            }
+            // Frames stay in memory only: release the cached frame as soon as
+            // a capture session ends so a stopped session cannot feed a later
+            // cloud plan request.
             if let Ok(mut latest) = shared_thread.latest.lock() {
                 *latest = None;
             }
@@ -793,9 +906,6 @@ fn start_perception(
 fn stop_perception(state: State<AppState>) -> Result<PerceptionStatus, String> {
     stop_capture_thread(&state)?;
     let shared = state.perception.clone();
-    if let Ok(mut latest_jpeg) = shared.latest_jpeg.lock() {
-        *latest_jpeg = None;
-    }
     if let Ok(mut latest) = shared.latest.lock() {
         *latest = None;
     }
@@ -982,24 +1092,15 @@ impl PlannerTransport for ChannelTransport {
     }
 }
 
-/// Attach a frame only when the caller explicitly opts in: reuse the live
-/// perception frame while the capture loop is running, otherwise take a fresh
-/// one-shot capture. Never falls back to a frame from a stopped session.
-fn acquire_plan_screenshot(include: bool, shared: &PerceptionShared) -> Option<Vec<u8>> {
+fn include_plan_screenshot(include: Option<bool>) -> bool {
+    include.unwrap_or(false)
+}
+
+/// Capture a fresh frame only when the caller explicitly opts in. Frames from
+/// perception are never reused across requests or kept for later uploads.
+fn acquire_plan_screenshot(include: bool) -> Option<Vec<u8>> {
     if !include {
         return None;
-    }
-    let running = shared
-        .status
-        .lock()
-        .map(|status| status.running)
-        .unwrap_or(false);
-    if running {
-        if let Ok(guard) = shared.latest_jpeg.lock() {
-            if let Some(jpeg) = guard.as_ref() {
-                return Some(jpeg.clone());
-            }
-        }
     }
     let mut capture = WindowsCapture::new();
     let config = CaptureConfig {
@@ -1030,6 +1131,132 @@ fn cancelled_plan_outcome(plan_id: u64, model: &str, started: Instant) -> PlanOu
         truncated: false,
         stopped_by_callback: false,
         chunks: 0,
+        target_title: None,
+    }
+}
+
+struct WindowRevealGuard(Option<tauri::WebviewWindow>);
+
+impl WindowRevealGuard {
+    fn hide(window: Option<tauri::WebviewWindow>) -> Self {
+        if let Some(window) = &window {
+            let _ = window.hide();
+        }
+        Self(window)
+    }
+
+    fn reveal(&mut self) {
+        if let Some(window) = self.0.take() {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
+}
+
+impl Drop for WindowRevealGuard {
+    fn drop(&mut self) {
+        self.reveal();
+    }
+}
+
+fn prepare_step_for_execution(
+    plan_id: u64,
+    plan: &mut StoredPlan,
+    client_token: Option<&str>,
+    sequence: u64,
+    confirm_risk: bool,
+    confirmation_token: Option<&str>,
+    gate: &SafetyGate,
+) -> Result<StepDecision, String> {
+    if plan.plan_id != plan_id {
+        return Err(
+            "Este plano não é mais o plano atual. Gere um novo plano antes de executar."
+                .to_string(),
+        );
+    }
+    if let Some(token) = client_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        if token != plan.client_token {
+            return Err("Token do plano não corresponde ao plano atual.".to_string());
+        }
+    }
+    if gate.config().preview_only {
+        return Err(
+            "Modo Preview ativo: ative o modo Drive antes de executar ações no desktop."
+                .to_string(),
+        );
+    }
+    if let Some(pending) = &plan.pending_confirmation {
+        if pending.sequence != sequence || pending.expires_at_ms <= now_ms() {
+            plan.pending_confirmation = None;
+        }
+    }
+    let action = {
+        let Some(step) = plan.steps.iter().find(|step| step.sequence == sequence) else {
+            return Err(format!("Passo {sequence} não encontrado no plano atual."));
+        };
+        if step.executed {
+            return Err(
+                "Este passo já foi executado. Gere um novo plano para repetir.".to_string(),
+            );
+        }
+        if matches!(step.action.kind, ActionKind::Done | ActionKind::Ask) {
+            return Err("Este passo finaliza o plano e não injeta input no desktop.".to_string());
+        }
+        if step.risk == RiskLevel::Blocked {
+            return Err("Ação bloqueada pela política nunca é executada.".to_string());
+        }
+        step.action.clone()
+    };
+    let evaluation = gate.evaluate(&action);
+    if evaluation.risk == RiskLevel::Blocked {
+        return Err("Ação bloqueada pela política nunca é executada.".to_string());
+    }
+    match evaluation.verdict {
+        Verdict::Block { reason } => Err(format!("Ação bloqueada pela política: {reason}")),
+        Verdict::Confirm { reason } => {
+            if confirm_risk {
+                let provided = confirmation_token
+                    .map(str::trim)
+                    .filter(|token| !token.is_empty());
+                let valid = plan.pending_confirmation.as_ref().is_some_and(|pending| {
+                    pending.sequence == sequence && Some(pending.nonce.as_str()) == provided
+                });
+                if !valid {
+                    // Any failed confirmation attempt invalidates the pending
+                    // nonce, forcing a fresh two-click confirmation.
+                    plan.pending_confirmation = None;
+                    return Err(
+                        "Confirmação em duas etapas inválida ou expirada. Clique em Executar novamente para gerar uma nova confirmação."
+                            .to_string(),
+                    );
+                }
+                plan.pending_confirmation = None;
+                Ok(StepDecision::Ready { action })
+            } else {
+                let issued = now_ms();
+                let mut random = [0u8; 16];
+                getrandom::fill(&mut random).map_err(|err| {
+                    format!("Falha ao gerar confirmação segura para este passo: {err}")
+                })?;
+                let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+                plan.pending_confirmation = Some(PendingConfirmation {
+                    sequence,
+                    nonce: nonce.clone(),
+                    expires_at_ms: issued.saturating_add(5_000),
+                });
+                Ok(StepDecision::NeedsConfirmation {
+                    reason,
+                    confirmation_token: nonce,
+                })
+            }
+        }
+        Verdict::Allow => {
+            plan.pending_confirmation = None;
+            Ok(StepDecision::Ready { action })
+        }
     }
 }
 
@@ -1051,6 +1278,7 @@ async fn run_dry_run_plan(
 ) -> Result<PlanOutcome, String> {
     let started = Instant::now();
     let goal = validate_plan_goal(&goal)?;
+    let execution = state.execution.clone();
     let config = DeepSeekConfig::from_env();
     config.validate().map_err(map_provider_config_error)?;
     let classification_policy = {
@@ -1068,31 +1296,74 @@ async fn run_dry_run_plan(
     let client = DeepSeekAsyncClient::with_timeout(Duration::from_secs(60))
         .map_err(|err| truncate_chars(&format!("Falha ao criar o cliente DeepSeek: {err}"), 300))?;
     let registration = PlanRegistration::new(state.dry_run.clone())?;
+    let phase_guard = ExecutionPhaseGuard::begin_plan(&execution)?;
     let plan_id = registration.plan_id;
     let cancel = registration.cancel.clone();
     let client_token = normalize_client_token(client_token, plan_id);
+    // A new plan invalidates any previously completed plan's execution slot.
+    {
+        let mut last_plan = execution
+            .last_plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *last_plan = None;
+    }
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
 
-    let perception = state.perception.clone();
-    let include = include_screenshot.unwrap_or(false);
+    let target_at_plan_start = execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let include = include_plan_screenshot(include_screenshot);
+    let mut reveal_guard = if include {
+        Some(WindowRevealGuard::hide(app.get_webview_window("main")))
+    } else {
+        None
+    };
     let cancel_capture = cancel.clone();
-    let screenshot = tauri::async_runtime::spawn_blocking(move || {
+    let execution_capture = execution.clone();
+    let (screenshot, observed_target) = tauri::async_runtime::spawn_blocking(move || {
         if cancel_capture.load(Ordering::Relaxed) {
-            return None;
+            return (None, None);
         }
-        let shot = acquire_plan_screenshot(include, &perception);
+        let mut observed_target: Option<ExternalTarget> = None;
+        if include {
+            // Hide our window while capturing so the attached screenshot shows
+            // the previous external target instead of the MultiDive UI. Also
+            // capture the revealed target as the approved execution target.
+            for _ in 0..12 {
+                if cancel_capture.load(Ordering::Relaxed) {
+                    return (None, None);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                if let Some(target) = mda_win::input::external_foreground_target() {
+                    if let Ok(mut slot) = execution_capture.last_target.lock() {
+                        *slot = Some(target.clone());
+                    }
+                    observed_target = Some(target);
+                    std::thread::sleep(Duration::from_millis(40));
+                    break;
+                }
+            }
+        }
+        let shot = acquire_plan_screenshot(include);
         if cancel_capture.load(Ordering::Relaxed) {
-            None
+            (None, None)
         } else {
-            shot
+            (shot, observed_target)
         }
     })
     .await
     .map_err(|err| format!("plan capture task failed: {err}"))?;
+    if let Some(guard) = reveal_guard.as_mut() {
+        guard.reveal();
+    }
+    let plan_target = observed_target.or(target_at_plan_start);
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
@@ -1116,8 +1387,6 @@ async fn run_dry_run_plan(
     let messages_session = messages.clone();
     let model = config.model.clone();
     let session_task = tauri::async_runtime::spawn_blocking(move || {
-        // Keep the single-flight registration alive until the worker finishes.
-        let _registration = registration;
         let mut transport = ChannelTransport {
             rx,
             session_stop,
@@ -1138,14 +1407,17 @@ async fn run_dry_run_plan(
             let _ = app_steps.emit("plan://step", event);
             true
         };
-        run_dry_run_messages(
+        let result = run_dry_run_messages(
             &mut transport,
             &config_session,
             &messages_session,
             classification_policy,
             &DryRunOptions::default(),
             &mut on_step,
-        )
+        );
+        // Return the guards so the command keeps the single-flight slot and
+        // planning phase reserved through plan storage/outcome construction.
+        (result, registration, phase_guard)
     });
 
     let tx_net = tx.clone();
@@ -1173,7 +1445,7 @@ async fn run_dry_run_plan(
     }
     drop(tx);
 
-    let session_result = session_task
+    let (session_result, _registration_guard, _phase_guard) = session_task
         .await
         .map_err(|err| format!("dry-run session task failed: {err}"))?;
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1181,6 +1453,32 @@ async fn run_dry_run_plan(
     match session_result {
         Ok(report) => {
             let cancelled_before_response = cancelled && report.chunks == 0;
+            let target_snapshot = plan_target;
+            let target_title = target_snapshot
+                .as_ref()
+                .map(|target| target.title().to_string());
+            if !cancelled && !report.steps.is_empty() {
+                let stored = StoredPlan {
+                    plan_id,
+                    client_token: client_token.clone(),
+                    steps: report
+                        .steps
+                        .iter()
+                        .map(|step| StoredStep {
+                            sequence: step.sequence,
+                            action: step.action.clone(),
+                            risk: step.risk,
+                            verdict: step.verdict.clone(),
+                            executed: false,
+                        })
+                        .collect(),
+                    target: target_snapshot,
+                    pending_confirmation: None,
+                };
+                if let Ok(mut slot) = execution.last_plan.lock() {
+                    *slot = Some(stored);
+                }
+            }
             let steps: Vec<PlanStepEvent> = report
                 .steps
                 .iter()
@@ -1215,6 +1513,7 @@ async fn run_dry_run_plan(
                 truncated: report.truncated,
                 stopped_by_callback: report.stopped_by_callback,
                 chunks: report.chunks,
+                target_title,
             })
         }
         Err(err) => Err(map_session_error(err)),
@@ -1236,6 +1535,199 @@ fn cancel_dry_run(state: State<AppState>) -> bool {
     }
 }
 
+/// Execute one explicitly approved step from the last completed dry-run plan
+/// in Drive mode. Blocked steps never run; sensitive/destructive/sensitive
+/// steps require `confirm_risk=true` (second confirmation). The target is the
+/// last external foreground window, re-activated and validated by the input
+/// executor; Esc twice or a foreground takeover interrupts.
+#[tauri::command]
+async fn execute_plan_step(
+    plan_id: u64,
+    sequence: u64,
+    client_token: Option<String>,
+    confirm_risk: Option<bool>,
+    confirmation_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ExecuteOutcome, String> {
+    let started = Instant::now();
+    let execution = state.execution.clone();
+    // Reserve the execution phase and snapshot the mode/gate under the same
+    // lock used by `set_preview_mode`, so a Preview switch cannot interleave.
+    let (phase_guard, gate) = {
+        let _mode = execution
+            .mode_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let phase_guard = ExecutionPhaseGuard::begin_execution(&execution)?;
+        let preview_only = *state
+            .preview_only
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if preview_only {
+            return Err(
+                "Modo Preview ativo: ative o modo Drive antes de executar ações no desktop."
+                    .to_string(),
+            );
+        }
+        let policy = state
+            .safety
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .config()
+            .clone();
+        (phase_guard, SafetyGate::new(policy))
+    };
+    let Some(token) = client_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Err("Token de correlação do plano ausente. Gere um novo plano.".to_string());
+    };
+
+    let (decision, approved_target) = {
+        let mut last_plan = execution
+            .last_plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(plan) = last_plan.as_mut() else {
+            return Err(
+                "Nenhum plano concluído disponível para execução. Gere um plano primeiro."
+                    .to_string(),
+            );
+        };
+        let approved_target = plan.target.clone();
+        let decision = prepare_step_for_execution(
+            plan_id,
+            plan,
+            Some(token),
+            sequence,
+            confirm_risk.unwrap_or(false),
+            confirmation_token.as_deref(),
+            &gate,
+        )?;
+        (decision, approved_target)
+    };
+
+    let approved_target = approved_target.ok_or_else(|| {
+        "O plano não tem uma janela alvo aprovada. Gere um novo plano com a janela alvo em foco."
+            .to_string()
+    })?;
+    let target = execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .ok_or_else(|| {
+            "Nenhuma janela externa em foco registrada como alvo. Alt-tabe para a janela alvo, volte ao app e tente novamente."
+                .to_string()
+        })?;
+    if !approved_target.same_window(&target) {
+        return Err(
+            "A janela alvo mudou desde o plano aprovado. Gere um novo plano com a janela correta em foco."
+                .to_string(),
+        );
+    }
+    let target_title = Some(target.title().to_string());
+
+    let action = match decision {
+        StepDecision::Ready { action } => action,
+        StepDecision::NeedsConfirmation {
+            reason,
+            confirmation_token,
+        } => {
+            return Ok(ExecuteOutcome {
+                plan_id,
+                sequence,
+                status: "needs_confirmation".to_string(),
+                message: reason,
+                duration_ms: started.elapsed().as_millis() as u64,
+                target_title,
+                input_events: 0,
+                confirmation_token: Some(confirmation_token),
+            });
+        }
+    };
+
+    let capture = WindowsCapture::new();
+    let monitors = capture
+        .list_monitors()
+        .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
+    let monitor = monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+        .cloned()
+        .ok_or_else(|| "Nenhum monitor disponível para execução.".to_string())?;
+
+    let action_worker = action.clone();
+    let target_worker = target.clone();
+    let (result, _phase_guard) = tauri::async_runtime::spawn_blocking(move || {
+        // The phase guard travels with the worker so dropping the command
+        // future cannot free the execution slot while input is still injected.
+        let result = execute_action(&action_worker, &target_worker, &monitor);
+        (result, phase_guard)
+    })
+    .await
+    .map_err(|err| format!("Tarefa de execução falhou: {err}"))?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    match result {
+        Ok(report) => {
+            let mut marked = false;
+            if let Ok(mut last_plan) = execution.last_plan.lock() {
+                if let Some(plan) = last_plan.as_mut() {
+                    if plan.plan_id == plan_id {
+                        if let Some(step) =
+                            plan.steps.iter_mut().find(|step| step.sequence == sequence)
+                        {
+                            if step.action == action {
+                                step.executed = true;
+                                marked = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !marked {
+                return Err(
+                    "Execução concluída, mas o plano foi alterado antes do registro; gere um novo plano."
+                        .to_string(),
+                );
+            }
+            Ok(ExecuteOutcome {
+                plan_id,
+                sequence,
+                status: "executed".to_string(),
+                message: format!("Passo {sequence} executado no alvo \"{}\".", target.title()),
+                duration_ms,
+                target_title,
+                input_events: report.input_events,
+                confirmation_token: None,
+            })
+        }
+        Err(err) => Err(match err {
+            InputError::Unsupported => "Execução real só está disponível no Windows.".to_string(),
+            InputError::InvalidAction(reason) => {
+                format!("Ação inválida para execução: {reason}")
+            }
+            InputError::TargetUnavailable(reason) => {
+                format!("Não foi possível ativar a janela alvo: {reason}")
+            }
+            InputError::UserInterrupt(reason) => {
+                format!("Execução interrompida pelo usuário: {reason}")
+            }
+            InputError::TargetChanged(reason) => {
+                format!("Execução interrompida: a janela alvo perdeu o foco ({reason})")
+            }
+            InputError::Injection(reason) => format!("Falha ao injetar input: {reason}"),
+            InputError::UnsupportedKey(reason) => {
+                format!("Tecla ou atalho não suportado: {reason}")
+            }
+        }),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ActionPreview {
@@ -1254,8 +1746,22 @@ fn describe_action_kind(kind: String) -> Option<ActionPreview> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let state = AppState::default();
+    let tracker_state = state.execution.clone();
+    // Track the last external foreground window (not this app) for the
+    // approved-action target hint and executor.
+    let _ = std::thread::Builder::new()
+        .name("mda-foreground".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Some(target) = external_foreground_target() {
+                if let Ok(mut guard) = tracker_state.last_target.lock() {
+                    *guard = Some(target);
+                }
+            }
+        });
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_app_info,
             dry_run_intent,
@@ -1269,7 +1775,8 @@ pub fn run() {
             get_perception_status,
             get_latest_frame,
             run_dry_run_plan,
-            cancel_dry_run
+            cancel_dry_run,
+            execute_plan_step
         ])
         .run(tauri::generate_context!())
         .expect("error while running MultiDive AI");
@@ -1423,18 +1930,236 @@ mod tests {
     }
 
     #[test]
-    fn cached_screenshot_used_only_when_requested_and_perception_runs() {
-        let shared = PerceptionShared::default();
-        {
-            let mut status = shared.status.lock().unwrap();
-            status.running = true;
-        }
-        *shared.latest_jpeg.lock().unwrap() = Some(vec![0xff, 0xd8, 1, 2]);
+    fn screenshot_attach_is_opt_in_and_disabled_by_default() {
+        assert!(!include_plan_screenshot(None));
+        assert!(!include_plan_screenshot(Some(false)));
+        assert!(include_plan_screenshot(Some(true)));
+        assert_eq!(acquire_plan_screenshot(false), None);
+    }
 
-        assert_eq!(acquire_plan_screenshot(false, &shared), None);
-        assert_eq!(
-            acquire_plan_screenshot(true, &shared),
-            Some(vec![0xff, 0xd8, 1, 2])
+    fn live_gate() -> SafetyGate {
+        SafetyGate::new(PolicyConfig {
+            preview_only: false,
+            sensitive_terms: Vec::new(),
+        })
+    }
+
+    fn stored_step(sequence: u64, action: Action, risk: RiskLevel) -> StoredStep {
+        StoredStep {
+            sequence,
+            action,
+            risk,
+            verdict: Verdict::Allow,
+            executed: false,
+        }
+    }
+
+    fn stored_plan(steps: Vec<StoredStep>) -> StoredPlan {
+        StoredPlan {
+            plan_id: 7,
+            client_token: "token-abc".to_string(),
+            steps,
+            target: None,
+            pending_confirmation: None,
+        }
+    }
+
+    fn click_action() -> Action {
+        Action::click(NormalizedPoint::new(500, 500).unwrap())
+    }
+
+    #[test]
+    fn execution_phase_serializes_planning_and_execution() {
+        let execution = ExecutionState::default();
+        let planning = ExecutionPhaseGuard::begin_plan(&execution).unwrap();
+        assert!(ExecutionPhaseGuard::begin_plan(&execution).is_err());
+        assert!(ExecutionPhaseGuard::begin_execution(&execution).is_err());
+        drop(planning);
+        let executing = ExecutionPhaseGuard::begin_execution(&execution).unwrap();
+        assert!(ExecutionPhaseGuard::begin_plan(&execution).is_err());
+        assert!(ExecutionPhaseGuard::begin_execution(&execution).is_err());
+        drop(executing);
+        assert!(ExecutionPhaseGuard::begin_plan(&execution).is_ok());
+    }
+
+    #[test]
+    fn execution_requires_drive_mode_and_matching_plan_token() {
+        let mut plan = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        let preview_gate = SafetyGate::new(PolicyConfig::default());
+        let err = prepare_step_for_execution(
+            7,
+            &mut plan,
+            Some("token-abc"),
+            1,
+            false,
+            None,
+            &preview_gate,
+        )
+        .unwrap_err();
+        assert!(err.contains("Preview"));
+
+        let err = prepare_step_for_execution(
+            8,
+            &mut plan,
+            Some("token-abc"),
+            1,
+            false,
+            None,
+            &live_gate(),
+        )
+        .unwrap_err();
+        assert!(err.contains("plano atual"));
+        let err =
+            prepare_step_for_execution(7, &mut plan, Some("other"), 1, false, None, &live_gate())
+                .unwrap_err();
+        assert!(err.contains("Token"));
+        assert!(matches!(
+            prepare_step_for_execution(7, &mut plan, None, 1, false, None, &live_gate()).unwrap(),
+            StepDecision::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn execution_blocks_blocked_done_ask_and_already_executed_steps() {
+        let blocked = Action::type_text("rm -rf /");
+        let mut executed = stored_step(5, click_action(), RiskLevel::Safe);
+        executed.executed = true;
+        let mut plan = stored_plan(vec![
+            stored_step(1, blocked.clone(), RiskLevel::Blocked),
+            stored_step(2, Action::done("ok"), RiskLevel::Safe),
+            stored_step(3, Action::type_text("ask"), RiskLevel::Safe),
+            executed,
+        ]);
+        let gate = live_gate();
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, None, &gate)
+                .unwrap_err()
+                .contains("bloqueada")
+        );
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 2, true, None, &gate)
+                .unwrap_err()
+                .contains("finaliza")
+        );
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 5, true, None, &gate)
+                .unwrap_err()
+                .contains("já foi executado")
+        );
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 99, true, None, &gate)
+                .unwrap_err()
+                .contains("não encontrado")
+        );
+    }
+
+    #[test]
+    fn sensitive_and_destructive_steps_need_second_confirmation() {
+        let gate = live_gate();
+        let sensitive = stored_step(
+            1,
+            Action::type_text("meu token é abc"),
+            RiskLevel::Sensitive,
+        );
+        let mut plan = stored_plan(vec![sensitive]);
+        let first = prepare_step_for_execution(7, &mut plan, None, 1, false, None, &gate).unwrap();
+        let token1 = match first {
+            StepDecision::NeedsConfirmation {
+                confirmation_token, ..
+            } => confirmation_token,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        assert_eq!(token1.len(), 32);
+        assert!(prepare_step_for_execution(7, &mut plan, None, 1, true, None, &gate).is_err());
+        // A failed confirmation attempt invalidates the pending nonce.
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some(&token1), &gate).is_err()
+        );
+        let second = prepare_step_for_execution(7, &mut plan, None, 1, false, None, &gate).unwrap();
+        let token2 = match second {
+            StepDecision::NeedsConfirmation {
+                confirmation_token, ..
+            } => confirmation_token,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        assert_ne!(token1, token2);
+        // Wrong/old token clears this pending nonce as well.
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some(&token1), &gate).is_err()
+        );
+        let third = prepare_step_for_execution(7, &mut plan, None, 1, false, None, &gate).unwrap();
+        let token3 = match third {
+            StepDecision::NeedsConfirmation {
+                confirmation_token, ..
+            } => confirmation_token,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        assert!(matches!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some(&token3), &gate).unwrap(),
+            StepDecision::Ready { .. }
+        ));
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some(&token3), &gate).is_err()
+        );
+
+        let destructive = stored_step(
+            2,
+            Action::type_text("del arquivo.txt"),
+            RiskLevel::Destructive,
+        );
+        let mut plan = stored_plan(vec![destructive]);
+        assert!(prepare_step_for_execution(7, &mut plan, None, 2, true, None, &gate).is_err());
+        let decision =
+            prepare_step_for_execution(7, &mut plan, None, 2, false, None, &gate).unwrap();
+        let token = match decision {
+            StepDecision::NeedsConfirmation {
+                confirmation_token, ..
+            } => confirmation_token,
+            other => panic!("expected confirmation, got {other:?}"),
+        };
+        assert!(matches!(
+            prepare_step_for_execution(7, &mut plan, None, 2, true, Some(&token), &gate).unwrap(),
+            StepDecision::Ready { .. }
+        ));
+    }
+
+    #[test]
+    fn expired_or_failed_confirmation_nonces_are_rejected() {
+        let gate = live_gate();
+        let mut plan = stored_plan(vec![stored_step(
+            1,
+            Action::type_text("meu token é abc"),
+            RiskLevel::Sensitive,
+        )]);
+        let token =
+            match prepare_step_for_execution(7, &mut plan, None, 1, false, None, &gate).unwrap() {
+                StepDecision::NeedsConfirmation {
+                    confirmation_token, ..
+                } => confirmation_token,
+                other => panic!("expected confirmation, got {other:?}"),
+            };
+        plan.pending_confirmation
+            .as_mut()
+            .expect("pending confirmation")
+            .expires_at_ms = now_ms().saturating_sub(1);
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some(&token), &gate).is_err()
+        );
+        assert!(plan.pending_confirmation.is_none());
+
+        let token2 =
+            match prepare_step_for_execution(7, &mut plan, None, 1, false, None, &gate).unwrap() {
+                StepDecision::NeedsConfirmation {
+                    confirmation_token, ..
+                } => confirmation_token,
+                other => panic!("expected confirmation, got {other:?}"),
+            };
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some("wrong"), &gate).is_err()
+        );
+        assert!(plan.pending_confirmation.is_none());
+        assert!(
+            prepare_step_for_execution(7, &mut plan, None, 1, true, Some(&token2), &gate).is_err()
         );
     }
 

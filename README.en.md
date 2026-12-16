@@ -44,8 +44,9 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 
 - **Phase 0 complete:** Rust core, fail-closed safety gate, DeepSeek payload/SSE, allow-listed/redacted OCM bridge, elegant Tauri UI, CI, NSIS (~2.2 MiB) and MSI (~3.3 MiB) installers.
 - **Phase 1 in progress:** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, **persistent WGC session** and **change-gated loop (~4 fps + heartbeat)** validated on a 1920×1080 desktop; release steady-state capture ~3 ms + encode ~6 ms per emitted frame (~1 ms average tick). The UI includes on-demand preview and **live continuous perception** with telemetry, all in memory.
-- **DeepSeek dry-run planner:** real HTTP/SSE transport (`mda-provider` + `mda-session`) streaming `deepseek-flash` through the cancellable async client; the **Plano dry-run com DeepSeek** card shows each step with its safety-gate verdict (`allow`/`confirm`/`block`) and executes nothing, with **opt-in** screenshot (off by default), responsive `Cancelar` (the stream is dropped in ~25 ms) and one plan at a time. Cancelling before send uploads nothing; frames are never persisted; the key stays in `DEEPSEEK_API_KEY` only.
-- **Next:** approval/confirmation UI + actual execution (UI Automation/SendInput), native overlay, voice and OCM UI/MCP.
+- **DeepSeek dry-run planner:** real HTTP/SSE transport (`mda-provider` + `mda-session`) streaming `deepseek-flash` through the cancellable async client; the **Plano dry-run com DeepSeek** card shows each step with its safety-gate verdict (`allow`/`confirm`/`block`) and executes nothing during planning, with **opt-in** screenshot (off by default, fresh capture with the app window hidden), responsive `Cancelar` (the stream is dropped in ~25 ms) and one plan at a time. Cancelling before send uploads nothing; frames are not cached or persisted; the key stays in `DEEPSEEK_API_KEY` only.
+- **Approved execution (Drive):** in Drive mode each step of the last plan has an **Executar** button; sensitive/destructive steps require two-step confirmation (backend-issued nonce, 5 s), the target is the last external foreground window and is revalidated, and double-Esc or focus takeover interrupts. Blocked steps never run; nothing runs in Preview.
+- **Next:** UI Automation, native overlay, voice, OCM UI/MCP, low-level hooks and signing.
 
 ## Documentation
 
@@ -72,7 +73,16 @@ npm run tauri build  # Windows installer (NSIS/MSI)
 - Streaming SSE with `thinking: { "type": "disabled" }` for low latency.
 - Two real HTTP/SSE clients with the same policy: blocking `DeepSeekClient` (`ureq` 2 + rustls) and async `DeepSeekAsyncClient` (`reqwest` 0.12 rustls + tokio), used by the Tauri plan so the stream is dropped on cancel/stop. HTTPS for remote hosts and HTTP only on loopback, no redirects, 60 s wall-clock deadline per plan, 2 MiB response cap and 1 MiB SSE buffer cap; errors are sanitized and truncated.
 - Key: `DEEPSEEK_API_KEY` env var (env-only for now; Windows Credential Manager/DPAPI integration is a future step); never in repo files.
-- **Dry-run plan:** only sends the goal (plus, when the **opt-in** switch is on, an in-memory JPEG frame) when you click **Plano DeepSeek**. Each planned action passes the safety gate and streams into the step list with risk and verdict; `plan://step` events are correlated per run (`planId`/`clientToken`) and deduplicated by sequence. Nothing is injected into the desktop; cancelling before send uploads nothing. One plan at a time, with `Cancelar`, and frames are never persisted.
+- **Dry-run plan:** only sends the goal (plus, when the **opt-in** switch is on, a JPEG frame captured on the spot with the app window hidden) when you click **Plano DeepSeek**. Each planned action passes the safety gate and streams into the step list with risk and verdict; `plan://step` events are correlated per run (`planId`/`clientToken`) and deduplicated by sequence. The plan alone injects nothing into the desktop; cancelling before send uploads nothing. One plan at a time, with `Cancelar`; there is no frame cache and nothing is persisted.
+
+## Approved execution (Drive mode)
+
+- The app starts in **Preview** (default): nothing is injected into the desktop. Switching to **Drive** is explicit and is refused while an execution is running.
+- With a completed plan, each eligible step shows **Executar**; `Done`, `Ask` and `blocked` steps cannot run (blocked never runs).
+- Sensitive/destructive steps require **two steps**: the first click requests a backend-issued confirmation (single-use nonce, 5 s TTL); the second click confirms. `confirmRisk` alone is rejected and a step runs only once.
+- The target is the last external foreground window (kept in memory; never the app itself, invisible windows or the shell). Execution reactivates and revalidates the exact window (handle + PID), uses only the primary monitor and checks `WindowFromPoint` for clicks/scroll.
+- Double-Esc within 600 ms, focus takeover or losing the target interrupts execution and releases modifiers; if the target window or focus changes, a new plan is required.
+- Real injection uses Windows **SendInput**; automated tests cover only pure validation/mapping (no real input injection). A new plan invalidates the previous plan.
 
 ## opencode-master integration
 

@@ -6,6 +6,7 @@
 //! backends returning `Unsupported`, keeping the workspace portable.
 
 pub mod capture;
+pub mod input;
 pub mod pipeline;
 
 #[cfg(windows)]
@@ -14,4 +15,8 @@ mod windows_impl;
 pub use capture::{
     run_capture_stream, CaptureBackend, CaptureError, CapturedFrame, StreamControl, StreamOptions,
     StreamStats, StreamSummary, StreamUpdate, WindowsCapture,
+};
+pub use input::{
+    execute_action, external_foreground_target, map_point_to_screen, ExecutionReport,
+    ExternalTarget, InputError,
 };
