@@ -93,9 +93,9 @@ pub fn snapshot_target(
 /// target window without mouse/keyboard injection.
 ///
 /// The target handle, pid, and stored window bounds are revalidated before any
-/// pattern call. Supported actions: Click, DoubleClick, RightClick, Scroll and
-/// Wait. Type, Key, Hotkey, Move, Done and Ask are rejected with
-/// [`InputError::InvalidAction`] directing the caller to Drive mode.
+/// pattern call. Supported actions: Click, RightClick, Scroll and Wait.
+/// DoubleClick (no faithful UIA pattern), Type, Key, Hotkey, Move, Done and Ask
+/// are rejected with [`InputError::InvalidAction`] directing to Drive mode.
 pub fn execute_action_background(
     action: &Action,
     target: &ExternalTarget,
@@ -241,6 +241,7 @@ fn containing_by_area(candidates: &[CandidateShape], x: i32, y: i32) -> Vec<usiz
     indexes
 }
 
+#[cfg(test)]
 fn choose_smallest_containing(candidates: &[CandidateShape], x: i32, y: i32) -> Option<usize> {
     containing_by_area(candidates, x, y).into_iter().next()
 }
@@ -258,7 +259,6 @@ fn scroll_target_percent(current_percent: f64, amount: i32) -> Option<f64> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackgroundActionKind {
     Click,
-    DoubleClick,
     RightClick,
     Scroll,
     Wait,
@@ -274,7 +274,10 @@ struct PreparedBackgroundAction {
 
 fn prepare_background_action(action: &Action) -> Result<PreparedBackgroundAction, InputError> {
     match action.kind {
-        ActionKind::Click | ActionKind::DoubleClick | ActionKind::RightClick => {
+        ActionKind::DoubleClick => Err(InputError::InvalidAction(
+            "DoubleClick não tem equivalente fiel em UI Automation; use o modo Drive.".to_string(),
+        )),
+        ActionKind::Click | ActionKind::RightClick => {
             let point = action.point.ok_or_else(|| {
                 InputError::InvalidAction(format!(
                     "{} em Background requer um ponto aprovado; use o modo Drive.",
@@ -283,7 +286,6 @@ fn prepare_background_action(action: &Action) -> Result<PreparedBackgroundAction
             })?;
             let kind = match action.kind {
                 ActionKind::Click => BackgroundActionKind::Click,
-                ActionKind::DoubleClick => BackgroundActionKind::DoubleClick,
                 _ => BackgroundActionKind::RightClick,
             };
             Ok(PreparedBackgroundAction {
@@ -557,6 +559,7 @@ mod tests {
         let target = ExternalTarget::for_test(0, 424_242, "Notepad");
         let point = NormalizedPoint::new(500, 500).unwrap();
         for kind in [
+            ActionKind::DoubleClick,
             ActionKind::Type,
             ActionKind::Key,
             ActionKind::Hotkey,
@@ -986,6 +989,7 @@ mod imp {
         element: IUIAutomationElement,
         shape: CandidateShape,
         enabled: bool,
+        offscreen: bool,
         is_password: bool,
         pid_matches: bool,
     }
@@ -1029,6 +1033,9 @@ mod imp {
                 .ok()
                 .and_then(|rect| bounds_from_rect(rect.left, rect.top, rect.right, rect.bottom));
 
+            let offscreen = unsafe { element.CurrentIsOffscreen() }
+                .map(|value| value.as_bool())
+                .unwrap_or(true);
             let candidate_meta = bounds.and_then(|bounds| {
                 if !rect_contains(&bounds, screen_x, screen_y) {
                     return None;
@@ -1036,7 +1043,7 @@ mod imp {
                 let enabled = unsafe { element.CurrentIsEnabled() }
                     .map(|value| value.as_bool())
                     .unwrap_or(false);
-                Some((bounds, enabled, is_password))
+                Some((bounds, enabled, is_password, offscreen))
             });
 
             if depth < ACTION_MAX_DEPTH {
@@ -1052,11 +1059,12 @@ mod imp {
                 }
             }
 
-            if let Some((bounds, enabled, is_password)) = candidate_meta {
+            if let Some((bounds, enabled, is_password, offscreen)) = candidate_meta {
                 candidates.push(UiCandidate {
                     element,
                     shape: CandidateShape { bounds, depth },
                     enabled,
+                    offscreen,
                     is_password,
                     pid_matches,
                 });
@@ -1069,6 +1077,12 @@ mod imp {
         if candidate.is_password {
             return Err(InputError::InvalidAction(
                 "campo de senha não pode ser acionado em Background; use o modo Drive.".to_string(),
+            ));
+        }
+        if candidate.offscreen {
+            return Err(InputError::InvalidAction(
+                "elemento fora da tela ou oculto não pode ser acionado em Background; use o modo Drive."
+                    .to_string(),
             ));
         }
         if !candidate.enabled {
@@ -1189,6 +1203,50 @@ mod imp {
         ))
     }
 
+    /// Resolve click/right-click patterns, walking from the smallest hit
+    /// upward only while ancestors remain safe. The smallest hit must always
+    /// pass safety checks immediately (password/offscreen/disabled/pid).
+    fn run_pointer_pattern_with_fallback(
+        candidates: &[UiCandidate],
+        shapes: &[CandidateShape],
+        target: &ExternalTarget,
+        screen_x: i32,
+        screen_y: i32,
+        right_click: bool,
+        esc: &mut EscWatch,
+    ) -> Result<usize, InputError> {
+        let ordered = containing_by_area(shapes, screen_x, screen_y);
+        let Some(&first) = ordered.first() else {
+            return Err(InputError::InvalidAction(
+                "Nenhum elemento de interface no ponto aprovado; use o modo Drive.".to_string(),
+            ));
+        };
+        check_candidate(&candidates[first], target)?;
+        let mut last_reason: Option<String> = None;
+        for index in ordered {
+            let candidate = &candidates[index];
+            if let Err(err) = check_candidate(candidate, target) {
+                if index == first {
+                    return Err(err);
+                }
+                continue;
+            }
+            let result = if right_click {
+                run_right_click(candidate, target, esc)
+            } else {
+                run_click(candidate, target, esc)
+            };
+            match result {
+                Ok(events) => return Ok(events),
+                Err(InputError::InvalidAction(reason)) => last_reason = Some(reason),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(InputError::InvalidAction(last_reason.unwrap_or_else(
+            || "Nenhum elemento acionável no ponto aprovado; use o modo Drive.".to_string(),
+        )))
+    }
+
     fn scroll_increment(amount: i32) -> windows::Win32::UI::Accessibility::ScrollAmount {
         let small = amount.unsigned_abs() <= 2;
         if amount < 0 {
@@ -1216,8 +1274,12 @@ mod imp {
         let ordered = containing_by_area(&shapes, screen_x, screen_y);
         let mut selected = None;
         for index in ordered {
+            let candidate = &candidates[index];
+            if candidate.is_password || candidate.offscreen || !candidate.pid_matches {
+                continue;
+            }
             if let Ok(pattern) = unsafe {
-                candidates[index]
+                candidate
                     .element
                     .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
             } {
@@ -1307,6 +1369,13 @@ mod imp {
             ))
         })?;
         let (screen_x, screen_y) = crate::input::map_point_to_screen(point, monitor);
+        let (left, top, right, bottom) = target.bounds();
+        if screen_x < left || screen_x >= right || screen_y < top || screen_y >= bottom {
+            return Err(InputError::InvalidAction(
+                "ponto aprovado está fora dos limites da janela alvo; use o modo Drive."
+                    .to_string(),
+            ));
+        }
 
         let mut esc = EscWatch::default();
         esc.check()?;
@@ -1325,26 +1394,24 @@ mod imp {
         let shapes: Vec<CandidateShape> = candidates.iter().map(|c| c.shape.clone()).collect();
 
         let events = match prepared.kind {
-            BackgroundActionKind::Click | BackgroundActionKind::DoubleClick => {
-                let index =
-                    choose_smallest_containing(&shapes, screen_x, screen_y).ok_or_else(|| {
-                        InputError::InvalidAction(
-                            "Nenhum elemento de interface no ponto aprovado; use o modo Drive."
-                                .to_string(),
-                        )
-                    })?;
-                run_click(&candidates[index], target, &mut esc)?
-            }
-            BackgroundActionKind::RightClick => {
-                let index =
-                    choose_smallest_containing(&shapes, screen_x, screen_y).ok_or_else(|| {
-                        InputError::InvalidAction(
-                            "Nenhum elemento de interface no ponto aprovado; use o modo Drive."
-                                .to_string(),
-                        )
-                    })?;
-                run_right_click(&candidates[index], target, &mut esc)?
-            }
+            BackgroundActionKind::Click => run_pointer_pattern_with_fallback(
+                &candidates,
+                &shapes,
+                target,
+                screen_x,
+                screen_y,
+                false,
+                &mut esc,
+            )?,
+            BackgroundActionKind::RightClick => run_pointer_pattern_with_fallback(
+                &candidates,
+                &shapes,
+                target,
+                screen_x,
+                screen_y,
+                true,
+                &mut esc,
+            )?,
             BackgroundActionKind::Scroll => run_scroll(
                 &candidates,
                 target,

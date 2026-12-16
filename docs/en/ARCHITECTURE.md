@@ -146,14 +146,17 @@ Traits for:
     when the target or plan changes.
   - `execute_action_background(action, target, monitor)`: never calls `SendInput`,
     `SetCursorPos` or `SetForegroundWindow`. Revalidates handle + PID + bounds before any
-    pattern call and rejects Type/Key/Hotkey/Move/Done/Ask before COM (use Drive). Supports
-    Click/DoubleClick (Invoke → Toggle → SelectionItem → ExpandCollapse), RightClick
-    (ExpandCollapse when collapsed), Scroll (vertical ScrollPattern: ~5% per notch, clamped
-    0–100, with increment fallback) and Wait (0–5000 ms in 25 ms slices) interruptible by
-    double-Esc. Blank areas never fall back to the root/window element. Password, disabled
-    or cross-process elements are rejected. Pure tests cover limits, control-type/pattern
-    mapping, smallest-containing-element selection and invalid target/action rejection
-    before COM; real Background actions still need manual verification against real apps.
+    pattern call and rejects DoubleClick/Type/Key/Hotkey/Move/Done/Ask before COM (use
+    Drive; DoubleClick has no faithful UIA pattern). Supports Click (Invoke → Toggle →
+    SelectionItem → ExpandCollapse), RightClick (ExpandCollapse when collapsed), Scroll
+    (vertical ScrollPattern: ~5% per notch, clamped 0-100, with increment fallback) and
+    Wait (0-5000 ms in 25 ms slices) interruptible by double-Esc. Blank areas never fall
+    back to the root/window element; the point must lie inside the target bounds and
+    ancestor fallback only walks upward while each ancestor passes the same checks.
+    Password, disabled, offscreen/hidden or cross-process elements are rejected (including
+    as scroll candidates). Pure tests cover limits, control-type/pattern mapping,
+    smallest-containing-element selection and invalid target/action rejection before COM;
+    real Background actions still need manual verification against real apps.
 
 ## Session flow
 
@@ -201,13 +204,14 @@ Traits for:
    steps, approved target). A new plan clears the previous one; plan generation and
    execution are serialized by `ExecutionState.phase` (idle/planning/executing, RAII guard).
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` only
-   accepts **Background** or **Drive** mode (never Preview), a non-empty token and the idle
-   phase. It validates plan id/token, an existing, non-executed, non-`Blocked`/`Done`/`Ask`
-   step, re-evaluates the action with the current `SafetyGate`, and requires the saved target
-   (handle + PID + bounds) to still be the current external target; otherwise a new plan is
-   required. Only the primary monitor is used. `set_execution_mode` switches
-   Preview/Background/Drive under the phase lock and is refused during execution;
-   `set_preview_mode` remains the Preview/Drive alias.
+   accepts **Background** or **Drive** mode (never Preview/Guide), a non-empty token and the
+   idle phase. It validates plan id/token, an existing, non-executed,
+   non-`Blocked`/`Done`/`Ask` step, re-evaluates the action with the current `SafetyGate`,
+   and requires the saved target (handle + PID + bounds) to still be the current external
+   target; otherwise a new plan is required. Only the primary monitor is used.
+   `set_execution_mode` switches Preview/Guide/Background/Drive under the phase lock and is
+   refused during execution; `set_preview_mode` remains the Preview/Drive alias; Preview and
+   Guide keep `SafetyGate.preview_only=true`.
 3. Blocked never runs. `Allow` runs on the explicit **Executar** click.
    Sensitive/destructive returns `needs_confirmation` with a 128-bit OS-random single-use
    nonce issued by the backend (5 s TTL, one per plan, bound to sequence+nonce; a failed
@@ -224,17 +228,25 @@ Traits for:
    Background, double-Esc interrupts clicks/scroll/wait and the target is revalidated by
    handle/PID/bounds. A step executed while the plan changed returns an error asking for a
    new plan. The UI execution bar shows mode-specific hints and the sidebar pill shows
-   Preview/Background/Drive active; the **Guide** button stays disabled until the native
-   overlay. The "Árvore acessível do alvo" card calls `get_uia_snapshot(refresh?)` on demand
-   (snapshot cached in memory and invalidated when the target/plan changes; no values or
-   frames are logged).
+   Preview/Guide/Background/Drive active. The "Árvore acessível do alvo" card calls
+   `get_uia_snapshot(refresh?)` on demand (snapshot cached in memory and invalidated when
+   the target/plan changes; no values or frames are logged).
+6. In **Guide**, `show_guide_step(planId, sequence, clientToken)` validates mode, phase and
+   token, converts the step into a normalized annotation (ring/ripple at the approved point
+   or a text note at the target center), picks the target monitor (center → largest overlap
+   → primary), and shows the click-through `overlay` window (`set_ignore_cursor_events`)
+   positioned on that monitor, emitting `overlay://annotations`. `src/overlay.ts` draws the
+   ring, ripple or note without capturing the screen; nothing is injected or executed.
+   `hide_overlay`, mode change, new plan or stop clear the overlay.
 
 ## Security and privacy
 
 - The model can never approve itself; confirmation comes from the user/UI.
-- Password fields and destructive shell text are blocked; `Preview` executes nothing;
-  `Background` uses UIA patterns only with no input injection; `Drive` requires explicit
-  consent for SendInput on the foreground target.
+- Password fields and destructive shell text are blocked; `Preview` and `Guide` execute
+  nothing; `Background` uses UIA patterns only with no input injection (rejecting
+  DoubleClick and offscreen/hidden elements); `Guide` only draws annotations on a
+  click-through overlay; `Drive` requires explicit consent for SendInput on the foreground
+  target.
 - Approved execution is fail-closed: backend-enforced two-step confirmation (single-use
   nonce, 5 s) for sensitive/destructive, fresh `SafetyGate` re-evaluation, binding to the
   target (handle + PID + bounds), `WindowFromPoint` for clicks/scroll in Drive, modifier
@@ -280,7 +292,8 @@ Traits for:
   `cargo run -p mda-win --example uia_probe` example only reads a real snapshot; live UIA
   actions still need manual verification against real apps.
 - Tauri: approval/execution tests (two-step nonce, target, phases, changed plan),
-  Preview/Background/Drive modes, and `set_preview_mode`.
+  Preview/Guide/Background/Drive modes, Guide monitor/annotation mapping, and
+  `set_preview_mode`.
 - Integration: fake provider + fake desktop; Windows window fixture for capture/UIA/SendInput.
 - Windows CI: type-check + platform tests on a real desktop when enabled.
 - Frontend: `tsc --noEmit` + Vite build; manual visual smoke.

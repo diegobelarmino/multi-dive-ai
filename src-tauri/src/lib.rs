@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use mda_core::{Action, ActionKind, NormalizedPoint};
 use mda_ocm::{redact_sensitive, OcmBridge};
-use mda_platform::CaptureConfig;
+use mda_platform::{CaptureConfig, MonitorInfo};
 use mda_provider::{
     ChatMessage, DeepSeekAsyncClient, DeepSeekConfig, ProviderError, StreamAction, StreamChunk,
     DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
@@ -28,6 +28,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExecutionMode {
     Preview,
+    Guide,
     Background,
     Drive,
 }
@@ -36,6 +37,7 @@ impl ExecutionMode {
     fn as_str(self) -> &'static str {
         match self {
             Self::Preview => "preview",
+            Self::Guide => "guide",
             Self::Background => "background",
             Self::Drive => "drive",
         }
@@ -44,16 +46,22 @@ impl ExecutionMode {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "preview" => Ok(Self::Preview),
+            "guide" => Ok(Self::Guide),
             "background" => Ok(Self::Background),
             "drive" => Ok(Self::Drive),
             other => Err(format!(
-                "Modo de execução inválido: `{other}` (use preview, background ou drive)."
+                "Modo de execução inválido: `{other}` (use preview, guide, background ou drive)."
             )),
         }
     }
 
+    /// Preview and Guide never execute desktop actions.
     fn is_preview(self) -> bool {
         matches!(self, Self::Preview)
+    }
+
+    fn can_execute(self) -> bool {
+        matches!(self, Self::Background | Self::Drive)
     }
 }
 
@@ -93,7 +101,8 @@ struct ExecutionState {
     /// Serializes mode changes against execution phase acquisition and its
     /// mode/gate snapshot.
     mode_lock: Mutex<()>,
-    last_uia_snapshot: Mutex<Option<AccessibilitySnapshot>>,
+    last_uia_snapshot: Mutex<Option<(ExternalTarget, AccessibilitySnapshot)>>,
+    last_overlay_payload: Mutex<Option<OverlayPayload>>,
 }
 
 #[derive(Clone)]
@@ -454,7 +463,7 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
         .execution_mode
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let preview_only = execution_mode.is_preview();
+    let preview_only = !execution_mode.can_execute();
 
     AppInfo {
         name: "MultiDive AI",
@@ -498,7 +507,7 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
                 id: "input",
                 label: "Execução aprovada: Drive SendInput + Background UIA",
                 status: "ready",
-                detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide/overlay ficam para a próxima fase.",
+                detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide destaca o passo num overlay click-through sem executar nada.",
             },
             FeatureView {
                 id: "voice",
@@ -605,7 +614,7 @@ fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<Executi
             .safety
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        gate.set_preview_only(mode.is_preview());
+        gate.set_preview_only(!mode.can_execute());
     }
     let mut current = state
         .execution_mode
@@ -615,23 +624,242 @@ fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<Executi
     Ok(mode)
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct OverlayAnnotation {
+    /// "ring", "click_ripple" or "text".
+    kind: &'static str,
+    point: NormalizedPoint,
+    label: Option<String>,
+    text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayPayload {
+    title: String,
+    sequence: u64,
+    annotations: Vec<OverlayAnnotation>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GuideOutcome {
+    plan_id: u64,
+    sequence: u64,
+    status: &'static str,
+    message: String,
+    target_title: Option<String>,
+    monitor_id: String,
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_width: u32,
+    monitor_height: u32,
+    label: String,
+}
+
+const OVERLAY_MAX_LABEL_CHARS: usize = 96;
+
+fn monitor_contains_point(monitor: &MonitorInfo, x: i64, y: i64) -> bool {
+    if monitor.width == 0 || monitor.height == 0 {
+        return false;
+    }
+    let left = i64::from(monitor.x);
+    let top = i64::from(monitor.y);
+    x >= left
+        && x < left + i64::from(monitor.width)
+        && y >= top
+        && y < top + i64::from(monitor.height)
+}
+
+fn rect_intersection_area(bounds: (i32, i32, i32, i32), monitor: &MonitorInfo) -> i64 {
+    let (left, top, right, bottom) = bounds;
+    let ix1 = i64::from(left).max(i64::from(monitor.x));
+    let iy1 = i64::from(top).max(i64::from(monitor.y));
+    let ix2 = i64::from(right).min(i64::from(monitor.x) + i64::from(monitor.width));
+    let iy2 = i64::from(bottom).min(i64::from(monitor.y) + i64::from(monitor.height));
+    if ix2 <= ix1 || iy2 <= iy1 {
+        0
+    } else {
+        (ix2 - ix1) * (iy2 - iy1)
+    }
+}
+
+/// Pick the monitor containing the target window center, falling back to the
+/// largest intersection, then the primary monitor.
+fn select_monitor_for_target(
+    monitors: &[MonitorInfo],
+    bounds: Option<(i32, i32, i32, i32)>,
+) -> Option<&MonitorInfo> {
+    if let Some(bounds @ (left, top, right, bottom)) = bounds {
+        let cx = i64::from(left) + (i64::from(right) - i64::from(left)) / 2;
+        let cy = i64::from(top) + (i64::from(bottom) - i64::from(top)) / 2;
+        if let Some(monitor) = monitors
+            .iter()
+            .find(|monitor| monitor_contains_point(monitor, cx, cy))
+        {
+            return Some(monitor);
+        }
+        if let Some(monitor) = monitors
+            .iter()
+            .map(|monitor| (monitor, rect_intersection_area(bounds, monitor)))
+            .filter(|(_, area)| *area > 0)
+            .max_by_key(|(_, area)| *area)
+            .map(|(monitor, _)| monitor)
+        {
+            return Some(monitor);
+        }
+    }
+    monitors
+        .iter()
+        .find(|monitor| monitor.primary)
+        .or_else(|| monitors.first())
+}
+
+fn normalized_point_in_monitor(x_px: i64, y_px: i64, monitor: &MonitorInfo) -> NormalizedPoint {
+    let width = i64::from(monitor.width.max(1));
+    let height = i64::from(monitor.height.max(1));
+    let x = ((x_px - i64::from(monitor.x)) * 1000 / width).clamp(0, 1000) as u16;
+    let y = ((y_px - i64::from(monitor.y)) * 1000 / height).clamp(0, 1000) as u16;
+    NormalizedPoint { x, y }
+}
+
+fn guide_label(sequence: u64, action: &Action) -> String {
+    let detail = match action.kind {
+        ActionKind::Click => "Clique".to_string(),
+        ActionKind::DoubleClick => "Duplo clique".to_string(),
+        ActionKind::RightClick => "Clique direito".to_string(),
+        ActionKind::Move => "Mover o mouse".to_string(),
+        ActionKind::Type => format!(
+            "Digite: {}",
+            truncate_chars(action.text.as_deref().unwrap_or(""), 48)
+        ),
+        ActionKind::Key => format!(
+            "Tecla: {}",
+            truncate_chars(action.key.as_deref().unwrap_or(""), 24)
+        ),
+        ActionKind::Hotkey => format!(
+            "Atalho: {}",
+            truncate_chars(action.key.as_deref().unwrap_or(""), 32)
+        ),
+        ActionKind::Scroll => format!("Scroll ({})", action.amount.unwrap_or(-3)),
+        ActionKind::Wait => format!(
+            "Aguardar {} ms",
+            action.amount.unwrap_or(100).clamp(0, 5000)
+        ),
+        ActionKind::Done => "Concluir".to_string(),
+        ActionKind::Ask => "Perguntar".to_string(),
+    };
+    truncate_chars(&format!("#{sequence} {detail}"), OVERLAY_MAX_LABEL_CHARS)
+}
+
+fn guide_annotation(
+    sequence: u64,
+    action: &Action,
+    target_bounds: Option<(i32, i32, i32, i32)>,
+    monitor: &MonitorInfo,
+) -> OverlayAnnotation {
+    let label = guide_label(sequence, action);
+    let has_point = action.point.is_some()
+        || matches!(
+            action.kind,
+            ActionKind::Click
+                | ActionKind::DoubleClick
+                | ActionKind::RightClick
+                | ActionKind::Move
+                | ActionKind::Scroll
+        );
+    let point = match action.point {
+        Some(point) => point,
+        None => {
+            let (cx, cy) = match target_bounds {
+                Some((left, top, right, bottom)) => (
+                    i64::from(left) + (i64::from(right) - i64::from(left)) / 2,
+                    i64::from(top) + (i64::from(bottom) - i64::from(top)) / 2,
+                ),
+                None => (
+                    i64::from(monitor.x) + i64::from(monitor.width) / 2,
+                    i64::from(monitor.y) + i64::from(monitor.height) / 2,
+                ),
+            };
+            normalized_point_in_monitor(cx, cy, monitor)
+        }
+    };
+    if has_point {
+        OverlayAnnotation {
+            kind: match action.kind {
+                ActionKind::RightClick => "click_ripple",
+                _ => "ring",
+            },
+            point,
+            label: Some(label),
+            text: None,
+        }
+    } else {
+        OverlayAnnotation {
+            kind: "text",
+            point,
+            label: None,
+            text: Some(label),
+        }
+    }
+}
+
+fn hide_overlay_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.emit("overlay://clear", ());
+        let _ = window.hide();
+    }
+}
+
+fn clear_overlay_state(state: &AppState, app: &AppHandle) {
+    if let Ok(mut cached) = state.execution.last_overlay_payload.lock() {
+        *cached = None;
+    }
+    hide_overlay_window(app);
+}
+
 #[tauri::command]
-fn set_execution_mode(mode: String, state: State<AppState>) -> Result<String, String> {
+fn set_execution_mode(
+    mode: String,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<String, String> {
     let parsed = ExecutionMode::parse(&mode)?;
     let applied = apply_execution_mode(parsed, &state)?;
+    if applied != ExecutionMode::Guide {
+        clear_overlay_state(&state, &app);
+    }
     Ok(applied.as_str().to_string())
 }
 
 /// Compatibility alias: Preview (true) or Drive (false).
 #[tauri::command]
-fn set_preview_mode(enabled: bool, state: State<AppState>) -> Result<bool, String> {
+fn set_preview_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> Result<bool, String> {
     let mode = if enabled {
         ExecutionMode::Preview
     } else {
         ExecutionMode::Drive
     };
     apply_execution_mode(mode, &state)?;
+    clear_overlay_state(&state, &app);
     Ok(enabled)
+}
+
+#[tauri::command]
+fn hide_overlay(app: AppHandle, state: State<AppState>) -> bool {
+    clear_overlay_state(&state, &app);
+    true
+}
+
+#[tauri::command]
+fn get_overlay_payload(state: State<AppState>) -> Option<OverlayPayload> {
+    state
+        .execution
+        .last_overlay_payload
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
 }
 
 #[derive(Serialize)]
@@ -1362,6 +1590,7 @@ async fn run_dry_run_plan(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *last_plan = None;
     }
+    clear_overlay_state(&state, &app);
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
@@ -1598,42 +1827,48 @@ async fn get_uia_snapshot(
     state: State<'_, AppState>,
 ) -> Result<AccessibilitySnapshot, String> {
     let execution = state.execution.clone();
-    if !refresh.unwrap_or(false) {
-        let target_opt = execution
-            .last_target
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
-        let target_usable = target_opt
-            .as_ref()
-            .is_some_and(|target| target.handle_is_valid());
-        if !target_usable {
-            if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
-                *cache = None;
-            }
-        } else if let Ok(cache) = execution.last_uia_snapshot.lock() {
-            if let Some(cached) = cache.clone() {
-                return Ok(cached);
-            }
-        }
-    }
-    let target = execution
+    let current_target = execution
         .last_target
         .lock()
         .ok()
-        .and_then(|guard| guard.clone())
-        .ok_or_else(|| {
-            "Nenhuma janela externa em foco registrada como alvo. Alt-tabe para a janela alvo, volte ao app e tente novamente."
-                .to_string()
-        })?;
+        .and_then(|guard| guard.clone());
+    if !refresh.unwrap_or(false) {
+        if let Some(current) = &current_target {
+            if current.handle_is_valid() {
+                if let Ok(cache) = execution.last_uia_snapshot.lock() {
+                    if let Some((cached_target, cached)) = cache.clone() {
+                        if current.same_window(&cached_target) {
+                            return Ok(cached);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+            *cache = None;
+        }
+    }
+    let target = current_target.ok_or_else(|| {
+        "Nenhuma janela externa em foco registrada como alvo. Alt-tabe para a janela alvo, volte ao app e tente novamente."
+            .to_string()
+    })?;
+    let target_for_snapshot = target.clone();
     let snapshot_result =
-        tauri::async_runtime::spawn_blocking(move || snapshot_target(&target, 4, 80))
+        tauri::async_runtime::spawn_blocking(move || snapshot_target(&target_for_snapshot, 4, 80))
             .await
             .map_err(|err| format!("Tarefa de acessibilidade falhou: {err}"))?;
     match snapshot_result {
         Ok(snapshot) => {
-            if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
-                *cache = Some(snapshot.clone());
+            let still_current = execution
+                .last_target
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .is_some_and(|current| current.same_window(&target));
+            if still_current {
+                if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+                    *cache = Some((target, snapshot.clone()));
+                }
             }
             Ok(snapshot)
         }
@@ -1647,6 +1882,161 @@ async fn get_uia_snapshot(
             })
         }
     }
+}
+
+fn guide_step_action(
+    plan: &StoredPlan,
+    plan_id: u64,
+    token: &str,
+    sequence: u64,
+) -> Result<Action, String> {
+    if plan.plan_id != plan_id || plan.client_token != token {
+        return Err(
+            "Plano ou token de correlação não corresponde ao último plano concluído. Gere um novo plano."
+                .to_string(),
+        );
+    }
+    let Some(step) = plan.steps.iter().find(|step| step.sequence == sequence) else {
+        return Err(format!("Passo {sequence} não existe no plano atual."));
+    };
+    if step.executed {
+        return Err(format!(
+            "Passo {sequence} já foi executado e não é destacado no Guide."
+        ));
+    }
+    if step.risk == RiskLevel::Blocked || matches!(step.verdict, Verdict::Block { .. }) {
+        return Err(format!(
+            "Passo {sequence} está bloqueado e não pode ser destacado no Guide."
+        ));
+    }
+    if matches!(step.action.kind, ActionKind::Done | ActionKind::Ask) {
+        return Err("Passos `done`/`ask` não têm alvo para destacar no overlay.".to_string());
+    }
+    Ok(step.action.clone())
+}
+
+/// Highlight one step of the last completed plan on the native click-through
+/// overlay in Guide mode. Never injects input or executes the step.
+#[tauri::command]
+fn show_guide_step(
+    plan_id: u64,
+    sequence: u64,
+    client_token: Option<String>,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<GuideOutcome, String> {
+    let execution = state.execution.clone();
+    let _phase_guard = {
+        let _mode_lock = execution
+            .mode_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mode = *state
+            .execution_mode
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if mode != ExecutionMode::Guide {
+            return Err(
+                "Modo Guide não está ativo: ative Guide para destacar passos no overlay."
+                    .to_string(),
+            );
+        }
+        ExecutionPhaseGuard::begin_execution(&execution)?
+    };
+    let Some(token) = client_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    else {
+        return Err("Token de correlação do plano ausente. Gere um novo plano.".to_string());
+    };
+    let action = {
+        let last_plan = execution
+            .last_plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(plan) = last_plan.as_ref() else {
+            return Err(
+                "Nenhum plano concluído disponível para o Guide. Gere um plano primeiro."
+                    .to_string(),
+            );
+        };
+        guide_step_action(plan, plan_id, token, sequence)?
+    };
+    let target = execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let target_bounds = target.as_ref().map(|target| target.bounds());
+    let target_title = target.as_ref().map(|target| target.title().to_string());
+    let monitors = WindowsCapture::new()
+        .list_monitors()
+        .map_err(|err| format!("Falha ao listar monitores para o overlay: {err}"))?;
+    let monitor = select_monitor_for_target(&monitors, target_bounds)
+        .ok_or_else(|| "Nenhum monitor disponível para posicionar o overlay.".to_string())?;
+    let annotation = guide_annotation(sequence, &action, target_bounds, monitor);
+    let label = annotation
+        .label
+        .clone()
+        .or_else(|| annotation.text.clone())
+        .unwrap_or_default();
+    let payload = OverlayPayload {
+        title: target_title
+            .clone()
+            .unwrap_or_else(|| "MultiDive Guide".to_string()),
+        sequence,
+        annotations: vec![annotation],
+    };
+    let overlay = app
+        .get_webview_window("overlay")
+        .ok_or_else(|| "Janela de overlay indisponível no app.".to_string())?;
+    overlay
+        .set_ignore_cursor_events(true)
+        .map_err(|err| format!("Overlay não pôde ficar click-through: {err}"))?;
+    overlay
+        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            monitor.x, monitor.y,
+        )))
+        .map_err(|err| format!("Falha ao posicionar o overlay: {err}"))?;
+    overlay
+        .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            monitor.width.max(1),
+            monitor.height.max(1),
+        )))
+        .map_err(|err| format!("Falha ao redimensionar o overlay: {err}"))?;
+    overlay
+        .set_always_on_top(true)
+        .map_err(|err| format!("Falha ao fixar o overlay no topo: {err}"))?;
+    overlay
+        .show()
+        .map_err(|err| format!("Falha ao mostrar o overlay: {err}"))?;
+    if let Ok(mut cached) = execution.last_overlay_payload.lock() {
+        *cached = Some(payload.clone());
+    }
+    overlay
+        .emit("overlay://annotations", payload)
+        .map_err(|err| format!("Falha ao enviar anotação ao overlay: {err}"))?;
+    let monitor_id = monitor.id.clone();
+    let monitor_x = monitor.x;
+    let monitor_y = monitor.y;
+    let monitor_width = monitor.width;
+    let monitor_height = monitor.height;
+    Ok(GuideOutcome {
+        plan_id,
+        sequence,
+        status: "shown",
+        message: format!(
+            "Passo {sequence} destacado no overlay ({monitor_id}, {monitor_width}×{monitor_height}). Nada foi executado."
+        ),
+        target_title,
+        monitor_id,
+        monitor_x,
+        monitor_y,
+        monitor_width,
+        monitor_height,
+        label,
+    })
 }
 
 /// Execute one explicitly approved step from the last completed dry-run plan
@@ -1677,11 +2067,11 @@ async fn execute_plan_step(
             .execution_mode
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if mode.is_preview() {
-            return Err(
-                "Modo Preview ativo: ative Background ou Drive antes de executar ações."
-                    .to_string(),
-            );
+        if !mode.can_execute() {
+            return Err(match mode {
+                ExecutionMode::Guide => "Modo Guide apenas destaca o passo no overlay: nada é executado. Ative Background ou Drive para executar.".to_string(),
+                _ => "Modo Preview ativo: ative Background ou Drive antes de executar ações.".to_string(),
+            });
         }
         let policy = state
             .safety
@@ -1784,8 +2174,8 @@ async fn execute_plan_step(
                 execute_action_background(&action_worker, &target_worker, &monitor)
             }
             ExecutionMode::Drive => execute_action(&action_worker, &target_worker, &monitor),
-            ExecutionMode::Preview => Err(InputError::InvalidAction(
-                "Modo Preview não executa ações.".to_string(),
+            ExecutionMode::Guide | ExecutionMode::Preview => Err(InputError::InvalidAction(
+                "Este modo não executa ações.".to_string(),
             )),
         };
         (result, phase_guard)
@@ -1820,6 +2210,7 @@ async fn execute_plan_step(
             let mode_label = match mode {
                 ExecutionMode::Background => "em Background (UI Automation)",
                 ExecutionMode::Drive => "em Drive (SendInput)",
+                ExecutionMode::Guide => "em Guide",
                 ExecutionMode::Preview => "em Preview",
             };
             Ok(ExecuteOutcome {
@@ -1848,7 +2239,7 @@ async fn execute_plan_step(
                 format!("Execução interrompida pelo usuário: {reason}")
             }
             InputError::TargetChanged(reason) => {
-                format!("Execução interrompida: a janela alvo perdeu o foco ({reason})")
+                format!("Execução interrompida: a janela alvo mudou (foco, posição ou tamanho) ({reason})")
             }
             InputError::Injection(reason) => format!("Falha ao injetar input: {reason}"),
             InputError::UnsupportedKey(reason) => {
@@ -1908,7 +2299,10 @@ pub fn run() {
             dry_run_intent,
             set_preview_mode,
             set_execution_mode,
+            hide_overlay,
+            get_overlay_payload,
             get_uia_snapshot,
+            show_guide_step,
             check_ocm,
             describe_action_kind,
             list_displays,
@@ -1946,7 +2340,11 @@ mod tests {
             ExecutionMode::Background
         );
         assert_eq!(ExecutionMode::parse("DRIVE").unwrap(), ExecutionMode::Drive);
-        assert!(ExecutionMode::parse("guide").is_err());
+        assert_eq!(
+            ExecutionMode::parse(" Guide ").unwrap(),
+            ExecutionMode::Guide
+        );
+        assert!(ExecutionMode::parse("bogus").is_err());
         let state = AppState::default();
         let running = ExecutionPhaseGuard::begin_execution(&state.execution).unwrap();
         assert!(apply_execution_mode(ExecutionMode::Drive, &state).is_err());
@@ -1960,11 +2358,156 @@ mod tests {
             *state.execution_mode.lock().unwrap(),
             ExecutionMode::Background
         );
+        assert_eq!(
+            apply_execution_mode(ExecutionMode::Guide, &state).unwrap(),
+            ExecutionMode::Guide
+        );
+        assert!(
+            state.safety.lock().unwrap().config().preview_only,
+            "Guide must hold actions like Preview"
+        );
+        assert!(!ExecutionMode::Guide.can_execute());
+        assert!(!ExecutionMode::Preview.can_execute());
+        assert!(ExecutionMode::Background.can_execute());
+        assert!(ExecutionMode::Drive.can_execute());
         apply_execution_mode(ExecutionMode::Preview, &state).unwrap();
         assert!(state.safety.lock().unwrap().config().preview_only);
         assert_eq!(
             *state.execution_mode.lock().unwrap(),
             ExecutionMode::Preview
+        );
+    }
+
+    fn test_monitor(
+        id: &str,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        primary: bool,
+    ) -> MonitorInfo {
+        MonitorInfo {
+            id: id.to_string(),
+            name: None,
+            x,
+            y,
+            width,
+            height,
+            scale_factor: 1.0,
+            primary,
+        }
+    }
+
+    #[test]
+    fn guide_step_requires_matching_plan_token_and_eligible_step() {
+        let mut plan = stored_plan(vec![
+            stored_step(1, click_action(), RiskLevel::Safe),
+            stored_step(2, Action::done("ok"), RiskLevel::Safe),
+            stored_step(3, Action::type_text("rm -rf /"), RiskLevel::Blocked),
+            stored_step(4, click_action(), RiskLevel::Safe),
+        ]);
+        plan.steps[1].verdict = Verdict::Allow;
+        plan.steps[2].verdict = Verdict::Block {
+            reason: "blocked".to_string(),
+        };
+        plan.steps[3].executed = true;
+
+        assert_eq!(
+            guide_step_action(&plan, 7, "token-abc", 1).unwrap(),
+            click_action()
+        );
+        assert!(guide_step_action(&plan, 8, "token-abc", 1)
+            .unwrap_err()
+            .contains("token"));
+        assert!(guide_step_action(&plan, 7, "wrong", 1)
+            .unwrap_err()
+            .contains("token"));
+        assert!(guide_step_action(&plan, 7, "token-abc", 99)
+            .unwrap_err()
+            .contains("não existe"));
+        assert!(guide_step_action(&plan, 7, "token-abc", 2)
+            .unwrap_err()
+            .contains("done"));
+        assert!(guide_step_action(&plan, 7, "token-abc", 3)
+            .unwrap_err()
+            .contains("bloqueado"));
+        assert!(guide_step_action(&plan, 7, "token-abc", 4)
+            .unwrap_err()
+            .contains("já foi executado"));
+    }
+
+    #[test]
+    fn guide_selects_monitor_by_target_center_then_overlap_then_primary() {
+        let monitors = vec![
+            test_monitor("left", -1920, 0, 1920, 1080, false),
+            test_monitor("primary", 0, 0, 1920, 1080, true),
+        ];
+        assert_eq!(
+            select_monitor_for_target(&monitors, Some((-1500, 100, -300, 700)))
+                .map(|m| m.id.as_str()),
+            Some("left")
+        );
+        assert_eq!(
+            select_monitor_for_target(&monitors, Some((100, 100, 900, 700))).map(|m| m.id.as_str()),
+            Some("primary")
+        );
+        // Center outside every monitor vertically: fall back to the largest
+        // intersection (the left monitor covers 200x80 px vs 100x80 px).
+        assert_eq!(
+            select_monitor_for_target(&monitors, Some((-200, 1000, 100, 1200)))
+                .map(|m| m.id.as_str()),
+            Some("left")
+        );
+        assert_eq!(
+            select_monitor_for_target(&monitors, Some((5000, 5000, 5100, 5100)))
+                .map(|m| m.id.as_str()),
+            Some("primary")
+        );
+        assert_eq!(
+            select_monitor_for_target(&monitors, None).map(|m| m.id.as_str()),
+            Some("primary")
+        );
+        assert!(select_monitor_for_target(&[], None).is_none());
+    }
+
+    #[test]
+    fn guide_normalizes_window_center_into_monitor_coordinates() {
+        let monitors = vec![
+            test_monitor("left", -1920, 0, 1920, 1080, false),
+            test_monitor("primary", 0, 0, 1920, 1080, true),
+        ];
+        let monitor = select_monitor_for_target(&monitors, Some((100, 100, 900, 700))).unwrap();
+        let center = guide_annotation(
+            3,
+            &Action::type_text("ola"),
+            Some((100, 100, 900, 700)),
+            monitor,
+        );
+        assert_eq!(center.kind, "text");
+        assert_eq!(center.point, NormalizedPoint { x: 260, y: 370 });
+        assert!(center.label.is_none());
+        assert_eq!(center.text.as_deref(), Some("#3 Digite: ola"));
+
+        let left_monitor =
+            select_monitor_for_target(&monitors, Some((-1000, 100, -200, 700))).unwrap();
+        let ring = guide_annotation(
+            4,
+            &Action::click(NormalizedPoint::new(500, 500).unwrap()),
+            Some((-1000, 100, -200, 700)),
+            left_monitor,
+        );
+        assert_eq!(ring.kind, "ring");
+        assert_eq!(ring.point, NormalizedPoint { x: 500, y: 500 });
+        assert_eq!(ring.label.as_deref(), Some("#4 Clique"));
+
+        let long_label = guide_label(5, &Action::type_text("x".repeat(200)));
+        assert!(long_label.chars().count() <= OVERLAY_MAX_LABEL_CHARS);
+        assert!(long_label.starts_with("#5 Digite: "));
+        assert!(long_label.chars().count() > 48);
+        // Off-monitor pixels clamp into 0..=1000.
+        assert_eq!(
+            normalized_point_in_monitor(-5000, 9000, monitor),
+            NormalizedPoint { x: 0, y: 1000 }
         );
     }
 

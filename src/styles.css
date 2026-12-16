@@ -1250,6 +1250,26 @@ textarea::placeholder {
   box-shadow: 0 0 0 4px rgba(92, 157, 255, 0.12);
 }
 
+.plan-exec-bar.guide {
+  border-color: rgba(88, 245, 212, 0.26);
+  background: rgba(88, 245, 212, 0.055);
+  color: #d9fff7;
+}
+
+.plan-exec-bar.guide::before {
+  background: var(--mint);
+  box-shadow: 0 0 0 4px rgba(88, 245, 212, 0.12);
+}
+
+.plan-overlay-hide[hidden] {
+  display: none;
+}
+
+.plan-overlay-hide {
+  border-color: rgba(88, 245, 212, 0.24);
+  color: #d9fff7;
+}
+
 .plan-exec-btn {
   display: inline-flex;
   align-items: center;
@@ -1297,6 +1317,12 @@ textarea::placeholder {
 .plan-step.executed {
   border-color: rgba(99, 230, 168, 0.22);
   opacity: 0.82;
+}
+
+.plan-step.guided {
+  border-color: rgba(88, 245, 212, 0.42);
+  background: linear-gradient(120deg, rgba(88, 245, 212, 0.08), rgba(255, 255, 255, 0.025));
+  box-shadow: 0 0 0 1px rgba(88, 245, 212, 0.12);
 }
 
 .plan-result {

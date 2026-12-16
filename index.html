@@ -101,7 +101,7 @@
             </div>
             <div class="mode-switch" role="group" aria-label="Modo de execução">
               <button class="mode-btn active" data-mode="preview" type="button">Preview</button>
-              <button class="mode-btn" data-mode="guide" type="button" disabled title="Guide com overlay nativo entra na próxima fase">Guide</button>
+              <button class="mode-btn" data-mode="guide" type="button" title="Guide: destaca o passo no overlay, sem executar nada">Guide</button>
               <button class="mode-btn" data-mode="background" type="button" title="Background: UI Automation (clique/scroll) sem mover o mouse">Background</button>
               <button class="mode-btn" data-mode="drive" type="button" title="Modo Drive: execução real somente com aprovação explícita por passo">Drive</button>
             </div>
@@ -174,7 +174,7 @@
               <div>
                 <span class="eyebrow">Fase 1 · raciocínio em nuvem</span>
                 <h2>Plano dry-run com DeepSeek</h2>
-                <p>Envia o frame + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate. Planejar nunca executa: em <strong>Background</strong>, passos aprovados usam UI Automation sem mover o mouse; em <strong>Drive</strong>, input real com confirmação e janela alvo em primeiro plano.</p>
+                <p>Envia o frame + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate. Planejar nunca executa: em <strong>Guide</strong>, o passo é destacado num overlay click-through sem executar; em <strong>Background</strong>, passos aprovados usam UI Automation sem mover o mouse; em <strong>Drive</strong>, input real com confirmação e janela alvo em primeiro plano.</p>
               </div>
             </div>
             <div class="plan-state-wrap">
@@ -190,6 +190,7 @@
               <span>Anexar frame da tela (opt-in)</span>
             </label>
             <span class="plan-hint" id="plan-hint">Usa o pedido escrito no campo acima</span>
+            <button class="ghost-btn plan-overlay-hide" id="overlay-hide-btn" type="button" hidden>Ocultar overlay</button>
             <button class="ghost-btn plan-cancel-btn" id="plan-cancel-btn" type="button" disabled>Cancelar</button>
           </div>
 
@@ -200,7 +201,7 @@
             </div>
             <div>
               <strong>Nenhum plano gerado ainda</strong>
-              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória. Para executar passos aprovados, ative <strong>Background</strong> (UI Automation) ou <strong>Drive</strong> (input real) e aprove cada um.</span>
+              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória. Para destacar um passo sem executar, ative <strong>Guide</strong>; para executar passos aprovados, ative <strong>Background</strong> (UI Automation) ou <strong>Drive</strong> (input real) e aprove cada um.</span>
             </div>
           </div>
 

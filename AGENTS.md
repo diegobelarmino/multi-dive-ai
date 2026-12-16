@@ -49,9 +49,10 @@ code comments, commit messages, and technical docs are in English unless noted.
   real API.
 - **Approved execution (`mda-win/src/input.rs`, `uia.rs` + Tauri):** `run_dry_run_plan`
   itself never injects input; execution is the separate `execute_plan_step` command and
-  only works outside Preview (`ExecutionMode::{Preview,Background,Drive}`;
+  only works in executable modes (`ExecutionMode::{Preview,Guide,Background,Drive}`;
   `set_execution_mode` validates the string, `set_preview_mode(true/false)` is the
-  Preview/Drive alias). Never weaken these invariants: fresh `SafetyGate` re-evaluation,
+  Preview/Drive alias; Preview and Guide keep `SafetyGate.preview_only=true` and refuse
+  execution). Never weaken these invariants: fresh `SafetyGate` re-evaluation,
   `Blocked`/`Done`/`Ask` never executed, backend-enforced two-step confirmation (single-use
   nonce, 5 s TTL) for sensitive/destructive — `confirmRisk=true` alone must stay rejected,
   target snapshot (handle + PID + window bounds) must match the current external foreground
@@ -60,21 +61,31 @@ code comments, commit messages, and technical docs are in English unless noted.
   `WindowFromPoint` checks, modifier cleanup, and abort on double-Esc (600 ms) or focus
   takeover. **Background** (`uia.rs`) must stay injection-free: no `SendInput`,
   `SetCursorPos` or `SetForegroundWindow`; it revalidates target handle + PID + bounds
-  before pattern calls, rejects Type/Key/Hotkey/Move/Done/Ask before COM, rejects
-  password/disabled/cross-process elements, and only uses Invoke/Toggle/SelectionItem/
-  ExpandCollapse/Scroll patterns plus an interruptible Wait. Snapshots are bounded
-  (depth 1–6, ≤200 nodes, names/ids truncated), never read `ValuePattern.CurrentValue`
-  and never expose password field names/ids; cached snapshots are invalidated when the
-  target or plan changes. A new plan invalidates the old plan; mode changes must be
-  refused during execution and preserve custom sensitive terms. Tests must remain pure (point
-  mapping, key/hotkey parsing, snapshot limits/mapping, invalid target/action rejection
-  before injection/COM, foreground observation never own process); do not add automated
-  tests that inject real SendInput or drive real UIA actions; actual Windows injection is
-  validated manually only.
+  before pattern calls, rejects points outside the target bounds and
+  DoubleClick/Type/Key/Hotkey/Move/Done/Ask before COM, rejects
+  password/disabled/offscreen/cross-process elements (including as scroll candidates),
+  and only uses Invoke/Toggle/SelectionItem/ExpandCollapse/Scroll patterns plus an
+  interruptible Wait; click/right-click ancestor fallback only walks upward while each
+  ancestor passes the same checks.
+  Snapshots are bounded (depth 1–6, ≤200 nodes, names/ids truncated), never read
+  `ValuePattern.CurrentValue` and never expose password field names/ids; cached snapshots
+  are invalidated when the target or plan changes. **Guide** (`show_guide_step`) only
+  highlights a step of the last completed plan on the native overlay using the matching
+  `planId`/`clientToken`, computes the target monitor/annotation without injecting input,
+  keeps `Blocked` steps non-selectable in the UI, and hides the overlay on mode change,
+  new plan or `hide_overlay`; the overlay window must stay click-through
+  (`set_ignore_cursor_events`), non-activating, and carry no frames/persistence. A new
+  plan invalidates the old plan and clears UIA/overlay caches; mode changes must be refused
+  during execution and preserve custom sensitive terms. Tests must remain pure (point
+  mapping, key/hotkey parsing, snapshot limits/mapping, guide monitor selection/annotation
+  mapping, invalid target/action rejection before injection/COM, foreground observation
+  never own process); do not add automated tests that inject real SendInput or drive real
+  UIA actions; actual Windows injection is validated manually only.
 
 ## Layout
 
-- `src/` — Vite + TypeScript frontend (main window and overlay)
+- `src/` — Vite + TypeScript frontend (main window; `overlay.ts`/`overlay.css` render
+  Guide annotations from `overlay://annotations` and `get_overlay_payload`)
 - `src-tauri/` — Tauri 2 application shell, IPC commands, capabilities, icons
 - `crates/mda-core` — shared actions/responses/types and action parser
 - `crates/mda-safety` — risk policy, Windows-oriented deny/confirm rules, confirmation types
