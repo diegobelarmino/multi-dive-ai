@@ -1,13 +1,14 @@
 //! Windows Credential Manager backed implementation of [`SecretStore`].
 //!
-//! Only the DeepSeek API key is stored for now. Values are validated and kept
-//! in the OS credential vault; nothing is written to repository or config
-//! files and values are never logged by this module.
+//! Stores the DeepSeek API key and the voice STT provider API key. Values are
+//! validated and kept in the OS credential vault; nothing is written to
+//! repository or config files and values are never logged by this module.
 
 use mda_platform::{PlatformError, PlatformResult, SecretKind, SecretStore};
 
 const DEEPSEEK_TARGET: &str = "MultiDiveAI/DeepSeekApiKey";
-const DEEPSEEK_USERNAME: &str = "MultiDive AI";
+const STT_TARGET: &str = "MultiDiveAI/SttApiKey";
+const SECRET_USERNAME: &str = "MultiDive AI";
 const MAX_API_KEY_CHARS: usize = 512;
 const MIN_API_KEY_CHARS: usize = 8;
 
@@ -41,11 +42,42 @@ pub fn validate_api_key(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Validate and normalize the voice STT provider API key before it reaches the
+/// OS secret store. Uses the same bounds as the DeepSeek key (trimmed,
+/// 8..=512 chars, no whitespace/control characters); never logged.
+pub fn validate_stt_api_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Informe a chave da API de voz (STT).".to_string());
+    }
+    let len = trimmed.chars().count();
+    if len < MIN_API_KEY_CHARS {
+        return Err(format!(
+            "Chave de voz (STT) muito curta (mínimo {MIN_API_KEY_CHARS} caracteres)."
+        ));
+    }
+    if len > MAX_API_KEY_CHARS {
+        return Err(format!(
+            "Chave de voz (STT) muito longa (máximo {MAX_API_KEY_CHARS} caracteres)."
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(
+            "A chave de voz (STT) não pode conter espaços ou caracteres de controle.".to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
 fn target_name(kind: SecretKind) -> PlatformResult<&'static str> {
     match kind {
         SecretKind::DeepSeekApiKey => Ok(DEEPSEEK_TARGET),
+        SecretKind::SttApiKey => Ok(STT_TARGET),
         SecretKind::Other => Err(PlatformError::Unsupported(
-            "only the DeepSeek API key is stored by WindowsSecretStore".to_string(),
+            "only the DeepSeek and voice STT API keys are stored by WindowsSecretStore".to_string(),
         )),
     }
 }
@@ -102,7 +134,7 @@ mod imp {
             bytes
         };
         let value = String::from_utf8(stored).map_err(|_| {
-            PlatformError::Secret("stored DeepSeek key is not valid UTF-8".to_string())
+            PlatformError::Secret(format!("stored secret for {target} is not valid UTF-8"))
         })?;
         if value.trim().is_empty() {
             Ok(None)
@@ -113,9 +145,13 @@ mod imp {
 
     pub(super) fn set_secret(kind: SecretKind, value: &str) -> PlatformResult<()> {
         let target = target_name(kind)?;
-        let normalized = validate_api_key(value).map_err(PlatformError::Secret)?;
+        let normalized = match kind {
+            SecretKind::SttApiKey => validate_stt_api_key(value),
+            _ => validate_api_key(value),
+        }
+        .map_err(PlatformError::Secret)?;
         let mut target_w = wide(target);
-        let mut user_w = wide(DEEPSEEK_USERNAME);
+        let mut user_w = wide(SECRET_USERNAME);
         let mut blob = normalized.into_bytes();
         let credential = CREDENTIALW {
             Flags: Default::default(),
@@ -131,10 +167,11 @@ mod imp {
             TargetAlias: windows::core::PWSTR::null(),
             UserName: windows::core::PWSTR(user_w.as_mut_ptr()),
         };
-        unsafe { CredWriteW(&credential, 0) }
-            .map_err(|err| PlatformError::Secret(format!("CredWriteW({target}) failed: {err}")))?;
-        // Best-effort zeroization of the temporary copy.
+        let result = unsafe { CredWriteW(&credential, 0) };
+        // Best-effort zeroization of the temporary copy on success and error.
         blob.fill(0);
+        result
+            .map_err(|err| PlatformError::Secret(format!("CredWriteW({target}) failed: {err}")))?;
         Ok(())
     }
 
@@ -241,5 +278,41 @@ mod tests {
             store.get(SecretKind::Other),
             Err(PlatformError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn stt_kind_maps_to_its_own_credential_target() {
+        assert_eq!(
+            target_name(SecretKind::SttApiKey).unwrap(),
+            "MultiDiveAI/SttApiKey"
+        );
+        assert!(matches!(
+            target_name(SecretKind::Other),
+            Err(PlatformError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn validates_stt_api_keys_and_mentions_voice_in_errors() {
+        assert_eq!(
+            validate_stt_api_key("  el-key-12345678  ").unwrap(),
+            "el-key-12345678"
+        );
+        for bad in [
+            "",
+            "   ",
+            "short",
+            "el-key has space",
+            "el-key\nnewline",
+            "el-\u{0007}bell",
+        ] {
+            let err = validate_stt_api_key(bad).expect_err("expected rejection");
+            assert!(
+                err.contains("voz") || err.contains("STT"),
+                "message should mention voice/STT: {err}"
+            );
+        }
+        let long = format!("el-{}", "a".repeat(MAX_API_KEY_CHARS));
+        assert!(validate_stt_api_key(&long).is_err());
     }
 }

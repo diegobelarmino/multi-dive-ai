@@ -242,6 +242,7 @@ pub enum Annotation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SecretKind {
     DeepSeekApiKey,
+    SttApiKey,
     Other,
 }
 

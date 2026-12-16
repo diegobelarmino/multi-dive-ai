@@ -11,10 +11,12 @@ use thiserror::Error;
 pub mod client;
 pub mod client_async;
 pub mod sse;
+pub mod stt;
 
 pub use client::{DeepSeekClient, StreamAction};
 pub use client_async::DeepSeekAsyncClient;
 pub use sse::{parse_stream_chunk, SseDecoder, SseEvent, StreamChunk, StreamDelta};
+pub use stt::{SttConfig, SttKeySource, SttProvider};
 
 pub const DEFAULT_DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
@@ -27,6 +29,8 @@ pub enum ProviderError {
     InvalidBaseUrl(String),
     #[error("missing API key (set DEEPSEEK_API_KEY or store it in the OS credential manager)")]
     MissingApiKey,
+    #[error("missing STT API key (set STT_API_KEY, OPENAI_API_KEY/ELEVENLABS_API_KEY or store it in the OS credential manager)")]
+    MissingSttApiKey,
     #[error("API error: {0}")]
     Api(String),
     #[error("invalid streaming JSON: {0}")]
@@ -129,7 +133,7 @@ impl DeepSeekConfig {
 
 /// Remote providers must use HTTPS. Plain HTTP is accepted only for loopback
 /// gateways used in local development and tests.
-fn is_allowed_base_url(base: &str) -> bool {
+pub(crate) fn is_allowed_base_url(base: &str) -> bool {
     if let Some(rest) = base.strip_prefix("https://") {
         return !rest.trim_matches('/').is_empty();
     }
@@ -176,7 +180,7 @@ fn is_allowed_base_url(base: &str) -> bool {
     }
 }
 
-fn env_override(name: &str) -> Option<String> {
+pub(crate) fn env_override(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|value| value.trim().to_string())

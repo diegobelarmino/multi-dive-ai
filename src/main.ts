@@ -1,6 +1,36 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+/* ---------- Tema (claro é o padrão; escuro via botão) ---------- */
+
+type ThemeName = "light" | "dark";
+
+const THEME_STORAGE_KEY = "multidive.theme";
+
+function readStoredTheme(): ThemeName {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === "dark" ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+
+function persistTheme(theme: ThemeName): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Armazenamento indisponível: mantém o tema apenas em memória.
+  }
+}
+
+function applyTheme(theme: ThemeName): void {
+  const root = document.documentElement;
+  root.dataset.theme = theme;
+  root.style.colorScheme = theme;
+}
+
+applyTheme(readStoredTheme());
+
 interface FeatureView {
   id: string;
   label: string;
@@ -29,6 +59,37 @@ interface SecretStatus {
   apiKeyPresent: boolean;
   apiKeySource: string;
   detail: string;
+}
+
+type VoiceUiState = "idle" | "listening" | "processing" | "error";
+
+interface VoiceStatus {
+  status: VoiceUiState | (string & {});
+  detail: string;
+  sttConfigured: boolean;
+  sttProvider: string;
+  sttSource: string;
+  capturing: boolean;
+  lastTranscript: string | null;
+  maxDurationMs: number;
+  error: string | null;
+}
+
+interface VoiceStatePayload {
+  status: VoiceUiState | (string & {});
+  detail: string;
+  error: string | null;
+}
+
+interface VoiceLevelPayload {
+  level: number;
+  capturedMs: number;
+}
+
+interface VoiceTranscriptPayload {
+  text: string;
+  isFinal: boolean;
+  error: string | null;
 }
 
 interface PrivacyStatus {
@@ -273,6 +334,20 @@ const secretKeyInput = byId<HTMLInputElement>("secret-key-input");
 const secretSaveBtn = byId<HTMLButtonElement>("secret-save-btn");
 const secretClearBtn = byId<HTMLButtonElement>("secret-clear-btn");
 const secretOutput = byId<HTMLPreElement>("secret-output");
+const voiceBtn = byId<HTMLButtonElement>("voice-btn");
+const voicePanel = byId<HTMLDivElement>("voice-panel");
+const voiceStatusText = byId<HTMLSpanElement>("voice-status-text");
+const voiceLevel = byId<HTMLSpanElement>("voice-level");
+const voiceLevelFill = byId<HTMLSpanElement>("voice-level-fill");
+const voiceTimer = byId<HTMLSpanElement>("voice-timer");
+const voiceStopBtn = byId<HTMLButtonElement>("voice-stop-btn");
+const voiceTranscript = byId<HTMLSpanElement>("voice-transcript");
+const sttProviderLabel = byId<HTMLSpanElement>("stt-provider-label");
+const sttKeyState = byId<HTMLSpanElement>("stt-key-state");
+const sttKeyInput = byId<HTMLInputElement>("stt-key-input");
+const sttSaveBtn = byId<HTMLButtonElement>("stt-save-btn");
+const sttClearBtn = byId<HTMLButtonElement>("stt-clear-btn");
+const sttOutput = byId<HTMLPreElement>("stt-output");
 const privacyTag = byId<HTMLSpanElement>("privacy-tag");
 const privacyToggle = byId<HTMLButtonElement>("privacy-toggle");
 const privacyNote = byId<HTMLParagraphElement>("privacy-note");
@@ -309,7 +384,6 @@ const ocmAutomationOutput = byId<HTMLPreElement>("ocm-automation-output");
 const ocmProjectDir = byId<HTMLInputElement>("ocm-project-dir");
 const ocmProjectLaunchBtn = byId<HTMLButtonElement>("ocm-project-launch-btn");
 const ocmLaunchOutput = byId<HTMLPreElement>("ocm-launch-output");
-const featureGrid = byId<HTMLDivElement>("feature-grid");
 const toast = byId<HTMLDivElement>("toast");
 const captureBtn = byId<HTMLButtonElement>("capture-btn");
 const captureImage = byId<HTMLImageElement>("capture-image");
@@ -376,6 +450,14 @@ let ocmProfileApprovalToken: string | null = null;
 let ocmProfileArmTimer: number | undefined;
 let ocmProfileArmGeneration = 0;
 let ocmLaunchBusy = false;
+let voiceStatus: VoiceStatus = mockVoiceStatus();
+let voiceLocalError: string | null = null;
+let voiceLiveTranscript = "";
+let voiceCapturedMs = 0;
+let voiceBusy = false;
+let voiceEventsReady = false;
+let voiceStatusGeneration = 0;
+let sttBusy = false;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -617,6 +699,7 @@ function renderPrivacyState(): void {
     privacyExcluded.appendChild(chip);
   }
   refreshExecUi();
+  renderVoiceStatus();
 }
 
 function privacyOutputMessage(message: string, isError: boolean): void {
@@ -725,8 +808,10 @@ async function togglePrivateMode(): Promise<void> {
         .querySelectorAll(".plan-step.guided")
         .forEach((item) => item.classList.remove("guided"));
       void restorePerception();
+      resetVoiceUiForPrivateMode();
     }
     renderPrivacyState();
+    void loadVoiceStatus();
     showToast(
       status.privateMode
         ? "Modo privado ativado: plano, captura, UIA, overlay e execução bloqueados; percepção parada e alvo limpo."
@@ -897,7 +982,6 @@ function renderAppInfo(info: AppInfo): void {
   byId("info-model").textContent = info.model;
   byId("info-screen-model").textContent = info.screenModel;
   byId("info-base-url").textContent = info.baseUrl;
-  byId("engine-pill").textContent = info.engine;
   byId("platform-label").textContent =
     info.platform === "windows" ? "Windows first" : info.platform;
   const hotkeyLabel = byId<HTMLSpanElement>("hotkey-label");
@@ -913,19 +997,6 @@ function renderAppInfo(info: AppInfo): void {
   renderSecretState();
 
   applyExecutionMode(normalizeExecutionMode(info.executionMode, info.previewOnly));
-
-  featureGrid.innerHTML = info.features
-    .map(
-      (feature) => `
-        <div class="feature" data-status="${escapeHtml(feature.status)}">
-          <span class="feature-dot" aria-hidden="true"></span>
-          <div>
-            <strong>${escapeHtml(feature.label)}</strong>
-            <p>${escapeHtml(feature.detail)}</p>
-          </div>
-        </div>`,
-    )
-    .join("");
 }
 
 function escapeHtml(value: string): string {
@@ -1134,6 +1205,476 @@ async function checkOcm(): Promise<void> {
     ocmDetail.textContent = `Falha ao chamar o CLI ocm: ${String(error)}`;
   } finally {
     ocmCheckBtn.disabled = false;
+  }
+}
+
+/* ---------- Voz (WASAPI + STT) ---------- */
+
+function mockVoiceStatus(): VoiceStatus {
+  return {
+    status: "idle",
+    detail: "Voz disponível apenas no app desktop.",
+    sttConfigured: false,
+    sttProvider: "openai",
+    sttSource: "missing",
+    capturing: false,
+    lastTranscript: null,
+    maxDurationMs: 30000,
+    error: null,
+  };
+}
+
+function normalizeVoiceState(raw: string | undefined): VoiceUiState {
+  if (raw === "listening" || raw === "processing" || raw === "error" || raw === "idle") {
+    return raw;
+  }
+  return "idle";
+}
+
+function formatVoiceClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function formatSttProvider(provider: string): string {
+  const trimmed = provider.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "openai") return "OpenAI";
+  if (lower === "elevenlabs") return "ElevenLabs";
+  return trimmed || "não definido";
+}
+
+function voiceMaxDurationMs(): number {
+  return voiceStatus.maxDurationMs > 0 ? voiceStatus.maxDurationMs : 30000;
+}
+
+function refreshSttButtons(): void {
+  const source = voiceStatus.sttSource;
+  sttSaveBtn.disabled = sttBusy;
+  sttKeyInput.disabled = sttBusy;
+  sttClearBtn.disabled = sttBusy || source !== "store";
+  sttClearBtn.title =
+    source === "env"
+      ? "STT_API_KEY no ambiente tem prioridade; remova-a do ambiente para usar só o cofre."
+      : source === "store"
+        ? "Remover a chave STT do cofre do Windows"
+        : "";
+}
+
+function resetVoiceLevelUi(): void {
+  voiceCapturedMs = 0;
+  voiceLevelFill.style.transform = "scaleX(0)";
+  voiceLevel.setAttribute("aria-valuenow", "0");
+  voiceTimer.textContent = `${formatVoiceClock(0)} / ${formatVoiceClock(voiceMaxDurationMs())}`;
+}
+
+function resetVoiceUiForPrivateMode(): void {
+  // Invalidate any in-flight get_voice_status response from before privacy mode.
+  voiceStatusGeneration += 1;
+  voiceStatus = {
+    ...voiceStatus,
+    status: "idle",
+    detail: "",
+    capturing: false,
+    lastTranscript: null,
+    error: null,
+  };
+  voiceLocalError = null;
+  voiceLiveTranscript = "";
+  voiceCapturedMs = 0;
+  voiceTranscript.hidden = true;
+  voiceTranscript.textContent = "";
+  resetVoiceLevelUi();
+  renderVoiceStatus();
+}
+
+function renderVoiceStatus(): void {
+  const privateBlocked = privacyState.privateMode;
+  const state: VoiceUiState = privateBlocked
+    ? "idle"
+    : voiceLocalError
+      ? "error"
+      : normalizeVoiceState(voiceStatus.status);
+  const capturing = state === "listening" || state === "processing";
+  // While capturing, never fall back to a stale status.lastTranscript; show only the live buffer.
+  const transcript = privateBlocked
+    ? ""
+    : capturing
+      ? voiceLiveTranscript.trim()
+      : (voiceStatus.lastTranscript ?? "").trim() || voiceLiveTranscript.trim();
+  const detail = (voiceStatus.detail ?? "").trim();
+  const errorText =
+    state === "error"
+      ? voiceLocalError || voiceStatus.error || detail || "Erro na captura de voz"
+      : "";
+
+  voiceBtn.dataset.voiceState = state;
+  voicePanel.dataset.voiceState = state;
+  const listening = state === "listening";
+  const processing = state === "processing";
+  voiceBtn.setAttribute("aria-pressed", String(listening));
+  const baseAriaLabel = listening
+    ? "Parar captura e transcrever"
+    : processing
+      ? "Transcrevendo..."
+      : "Iniciar captura de voz";
+  const baseTitle = listening
+    ? "Parar captura e transcrever"
+    : processing
+      ? "Transcrevendo áudio..."
+      : "Captura de voz (WASAPI + STT)";
+  const privateLabel = detail
+    ? `Modo privado ativo: captura de voz bloqueada. ${detail}`
+    : "Modo privado ativo: captura de voz bloqueada";
+  voiceBtn.setAttribute("aria-label", privateBlocked ? privateLabel : baseAriaLabel);
+  voiceBtn.title = privateBlocked
+    ? privateLabel
+    : !voiceStatus.sttConfigured
+      ? detail
+        ? `${baseTitle} — STT não configurado: ${detail}`
+        : `${baseTitle} — STT não configurado`
+      : baseTitle;
+  voiceBtn.disabled = privateBlocked || voiceBusy || processing;
+
+  const statusHint =
+    state === "error"
+      ? errorText
+      : state === "listening"
+        ? "Ouvindo…"
+        : state === "processing"
+          ? "Transcrevendo…"
+          : privateBlocked
+            ? detail || "Modo privado ativo: voz bloqueada"
+            : detail || "Voz inativa";
+  voiceStatusText.textContent = statusHint;
+  voiceStatusText.title = state === "error" ? errorText : detail;
+  voicePanel.title = state === "error" ? errorText : detail;
+  voiceStatusText.classList.toggle("error", state === "error");
+
+  const showPanel =
+    !privateBlocked &&
+    (listening || processing || state === "error" || transcript.length > 0);
+  voicePanel.hidden = !showPanel;
+
+  voiceStopBtn.hidden = !(listening || processing);
+  voiceStopBtn.disabled = processing || voiceBusy;
+  voiceStopBtn.title = processing ? "Aguarde a transcrição" : "Parar captura e transcrever";
+
+  voiceTranscript.hidden = transcript.length === 0;
+  voiceTranscript.textContent = transcript;
+
+  if (privateBlocked || state === "idle" || state === "error") {
+    resetVoiceLevelUi();
+  } else {
+    voiceTimer.textContent = `${formatVoiceClock(voiceCapturedMs)} / ${formatVoiceClock(voiceMaxDurationMs())}`;
+  }
+
+  sttProviderLabel.textContent = formatSttProvider(voiceStatus.sttProvider);
+  if (voiceStatus.sttConfigured) {
+    sttKeyState.textContent =
+      voiceStatus.sttSource === "env"
+        ? "Chave STT do ambiente (STT_API_KEY)"
+        : voiceStatus.sttSource === "store"
+          ? "Chave STT configurada (cofre)"
+          : "Chave STT configurada";
+    sttKeyState.className = "key-state ok";
+  } else {
+    sttKeyState.textContent = "Configurar com STT_API_KEY ou salvar abaixo";
+    sttKeyState.className = "key-state warn";
+  }
+  refreshSttButtons();
+}
+
+function applyVoiceStatus(status: VoiceStatus): void {
+  const previous = normalizeVoiceState(voiceStatus.status);
+  const privateBlocked = privacyState.privateMode;
+  const next = privateBlocked ? "idle" : normalizeVoiceState(status.status);
+  const wasCapturing = voiceStatus.capturing;
+  const startingCapture =
+    !privateBlocked && next === "listening" && (previous !== "listening" || !wasCapturing);
+  const capturing = next === "listening" || next === "processing";
+  const last = (status.lastTranscript ?? "").trim();
+  voiceStatus = {
+    ...status,
+    status: next,
+    capturing: privateBlocked ? false : status.capturing,
+    error: privateBlocked ? null : status.error,
+    lastTranscript: privateBlocked || capturing ? null : status.lastTranscript,
+  };
+  voiceLocalError = null;
+  if (startingCapture) {
+    voiceLiveTranscript = "";
+    voiceCapturedMs = 0;
+    voiceLevelFill.style.transform = "scaleX(0)";
+    voiceLevel.setAttribute("aria-valuenow", "0");
+  }
+  if (next === "idle" || next === "error") {
+    voiceCapturedMs = 0;
+  }
+  if (!privateBlocked && !capturing && last) {
+    voiceLiveTranscript = last;
+  }
+  if (privateBlocked) {
+    voiceLiveTranscript = "";
+    voiceCapturedMs = 0;
+    voiceTranscript.hidden = true;
+    voiceTranscript.textContent = "";
+  }
+  renderVoiceStatus();
+}
+
+async function loadVoiceStatus(): Promise<void> {
+  if (!isTauri) {
+    applyVoiceStatus(mockVoiceStatus());
+    return;
+  }
+  const generation = ++voiceStatusGeneration;
+  try {
+    const status = await invoke<VoiceStatus>("get_voice_status");
+    if (generation !== voiceStatusGeneration) return;
+    applyVoiceStatus(status);
+  } catch (error) {
+    if (generation !== voiceStatusGeneration) return;
+    const message = `Falha ao ler o estado de voz: ${String(error)}`;
+    voiceLocalError = message;
+    renderVoiceStatus();
+    showToast(message);
+  }
+}
+
+async function toggleVoiceCapture(): Promise<void> {
+  if (!isTauri) {
+    showToast("Captura de voz disponível apenas no app desktop.");
+    return;
+  }
+  if (privacyState.privateMode) {
+    showToast("Modo privado ativo: captura de voz bloqueada.");
+    return;
+  }
+  if (voiceBusy) return;
+  const backendState = normalizeVoiceState(voiceStatus.status);
+  const listening = !voiceLocalError && (backendState === "listening" || voiceStatus.capturing);
+  if (!voiceLocalError && backendState === "processing") return;
+  voiceBusy = true;
+  renderVoiceStatus();
+  try {
+    if (listening) {
+      const status = await invoke<VoiceStatus>("stop_voice_capture");
+      applyVoiceStatus(status);
+    } else {
+      voiceLocalError = null;
+      voiceLiveTranscript = "";
+      voiceCapturedMs = 0;
+      voiceStatus = { ...voiceStatus, lastTranscript: null };
+      voiceTranscript.hidden = true;
+      voiceTranscript.textContent = "";
+      renderVoiceStatus();
+      const status = await invoke<VoiceStatus>("start_voice_capture");
+      applyVoiceStatus(status);
+    }
+  } catch (error) {
+    const message = String(error);
+    voiceLocalError = message;
+    renderVoiceStatus();
+    showToast(message);
+  } finally {
+    voiceBusy = false;
+    renderVoiceStatus();
+  }
+}
+
+async function stopVoiceCapture(): Promise<void> {
+  if (!isTauri) {
+    showToast("Captura de voz disponível apenas no app desktop.");
+    return;
+  }
+  if (voiceBusy) return;
+  const backendState = normalizeVoiceState(voiceStatus.status);
+  if (backendState === "processing") return;
+  if (!voiceLocalError && backendState !== "listening" && !voiceStatus.capturing) return;
+  voiceBusy = true;
+  renderVoiceStatus();
+  try {
+    const status = await invoke<VoiceStatus>("stop_voice_capture");
+    applyVoiceStatus(status);
+  } catch (error) {
+    const message = String(error);
+    voiceLocalError = message;
+    renderVoiceStatus();
+    showToast(message);
+  } finally {
+    voiceBusy = false;
+    renderVoiceStatus();
+  }
+}
+
+function applyVoiceLevel(payload: VoiceLevelPayload): void {
+  if (privacyState.privateMode) return;
+  const level = Number.isFinite(payload.level)
+    ? Math.min(100, Math.max(0, payload.level))
+    : 0;
+  const capturedMs = Number.isFinite(payload.capturedMs)
+    ? Math.max(0, payload.capturedMs)
+    : 0;
+  voiceCapturedMs = capturedMs;
+  voiceLevelFill.style.transform = `scaleX(${level / 100})`;
+  voiceLevel.setAttribute("aria-valuenow", String(Math.round(level)));
+  voiceTimer.textContent = `${formatVoiceClock(capturedMs)} / ${formatVoiceClock(voiceMaxDurationMs())}`;
+}
+
+function handleVoiceStateEvent(payload: VoiceStatePayload): void {
+  if (privacyState.privateMode) return;
+  const next = normalizeVoiceState(payload.status);
+  const wasListening = normalizeVoiceState(voiceStatus.status) === "listening";
+  if (next === "idle" || next === "error") {
+    voiceStatus = {
+      ...voiceStatus,
+      status: next,
+      detail: payload.detail ?? voiceStatus.detail,
+      error: payload.error ?? null,
+      capturing: false,
+    };
+    voiceLocalError = next === "error" ? payload.error ?? payload.detail ?? null : null;
+    if (next === "idle") voiceCapturedMs = 0;
+    renderVoiceStatus();
+    void loadVoiceStatus();
+    return;
+  }
+  voiceLocalError = null;
+  voiceStatus = {
+    ...voiceStatus,
+    status: next,
+    detail: payload.detail ?? voiceStatus.detail,
+    error: null,
+    capturing: next === "listening",
+    lastTranscript: next === "listening" ? null : voiceStatus.lastTranscript,
+  };
+  if (next === "listening" && !wasListening) {
+    voiceLiveTranscript = "";
+    voiceCapturedMs = 0;
+    voiceLevelFill.style.transform = "scaleX(0)";
+    voiceLevel.setAttribute("aria-valuenow", "0");
+  }
+  renderVoiceStatus();
+}
+
+function handleVoiceTranscriptEvent(payload: VoiceTranscriptPayload): void {
+  // Fail closed: never store, display, inject or plan from a transcript while private mode is on.
+  if (privacyState.privateMode) return;
+  const text = (payload.text ?? "").trim();
+  if (payload.error) {
+    voiceLocalError = payload.error;
+    renderVoiceStatus();
+    showToast(`Transcrição de voz falhou: ${payload.error}`);
+    return;
+  }
+  voiceLiveTranscript = text;
+  if (!payload.isFinal) {
+    voiceTranscript.hidden = text.length === 0;
+    voiceTranscript.textContent = text;
+    return;
+  }
+  if (text) {
+    voiceStatus = { ...voiceStatus, lastTranscript: text };
+  }
+  renderVoiceStatus();
+  if (!text) return;
+  promptInput.value = text.slice(0, 2000);
+  updatePromptCount();
+  if (!planRunning && !planExecuting && !privacyState.privateMode) {
+    void runPlan();
+  } else {
+    showToast("Transcrição inserida no campo; plano não iniciado automaticamente agora.");
+  }
+}
+
+async function setupVoiceEvents(): Promise<void> {
+  if (!isTauri || voiceEventsReady) return;
+  voiceEventsReady = true;
+  try {
+    await listen<VoiceStatePayload>("voice://state", (event) => {
+      handleVoiceStateEvent(event.payload);
+    });
+    await listen<VoiceLevelPayload>("voice://level", (event) => {
+      applyVoiceLevel(event.payload);
+    });
+    await listen<VoiceTranscriptPayload>("voice://transcript", (event) => {
+      handleVoiceTranscriptEvent(event.payload);
+    });
+  } catch (error) {
+    voiceEventsReady = false;
+    console.warn("Voice listeners unavailable:", String(error));
+  }
+}
+
+function renderSttOutput(message: string, isError: boolean): void {
+  sttOutput.hidden = false;
+  sttOutput.classList.toggle("error", isError);
+  sttOutput.textContent = message;
+}
+
+async function saveSttKey(): Promise<void> {
+  if (sttBusy) return;
+  const key = sttKeyInput.value.trim();
+  if (!key) {
+    showToast("Informe a chave do provedor STT antes de salvar.");
+    sttKeyInput.focus();
+    return;
+  }
+  if (!isTauri) {
+    showToast("A chave STT só pode ser salva no cofre do Windows dentro do app desktop.");
+    return;
+  }
+  sttBusy = true;
+  refreshSttButtons();
+  try {
+    const status = await invoke<VoiceStatus>("save_stt_api_key", { key });
+    sttKeyInput.value = "";
+    applyVoiceStatus(status);
+    const message =
+      status.sttSource === "env"
+        ? "Chave STT salva no cofre, mas STT_API_KEY no ambiente continua tendo prioridade."
+        : "Chave STT salva no Windows Credential Manager.";
+    renderSttOutput(message, false);
+    showToast(message);
+  } catch (error) {
+    sttKeyInput.value = "";
+    const message = `Falha ao salvar a chave STT: ${String(error)}`;
+    renderSttOutput(message, true);
+    showToast(message);
+  } finally {
+    sttBusy = false;
+    refreshSttButtons();
+  }
+}
+
+async function clearSttKey(): Promise<void> {
+  if (sttBusy) return;
+  if (!isTauri) {
+    showToast("O cofre do Windows só está disponível no app desktop.");
+    return;
+  }
+  if (voiceStatus.sttSource !== "store") return;
+  sttBusy = true;
+  refreshSttButtons();
+  try {
+    const status = await invoke<VoiceStatus>("clear_stt_api_key");
+    applyVoiceStatus(status);
+    const message =
+      status.sttConfigured && status.sttSource === "env"
+        ? "Chave STT removida do cofre; STT_API_KEY no ambiente continua ativa."
+        : "Chave STT removida do cofre do Windows.";
+    renderSttOutput(message, false);
+    showToast(message);
+  } catch (error) {
+    const message = `Falha ao remover a chave STT: ${String(error)}`;
+    renderSttOutput(message, true);
+    showToast(message);
+  } finally {
+    sttBusy = false;
+    refreshSttButtons();
   }
 }
 
@@ -1857,6 +2398,7 @@ async function setupGlobalStopEvents(): Promise<void> {
         planHint.textContent = "Parada global recebida — cancelando plano...";
       }
       void restorePerception();
+      void loadVoiceStatus();
       const detail = [
         payload.cancelledPlan ? "plano cancelado" : "",
         payload.stoppedPerception ? "percepção parada" : "",
@@ -2559,6 +3101,10 @@ async function runPlan(continueCycle = false): Promise<void> {
     showToast("Aguarde a execução da ação aprovada terminar antes de gerar um novo plano.");
     return;
   }
+  if (privacyState.privateMode) {
+    showToast("Modo privado ativo: desative o modo privado para gerar planos.");
+    return;
+  }
   if (!isTauri) {
     showToast("O plano DeepSeek só funciona dentro do app Tauri no Windows.");
     return;
@@ -2747,6 +3293,8 @@ async function bootstrap(): Promise<void> {
   void loadOnboardingStatus();
   void loadMcpStatus();
   void setupGlobalStopEvents();
+  void setupVoiceEvents();
+  void loadVoiceStatus();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
     refreshExecUi();
@@ -2758,6 +3306,16 @@ previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
 secretSaveBtn.addEventListener("click", () => void saveDeepSeekKey());
 secretClearBtn.addEventListener("click", () => void clearDeepSeekKey());
+voiceBtn.addEventListener("click", () => void toggleVoiceCapture());
+voiceStopBtn.addEventListener("click", () => void stopVoiceCapture());
+sttSaveBtn.addEventListener("click", () => void saveSttKey());
+sttClearBtn.addEventListener("click", () => void clearSttKey());
+sttKeyInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void saveSttKey();
+  }
+});
 privacyToggle.addEventListener("click", () => void togglePrivateMode());
 privacyAppAdd.addEventListener("click", () => void addExcludedApp());
 privacyAppInput.addEventListener("keydown", (event) => {
@@ -2879,6 +3437,29 @@ document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
   });
 });
 
+const THEME_TOGGLE_ID = "theme-toggle-btn";
+
+function setupThemeToggle(): void {
+  const toggleBtn = document.getElementById(THEME_TOGGLE_ID) as HTMLButtonElement | null;
+  if (!toggleBtn) return;
+  let theme: ThemeName = readStoredTheme();
+  const syncThemeUi = (): void => {
+    const dark = theme === "dark";
+    toggleBtn.setAttribute("aria-pressed", String(dark));
+    const label = dark ? "Ativar tema claro" : "Ativar tema escuro";
+    toggleBtn.setAttribute("aria-label", label);
+    toggleBtn.title = label;
+  };
+  applyTheme(theme);
+  syncThemeUi();
+  toggleBtn.addEventListener("click", () => {
+    theme = theme === "dark" ? "light" : "dark";
+    applyTheme(theme);
+    persistTheme(theme);
+    syncThemeUi();
+  });
+}
+
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "multidive.sidebarCollapsed";
 
 function readSidebarCollapsed(): boolean {
@@ -2916,6 +3497,7 @@ function setupSidebarCollapse(): void {
   collapseBtn.addEventListener("click", () => applySidebarCollapsed(!collapsed, true));
 }
 
+setupThemeToggle();
 setupSidebarCollapse();
 
 void bootstrap();

@@ -2,7 +2,9 @@
 
 Status: **Phase 0 complete; Phase 1 complete (implementation + deterministic fixtures/latency
 instrumentation); Phase 2 complete (implementation; real hooks and desktop injection still
-need manual Windows validation); Phase 3 (voice) not started; Phase 4 complete; Phase 5
+need manual Windows validation); Phase 3 partial (WASAPI capture + VAD + configurable cloud
+STT implemented; TTS/barge-in/partial transcripts still pending; real microphone capture and
+real STT provider upload need manual Windows validation); Phase 4 complete; Phase 5
 partial (NSIS/MSI bundle and dependency policy checks done; signing, review/approval, budgets and Windows beta
 pending)** - real Windows capture and a persistent change-gated loop are
 validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback, 1280×720 JPEG; release
@@ -14,10 +16,12 @@ overlay without executing anything, and approved steps of the last plan can be e
 in **Background** (UI Automation patterns, no mouse/keyboard injection) or **Drive**
 (SendInput on the foreground target) with per-step approval and backend-enforced
 confirmation. First-run onboarding, observe-only low-level hooks, the local MCP server
-(`mda-mcp`) and OCM automation/preset helpers are implemented. The main window visual
-redesign (collapsible sidebar) and the floating minimized HUD are implemented; automated
-tests remain pure and real desktop/UIA/SendInput/hook behavior and real HUD visibility/
-click-through/transparency/Drive interaction require manual validation.
+(`mda-mcp`) and OCM automation/preset helpers are implemented. The main window now uses a
+light-default theme with optional dark mode, a compact minimalist layout and collapsible
+sidebar, plus the floating minimized HUD; voice capture (WASAPI) and configurable STT
+(OpenAI/ElevenLabs) are implemented behind explicit privacy controls. Automated tests
+remain pure and real desktop/UIA/SendInput/hook behavior, real HUD visibility/click-through/
+transparency/Drive interaction and real WASAPI/STT behavior require manual validation.
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -58,15 +62,17 @@ click-through/transparency/Drive interaction require manual validation.
 - [x] Target preview before execution (`preview_plan_step` shows the approved step on the click-through overlay from any mode, bound to planId/clientToken/target, without executing)
 - [x] App exclusion by process name + private-window mode (blocks plan/capture/perception/UIA/overlay/execution, stops perception, clears target/caches/plan; excluded apps never become targets)
 - [x] Guided first-run onboarding checklist + runtime status (execution mode, DeepSeek key presence/source, global hotkey, hooks status, privacy/exclusions link; completion persisted as `onboardingCompleted` in settings, session-only dismiss; Windows needs no OS capture/accessibility prompt in this build)
-- [x] Main window UI redesign: dark premium palette, 220px sidebar with active nav, responsive two-column content grid (1280×720–1920×1080/DPI), standardized cards/controls, restyled onboarding and updated overlay palette; all 110 original IDs/handlers/IPC preserved plus `prompt-count` (0/2000) and `plan-empty-cta`; compact roadmap feature detail hidden but kept in the DOM
+- [x] Main window UI: light theme default (`data-theme="light"`) with dark premium palette override (`html[data-theme="dark"]`) toggled by `#theme-toggle-btn` and persisted UI-only in `localStorage["multidive.theme"]` (`"dark"` = dark, anything else = light); compact minimalist layout with 220px sidebar and active nav, responsive two-column content grid (1280×720–1920×1080/DPI), compact spacing, hidden verbose prose/notes, height-aware compact media query (`min-width: 1101px` and `max-height: 940px`), standardized cards/controls, restyled onboarding and updated overlay palette; visual QA screenshots light/dark at 1920×1080/1366×768/1280×720 showed no horizontal overflow, collapsed STT details and voice panel hidden at idle (1920×1080/1600×900 fit without scroll, 1366×768 minimal scroll); removed the "O que já está pronto nesta build" (Roteiro) section, sidebar Roteiro link and feature-grid/engine-pill UI while keeping the `get_app_info` `features` API (`voice` now `ready` on Windows, `partial` off-Windows); original IDs/handlers/IPC preserved except intentionally removed elements plus additive `prompt-count` (0/2000), `plan-empty-cta`, theme/sidebar/voice IDs
 - [x] Collapsible sidebar (`#sidebar-collapse-btn`, 68px icon-only `.shell.sidebar-collapsed`, `aria-expanded`/`aria-label`, UI-only `localStorage["multidive.sidebarCollapsed"]`, hidden ≤900px)
 - [x] Floating minimized HUD: new `hud` Tauri window (`hud.html`/`src/hud.ts`/`src/hud.css`, Vite multi-entry; 480×88 transparent, non-focusable, always-on-top, skipTaskbar, hidden on idle, top-right of primary monitor with 24px margin), derived `HudState`/`hud://state` with no second engine or polling, label-checked `get_hud_state`/`hud_stop`/`hud_show_main`, redacted/truncated text without nonces/clientTokens/secrets, executable-only progress, disabled Pause, click-through during `executing`, hidden in private mode and during opt-in plan capture (`WindowRevealGuard` + leaf `hud_window_sync` mutex), `hud` in `default` capability with `core:default` only; pure HUD tests added; real HUD visibility/click-through/transparency/Drive interaction still requires manual Windows validation (non-focusable = mouse-only controls; terminal states stay until next plan/stop/private mode)
 
 ## Phase 3 — Voice & realtime
-- [ ] WASAPI capture + VAD + partial transcripts
+- [x] WASAPI capture (`mda-win/src/audio.rs`: shared-mode default console capture endpoint `eCapture`/`eConsole`, COM init/uninit, float32/PCM16/`WAVE_FORMAT_EXTENSIBLE`, stateful streaming resampler with phase/filter history and 3-tap low-pass to 16 kHz mono `i16`, `rms_level`, `encode_wav_pcm16`, mix-format validation; non-Windows `Unsupported` stub) + pure VAD (threshold 12, min speech 250 ms, silence 1200 ms, no-speech 15 s) + 30 s bounded single-flight capture + real level meter (`voice://level` ~60 ms) — real microphone capture still requires manual validation
+- [x] STT: configurable cloud provider `openai` (default; `https://api.openai.com/v1/audio/transcriptions`, `whisper-1`, `Authorization: Bearer`) or `elevenlabs` (`https://api.elevenlabs.io/v1/speech-to-text`, `scribe_v1`, `xi-api-key`) via `MDA_STT_PROVIDER`, optional `STT_API_URL`/`STT_MODEL`; key precedence `STT_API_KEY` → `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → Windows Credential Manager `MultiDiveAI/SttApiKey`; HTTPS remote/loopback-only HTTP, no redirects, 10 s/30 s timeouts, 4 MiB/512 KiB/4 KiB caps, sanitized errors, 4000-char transcript cap; real provider upload requires manual validation
 - [ ] STT: Windows speech / local optional model + DeepSeek ASR fallback
+- [x] Voice UI and privacy (`#voice-btn`, compact `#voice-panel` with level/timer/stop/transcript, `<details class="stt-config">` inside Model & Provider with password input/save/clear/output; commands `get_voice_status`/`save_stt_api_key`/`clear_stt_api_key`/`start_voice_capture`/`stop_voice_capture` main-window only; events `voice://state`/`voice://level`/`voice://transcript` main-only; audio memory-only and WAV/samples zeroized; private mode/excluded foreground/global stop cancellations, exit detaches in-flight processing worker; final transcript fills prompt and runs the existing dry-run plan only when not private/busy)
+- [ ] Partial transcripts and start acting on partial transcript; continuous conversational voice and interrupt with voice/user input
 - [ ] TTS: local/Windows optional + barge-in/ducking
-- [ ] Start acting on partial transcript; interrupt with voice/user input
 
 ## Phase 4 — opencode-master integration
 - [x] `mda-ocm` allow-list, shell-free execution, redacted output, `secrets reveal` denial
@@ -79,6 +85,7 @@ click-through/transparency/Drive interaction require manual validation.
 - [x] Tauri Windows bundle NSIS/MSI + generated app icons (release build on 2026-12-16: `multidive.exe` + NSIS 3.59 MiB / MSI 5.24 MiB; release smoke opened main window with HUD/overlay hidden at idle)
 - [ ] Authenticode signing + signed updater
 - [x] `cargo deny`/`cargo audit` verified locally on 2026-12-16 (cargo-deny 0.22.3: advisories, bans, licenses and sources ok; cargo-audit 0.23.0: 0 vulnerabilities across 426 crate dependencies) and wired into `.github/workflows/ci.yml`
+- [x] Current workspace verification on 2026-12-16: `cargo test --workspace` 294 passed, 0 failed, 1 ignored (manual real-desktop capture), clippy/fmt clean, `npm run build` emits `dist/index.html`/`dist/hud.html`/`dist/overlay.html`; `npm run tauri build` and real WASAPI/STT validation were not re-run in this pass (pending/manual)
 - [ ] Threat model and secret-handling review (`deny.toml` and `docs/THREAT-MODEL.md` added; final review/approval pending)
 - [ ] Budgets: installer size, idle memory, first-action latency, capture CPU
 - [ ] Beta on Windows 11 + Windows 10

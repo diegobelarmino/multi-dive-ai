@@ -220,7 +220,58 @@ pub(crate) fn sanitize_error_text(input: &str, api_key: Option<&str>) -> String 
     }
     text = redact_bearer(&text);
     text = redact_sk_tokens(&text);
+    text = redact_github_tokens(&text);
     truncate_chars(&text, ERROR_TEXT_LIMIT_CHARS)
+}
+
+fn github_token_prefix_len(rest: &str) -> Option<usize> {
+    if rest.starts_with("github_pat_") {
+        return Some("github_pat_".len());
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'g'
+        && bytes[1] == b'h'
+        && matches!(bytes[2], b'p' | b'o' | b'u' | b's' | b'r')
+        && bytes[3] == b'_'
+    {
+        return Some(4);
+    }
+    None
+}
+
+/// Redact GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`
+/// followed by at least 8 token characters) without echoing any token part.
+fn redact_github_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        if let Some(prefix_len) = github_token_prefix_len(rest) {
+            let boundary = cursor == 0 || {
+                let previous = input[..cursor].chars().next_back().unwrap_or(' ');
+                !(previous.is_ascii_alphanumeric() || previous == '_')
+            };
+            if boundary {
+                let tail = &rest[prefix_len..];
+                let tail_len = tail
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .unwrap_or(tail.len());
+                if tail_len >= 8 {
+                    out.push_str("[redacted]");
+                    cursor += prefix_len + tail_len;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 fn redact_bearer(input: &str) -> String {
@@ -684,5 +735,35 @@ mod tests {
             sanitize_error_text("Authorization: Bearer hidden", None),
             "Authorization: Bearer [redacted]"
         );
+    }
+
+    #[test]
+    fn sanitize_redacts_github_tokens_without_echo() {
+        let tokens: Vec<String> = [
+            ("ghp_", "LeakMarker0123456789abcdef"),
+            ("gho_", "LeakMarker0123456789"),
+            ("ghu_", "LeakMarker0123456789"),
+            ("ghs_", "LeakMarker0123456789"),
+            ("ghr_", "LeakMarker0123456789"),
+            ("github_pat_", "11LeakMarker0123456789_abcdefghij"),
+        ]
+        .into_iter()
+        .map(|(prefix, tail)| format!("{prefix}{tail}"))
+        .collect();
+        for token in &tokens {
+            let input = format!("request failed with credential {token} in header");
+            let out = sanitize_error_text(&input, None);
+            assert!(!out.contains(token.as_str()), "token echoed: {out}");
+            assert!(!out.contains("LeakMarker"), "token part echoed: {out}");
+            assert!(
+                out.contains("[redacted]"),
+                "missing redaction marker: {out}"
+            );
+        }
+        // Short lookalikes and embedded non-boundary text are left unchanged.
+        let short = format!("{}{}", "ghp_", "short");
+        assert_eq!(sanitize_error_text(&short, None), short);
+        let embedded = format!("x{}{}", "ghp_", "LeakMarker0123456789");
+        assert_eq!(sanitize_error_text(&embedded, None), embedded);
     }
 }

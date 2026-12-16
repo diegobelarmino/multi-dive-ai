@@ -82,6 +82,18 @@ architectural, safety, and UX ideas.
     default 90 s), 2 MiB response bytes and 1 MiB SSE buffer; error body capped at 4 KiB
     and 300 chars; sanitized errors (key, `Bearer` and `sk-...` redacted).
   - Tests use a local TCP mock server.
+- **Voice STT** (`stt.rs`): `SttConfig`/`SttProvider` with OpenAI (default:
+  `https://api.openai.com/v1/audio/transcriptions`, model `whisper-1`,
+  `Authorization: Bearer`) and ElevenLabs (`https://api.elevenlabs.io/v1/speech-to-text`,
+  model `scribe_v1`, `xi-api-key`). Provider via `MDA_STT_PROVIDER`, optional overrides
+  `STT_API_URL`/`STT_MODEL`; key precedence `STT_API_KEY` →
+  `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → Windows vault (`MultiDiveAI/SttApiKey`). Key
+  validated (8–512 chars, no whitespace/control), never logged/echoed (`Debug` redacts);
+  URL policy HTTPS remote/loopback-only HTTP, rejects userinfo/query/fragment, redirects
+  disabled, 10 s connect / 30 s total timeout, 4 MiB request / 512 KiB response / 4 KiB
+  error body caps, sanitized errors (including GitHub tokens); multipart and parser are
+  pure, empty transcript rejected and capped at 4000 chars; multipart/WAV buffers zeroized.
+  Tests use local TCP mock servers (no real API calls).
 - Chunk-safe SSE parser; actions are extracted and executed as soon as complete.
 - Ollama/LM Studio are OpenAI-compatible; future model catalog filters
   `input_modalities` containing `"image"`.
@@ -171,7 +183,7 @@ Traits for:
 - `ScreenCapture` (WGC + D3D11/WIC on Windows; ScreenCaptureKit on macOS; PipeWire portal or X11 on Linux)
 - `InputDriver` (SendInput on Windows; CGEvent on macOS; XTest/portals on Linux)
 - `Accessibility` (UIA on Windows; AX on macOS; AT-SPI on Linux)
-- `AudioCapture` / `Transcription` (WASAPI/CoreAudio/PulseAudio via `cpal`)
+- `AudioCapture` / `Transcription` (WASAPI implemented by `WasapiCapture` in `mda-win`; CoreAudio/PulseAudio and local transcription in the future)
 - `Overlay` (transparent Tauri/WebView2 window; future WKWebView/WebKitGTK)
 - `SecretStore` (Credential Manager/DPAPI; Keychain; libsecret)
 - `InputMonitor` (keyboard/mouse hooks for double-Esc and takeover)
@@ -231,10 +243,21 @@ Traits for:
     as scroll candidates). Pure tests cover limits, control-type/pattern mapping,
     smallest-containing-element selection and invalid target/action rejection before COM;
     real Background actions still need manual verification against real apps.
+- `audio.rs`: `WasapiCapture` implements `mda-platform::AudioCapture` with shared-mode
+  WASAPI capture on the default capture endpoint (`eCapture`/`eConsole`), COM init/uninit
+  (`CoInitializeEx`/`CoUninitialize`, tolerating an already-changed mode), float32/PCM16 and
+  `WAVE_FORMAT_EXTENSIBLE` support (`resolve_input_format`), mix-format validation
+  (`resolve_mix_format` checks `nBlockAlign`/`nAvgBytesPerSec` and packet byte length is
+  checked before slicing), downmix to mono and a `StreamingResampler` that preserves
+  fractional phase and filter history across packets (causal 3-tap low-pass
+  `0.25, 0.5, 0.25` when downsampling) to 16 kHz mono `i16`; pure helpers `rms_level`
+  (0–100) and `encode_wav_pcm16` (44-byte RIFF/WAVE). Off Windows it is an `Unsupported`
+  stub. Tests are pure (no real microphone capture).
 - `secret.rs`: `WindowsSecretStore` implements `mda-platform::SecretStore` over Windows
-  Credential Manager (target `MultiDiveAI/DeepSeekApiKey`). `validate_api_key` trims and
-  bounds the key (8–512 chars, no whitespace/control); values are never logged or returned
-  to the frontend.
+  Credential Manager for `MultiDiveAI/DeepSeekApiKey` and `MultiDiveAI/SttApiKey`
+  (`SecretKind::SttApiKey`). `validate_api_key`/`validate_stt_api_key` trim and bound the
+  key (8–512 chars, no whitespace/control); values are never logged or returned to the
+  frontend.
 - `hooks.rs`: installs observe-only `WH_KEYBOARD_LL`/`WH_MOUSE_LL` hooks on a dedicated
   message-loop thread; every path calls `CallNextHookEx` and never suppresses input, skips
   `code < 0` and ignores injected events (including `LLKHF_INJECTED`/`LLKHF_LOWER_IL_INJECTED`/
@@ -359,22 +382,38 @@ Traits for:
    also clears pending confirmations), new plan, target change/closure or stop clear the
    overlay.
 
-### UI, collapsible sidebar and floating HUD
+### UI (light-default theme), collapsible sidebar and floating HUD
 
-1. **Redesigned main window:** dark premium palette (background `#080E1B`, sidebar
-   `#0B1424`, surface `#111C30`, border `#243651`, primary `#0878F9`, cyan `#34D9E8`,
-   success `#16C784`, warning `#F5B942`, danger `#F05D67`, text `#F1F5FC`, muted
-   `#91A1B8`), 220px sidebar with active navigation, two-column content grid responsive
-   from 1280×720 to 1920×1080/DPI, standardized cards/controls, restyled onboarding modal
-   and aligned overlay palette. All 110 original IDs/handlers and IPC commands are
-   preserved; `prompt-count` (0/2000 counter) and `plan-empty-cta` ("Gerar plano agora",
-   wired to the same plan flow with toasts for private mode/running/empty goal) are
-   additive. Feature detail `<p>` stays in the DOM but is hidden by CSS in the compact
-   roadmap strip. `#sidebar-collapse-btn` toggles `.shell.sidebar-collapsed` (68px
-   icon-only sidebar; labels, build-meta and preview pill content hidden), updates
-   `aria-expanded`/`aria-label`, and persists only in
-   `localStorage["multidive.sidebarCollapsed"]` (UI preference, not security state); the
-   button is hidden at ≤900px where the sidebar becomes horizontal.
+1. **Main window with light-default theme and compact layout:** light is the default
+   (`<html data-theme="light">`; `:root` tokens: background `#f4f7fb`, surface `#ffffff`,
+   border `#dce5f0`, text `#0f1b2d`, muted `#5c6e86`), with dark as an override
+   `html[data-theme="dark"]` preserving the dark navy premium palette (background
+   `#080E1B`, sidebar `#0B1424`, surface `#111C30`, border `#243651`, primary `#0878F9`,
+   cyan `#34D9E8`, success `#16C784`, warning `#F5B942`, danger `#F05D67`, text `#F1F5FC`,
+   muted `#91A1B8`). `#theme-toggle-btn` toggles light/dark, updates
+   `aria-pressed`/`aria-label` and persists only `localStorage["multidive.theme"]`
+   (`"dark"` selects dark, anything else = light; UI-only preference). The layout is
+   compact and minimalist: 220px sidebar with active navigation, two-column content grid
+   responsive from 1280×720 to 1920×1080/DPI, standardized cards/controls, compact spacing,
+   hidden verbose prose/notes and a height-aware compact media query
+   (`@media (min-width: 1101px) and (max-height: 940px)`); onboarding and overlay follow
+   the same theme. Visual QA screenshots (light/dark at 1920×1080, 1366×768 and 1280×720)
+   showed no horizontal overflow, collapsed STT details and the voice panel hidden at idle;
+   1920×1080 and 1600×900 fit without scroll and 1366×768 has minimal scroll. The **O que
+   já está pronto nesta build** (Roteiro) section, sidebar Roteiro link and
+   feature-grid/engine-pill UI were removed; `get_app_info` still returns `features` (API
+   unchanged) and the `voice` feature status is `"ready"` on Windows (`"partial"`
+   off-Windows). IPC commands and original IDs/handlers are preserved except the
+   intentionally removed elements; `#prompt-count` (0/2000 counter), `#plan-empty-cta`
+   ("Gerar plano agora", same plan flow) and the theme/sidebar/voice IDs are additive
+   (`#voice-btn`, `#voice-panel`, `#voice-status-text`, `#voice-level`,
+   `#voice-level-fill`, `#voice-timer`, `#voice-stop-btn`, `#voice-transcript`,
+   `<details class="stt-config">` with `#stt-provider-label`/`#stt-key-state`/
+   `#stt-key-input`/`#stt-save-btn`/`#stt-clear-btn`/`#stt-output`).
+   `#sidebar-collapse-btn` toggles `.shell.sidebar-collapsed` (68px icon-only sidebar;
+   labels, build-meta and preview pill content hidden), updates `aria-expanded`/`aria-label`,
+   and persists only in `localStorage["multidive.sidebarCollapsed"]` (UI preference, not
+   security state); the button is hidden at ≤900px where the sidebar becomes horizontal.
 2. **`hud` window:** `hud.html` + `src/hud.ts` + `src/hud.css` (Vite multi-entry,
    producing `dist/hud.html`), configured in `src-tauri/tauri.conf.json` as 480×88,
    transparent, `decorations=false`, always-on-top, `skipTaskbar`, `visible=false` and
@@ -470,6 +509,58 @@ Traits for:
    warning; the full JSON is held only in a JS variable and cleared/hidden on error or when
    the server stops; the token is never logged or stored.
 
+### Voice: WASAPI + STT (Phase 3 partial)
+
+1. **Audio capture:** `crates/mda-win/src/audio.rs` (`WasapiCapture`, shared-mode WASAPI
+   capture on the default `eCapture`/`eConsole` endpoint, 16 kHz mono PCM16, streaming
+   resampler with preserved phase/filter history, `rms_level`, `encode_wav_pcm16`) feeds a
+   single-flight `mda-voice-capture` thread bounded to 30 s. The pure `VoiceVad` uses level
+   threshold 12, minimum speech 250 ms, trailing silence 1200 ms and no-speech timeout
+   15 s; the worker emits `voice://level` (~60 ms) with `{ level, capturedMs }`. Audio stays
+   in memory only; samples and WAV are zeroized after use and nothing is persisted. Off
+   Windows `WasapiCapture` returns `Unsupported`.
+2. **Configuration and STT:** `resolve_voice_stt_config` uses `SttConfig`
+   (`mda-provider::stt`) with provider `openai` (default) or `elevenlabs`
+   (`MDA_STT_PROVIDER`, overrides `STT_API_URL`/`STT_MODEL`) and key precedence
+   `STT_API_KEY` → `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → Windows Credential Manager
+   `MultiDiveAI/SttApiKey`. The key is validated (8–512 chars, no whitespace/control),
+   never echoed/logged and redacted in `Debug`; multipart upload follows HTTPS
+   remote/loopback-only HTTP, rejects userinfo/query/fragment, redirects disabled, 10 s
+   connect / 30 s total timeout, 4 MiB/512 KiB/4 KiB caps, sanitized errors and empty
+   transcript rejection/4000-char cap.
+3. **Commands and events:** `get_voice_status`, `save_stt_api_key`, `clear_stt_api_key`,
+   `start_voice_capture` and `stop_voice_capture` are all `ensure_main_webview` and return
+   camelCase `VoiceStatus` (`status/detail/sttConfigured/sttProvider/sttSource/capturing/
+   lastTranscript/maxDurationMs/error`); `voice://state`, `voice://level` and
+   `voice://transcript` (`{text,isFinal,error}`) are emitted only to `main` via `emit_to`
+   (no global broadcast). `stop_voice_capture` is soft stop (transcribes collected audio);
+   global stop and private mode perform a hard cancel (stop the microphone, clear state and
+   suppress the transcript).
+4. **Privacy and cancellation:** private mode blocks start, clears the last transcript and
+   cancels; excluded foreground is rechecked every ~500 ms during capture and cancels/
+   discards without transcribing; the worker checks cancel/private before and after
+   starting the microphone; a new capture clears `lastTranscript`. On app exit
+   (`RunEvent::Exit`), `shutdown_voice_capture`/`take_voice_capture_for_shutdown` join a
+   listening worker but detach a worker in `processing` (`shutdown_should_join`), whose late
+   result is discarded; a drop guard clears ownership on panic. An in-flight STT request
+   cannot be interrupted on cancel/exit — the worker is detached and the result ignored.
+5. **UI and flow:** `#voice-btn` toggles capture; the compact `#voice-panel` shows status,
+   real level meter, timer `capturedMs/maxDurationMs`, stop and transcript; the collapsible
+   `<details class="stt-config">` block sits inside Model & Provider with password input/
+   save/clear/output. The frontend ignores voice events/transcript in private mode, clears
+   transcript/UI on private mode, hides stale `lastTranscript` while listening/processing,
+   shows the backend detail/hint for private/missing STT and disables the mic in private
+   mode; the browser mock never pretends to be listening or configured; everything uses
+   `textContent`. The final transcript fills the prompt input and invokes the existing
+   dry-run flow (`runPlan()`) only when not in private mode and not busy; planning never
+   executes and every step still requires UI approval.
+6. **Validation:** automated tests are pure (audio helpers, STT config/URL/key/multipart/
+   parser/errors with local mock TCP servers, pure VAD/state/redaction/shutdown tests in
+   Tauri; no real microphone or real provider call). Real WASAPI microphone capture, real
+   STT provider upload/transcription, privacy/exclusion transitions during listening/
+   processing and exit during transcription still require manual Windows desktop
+   validation.
+
 ## Security and privacy
 
 - Mutating OCM commands require human two-step confirmation in the main UI (single-use
@@ -512,7 +603,21 @@ Traits for:
 - Keys only in env or OS store; CLI output redacted; audit logs contain no secrets.
   The Model & Provider card saves/removes the DeepSeek key in Windows Credential Manager
   (`save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`), never returns
-  the value to the UI and keeps `DEEPSEEK_API_KEY` with precedence when set.
+  the value to the UI and keeps `DEEPSEEK_API_KEY` with precedence when set. The **Voz /
+  STT** block saves/removes the voice key under target `MultiDiveAI/SttApiKey`
+  (`save_stt_api_key`/`clear_stt_api_key`), with precedence `STT_API_KEY` →
+  `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → vault, the same validation (8–512 chars, no
+  whitespace/control), never returns the value to the UI, and voice errors are sanitized
+  (including GitHub tokens).
+- Voice: microphone audio stays in memory only and is sent to the configured STT provider
+  over HTTPS (or loopback if `STT_API_URL` points to a local gateway), with multipart/WAV
+  buffers zeroized; private mode blocks start, clears the last transcript and hard-cancels,
+  global stop cancels without transcribing, an excluded foreground app is rechecked every
+  ~500 ms and cancels/discards without transcribing, and exit detaches an in-flight
+  processing worker (result discarded). Voice commands are main-window only and `voice://*`
+  events are delivered only to `main`; the transcript (up to 4000 chars) is shown in the
+  UI/prompt and only reaches DeepSeek when a dry-run plan is generated. An in-flight STT
+  request is not interruptible on cancel/exit — its result is ignored.
 - Global controls: `Ctrl+Alt+Q` and the tray only cancel the plan, stop perception and
   clear the overlay; neither injects desktop input.
 - Privacy: private mode (`set_private_mode`) blocks planning, capture, perception, UIA
@@ -531,10 +636,12 @@ Traits for:
   capability includes `hud` with `core:default` only, and CSP is unchanged. The collapsed
   sidebar preference lives only in `localStorage["multidive.sidebarCollapsed"]` (UI) and
   never grants permissions or execution.
-- Screen/audio not recorded by default; optional transcript/summary retention for local
-  diagnostics only. The dry-run plan uses an opt-in screenshot (off by default, fresh
-  capture with the window hidden), has no frame cache, and sanitizes/truncates provider
-  errors.
+- No persistent screen or audio recording: frames and voice audio stay in memory only,
+  with no frame cache and no transcript persistence. The dry-run plan uses an opt-in
+  screenshot (off by default, fresh capture with the window hidden), has no frame cache,
+  and sanitizes/truncates provider errors. The theme preference lives only in
+  `localStorage["multidive.theme"]` (light default; `"dark"` selects dark) and the sidebar
+  preference in `localStorage["multidive.sidebarCollapsed"]`; neither is security state.
 - One dry-run plan at a time; `Cancelar` signals the transport to stop (the async client
   drops the stream in ~25 ms without waiting on socket/headers) and the active
   registration is released when the session worker finishes, even on error. Cancelling
@@ -578,9 +685,21 @@ Traits for:
   idle/planning/executing/awaiting/completed/error/stopped states, privacy, override
   clearing on mode/private mode, idle global stop, executable-only progress,
   redaction/text bounds, camelCase serialization, 24px positioning and
-  visibility/click-through predicates).
-- `mda-win::secret`/`hotkey`/`hooks`: key validation (length/characters), DeepSeek-only
-  target, global hotkey label, pure `DoubleEscapeTracker`/takeover flag and stale-owner/
+  visibility/click-through predicates), plus pure voice tests (VAD, level/privacy-recheck
+  throttles, error sanitization incl. GitHub, shutdown join/detach decision, panic cleanup
+  guard, private/excluded/duplicate preflight, status/config error reporting and camelCase
+  `VoiceStatus`/event contracts).
+- `mda-win::audio`: pure WAV PCM16 helpers (header + samples), RMS 0–100, mono downmix,
+  linear and streaming resampler (phase/length/continuity across packets), float32/PCM16/
+  extensible format classification/validation and packet conversion to 16 kHz; off
+  Windows an `Unsupported` stub (no real microphone capture).
+- `mda-provider::stt`: provider/key/precedence/override resolution, key validation without
+  echo, HTTPS/loopback URL policy, OpenAI/ElevenLabs multipart framing, parsing/transcript
+  cap and local mock TCP servers for both providers, sanitized errors without key echo and
+  the 512 KiB response cap (no real API calls).
+- `mda-win::secret`/`hotkey`/`hooks`: DeepSeek and STT key validation (length/characters),
+  `MultiDiveAI/DeepSeekApiKey` and `MultiDiveAI/SttApiKey` targets, global hotkey label,
+  pure `DoubleEscapeTracker`/takeover flag and stale-owner/
   thread-liveness semantics; tests never write
   real credentials, register real OS hotkeys or install real hooks (real hook/double-Esc/
   takeover behavior requires manual desktop validation). `mda-provider` tests the
@@ -596,18 +715,20 @@ Traits for:
   loopback MCP URL, header-safe token and JSON preset with structural redaction/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` with synthetic BGRA frames covers the change
   gate, JPEG, frame ring and latency (no real screen capture).
-- Verification run in this cycle: `cargo test --workspace` (258 passed, 0 failed, 1 ignored
+- Verification run in this cycle: `cargo test --workspace` (294 passed, 0 failed, 1 ignored
   — pre-existing `tests::capture_command_works_on_a_real_desktop` real-desktop capture test
-  requiring an interactive Windows desktop),
-  `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
-  `npm run build` (tsc + Vite, emitting `dist/hud.html`) passed; `npm run tauri build`
-  produced release `multidive.exe` + NSIS (3.59 MiB) and MSI (5.24 MiB), and a release
-  executable smoke opened the main window with HUD and overlay hidden at idle. `cargo deny
+  requiring an interactive Windows desktop), `cargo clippy --workspace --all-targets
+  -- -D warnings` and `cargo fmt --all -- --check` clean, and `npm run build` (tsc + Vite,
+  emitting `dist/index.html`, `dist/hud.html` and `dist/overlay.html`) passed. `npm run
+  tauri build` was verified on the earlier tree (HEAD 081c922: release `multidive.exe` +
+  NSIS 3.59 MiB and MSI 5.24 MiB; smoke opened the main window with HUD and overlay hidden
+  at idle) and was not re-run in this pass. `cargo deny
   check` (cargo-deny 0.22.3) and `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilities
   across 426 dependencies) were verified earlier (all checks ok) and remain unchanged (no
-  `Cargo.lock`/dependency changes); they stay wired into CI. Installer signing and manual
-  real-desktop validation (WGC/GDI/UIA/SendInput/hooks and the real floating HUD:
-  visibility/click-through/transparency/Drive interaction) have not been run.
+  `Cargo.lock`/dependency version changes); they stay wired into CI. Installer signing and
+  manual real-desktop validation (WGC/GDI/UIA/SendInput/hooks, the real floating HUD:
+  visibility/click-through/transparency/Drive interaction, and voice: real WASAPI
+  microphone capture + real STT provider upload/transcription) have not been run.
 - Privacy: process-exclusion normalization/dedup (no path, limits), matching with/without
   `.exe` and rejection of excluded targets; `ExternalTarget` exposes `process_name` (pure
   test).
@@ -639,5 +760,10 @@ Traits for:
   plan/stop/private mode; not all legacy custom commands are webview-label-gated
   (pre-existing). Real visibility, transparency, click-through and Drive interaction on the
   primary monitor require manual Windows desktop validation.
+- Voice: real WASAPI microphone capture (default endpoint formats, level/VAD/soft stop),
+  real STT provider upload/transcription (OpenAI/ElevenLabs or loopback gateway),
+  private-mode/excluded-app switches during listening/processing and exit during
+  transcription require manual validation; the chosen provider receives the recorded audio
+  and an in-flight STT request is not interrupted on cancel (result discarded).
 
 Portuguese version: [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md).

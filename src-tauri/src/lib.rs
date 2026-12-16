@@ -5,7 +5,8 @@ use mda_ocm::{
     resolve_project_dir, validate_mcp_token, OcmAccess, OcmAutomationProfile, OcmBridge, OcmError,
     OcmOutput,
 };
-use mda_platform::{CaptureConfig, MonitorInfo, SecretKind, SecretStore};
+use mda_platform::{AudioCapture, CaptureConfig, MonitorInfo, SecretKind, SecretStore};
+use mda_provider::stt::{transcribe as transcribe_audio, SttConfig};
 use mda_provider::{
     ChatMessage, DeepSeekAsyncClient, DeepSeekConfig, ProviderError, StreamAction, StreamChunk,
     DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
@@ -21,11 +22,11 @@ use mda_win::input::{
     execute_action, execute_action_sequence, external_foreground_target, ExternalTarget, InputError,
 };
 use mda_win::pipeline::EmitReason;
-use mda_win::secret::{validate_api_key, WindowsSecretStore};
+use mda_win::secret::{validate_api_key, validate_stt_api_key, WindowsSecretStore};
 use mda_win::uia::{execute_action_background, snapshot_target, AccessibilitySnapshot};
 use mda_win::{
-    run_capture_stream, CaptureBackend, StreamControl, StreamOptions, StreamStats, StreamSummary,
-    WindowsCapture,
+    encode_wav_pcm16, rms_level, run_capture_stream, CaptureBackend, StreamControl, StreamOptions,
+    StreamStats, StreamSummary, WasapiCapture, WindowsCapture,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -410,6 +411,7 @@ struct AppState {
     hooks_ready: Mutex<bool>,
     hooks_error: Mutex<Option<String>>,
     mcp: Arc<McpState>,
+    voice: Arc<VoiceState>,
 }
 
 impl Default for AppState {
@@ -430,6 +432,7 @@ impl Default for AppState {
             hooks_ready: Mutex::new(false),
             hooks_error: Mutex::new(None),
             mcp: Arc::new(McpState::default()),
+            voice: Arc::new(VoiceState::default()),
         }
     }
 }
@@ -467,6 +470,8 @@ fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> Pr
             status.running = false;
             status.last_reason = Some("private_mode".to_string());
         };
+        cancel_voice_capture_hard(&app, &state, VOICE_CANCELLED_DETAIL);
+        clear_voice_transcript(&state);
         clear_target_and_caches(&state);
         clear_overlay_state(&state, &app);
         if let Ok(mut plan) = state.execution.last_plan.lock() {
@@ -554,6 +559,7 @@ fn trigger_global_stop(app: &AppHandle, reason: &str) {
             status.last_reason = Some("global_stop".to_string());
         };
     }
+    cancel_voice_capture_hard(app, &state, VOICE_CANCELLED_DETAIL);
     clear_overlay_state(&state, app);
     clear_pending_profile(&state.ocm);
     clear_pending_plan_confirmation(&state.execution);
@@ -2053,8 +2059,16 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
             FeatureView {
                 id: "voice",
                 label: "Voz WASAPI + STT",
-                status: "planned",
-                detail: "Fase 3: captura de áudio, transcrição parcial e barge-in.".to_string(),
+                status: if WasapiCapture::is_supported() {
+                    "ready"
+                } else {
+                    "partial"
+                },
+                detail: if WasapiCapture::is_supported() {
+                    "Captura WASAPI 16 kHz mono + STT configurável (env/cofre Windows), sem gravação persistente.".to_string()
+                } else {
+                    "Captura WASAPI indisponível nesta plataforma; STT configurável via ambiente.".to_string()
+                },
             },
         ],
     }
@@ -5781,6 +5795,11 @@ pub fn run() {
             get_secret_status,
             save_deepseek_api_key,
             clear_deepseek_api_key,
+            get_voice_status,
+            save_stt_api_key,
+            clear_stt_api_key,
+            start_voice_capture,
+            stop_voice_capture,
             dry_run_intent,
             set_preview_mode,
             set_execution_mode,
@@ -5826,6 +5845,7 @@ pub fn run() {
                 // reference cycle on exit so hooks uninstall and worker threads
                 // join. Take the guards out, release each mutex, then drop.
                 let state = app_handle.state::<AppState>();
+                shutdown_voice_capture(&state);
                 let hook_guard = state
                     .input_hook
                     .lock()
@@ -5848,6 +5868,1113 @@ pub fn run() {
                 drop(hotkey_guard);
             }
         });
+}
+
+const MAX_VOICE_DURATION_MS: u64 = 30_000;
+const VOICE_CHUNK_TIMEOUT_MS: u64 = 100;
+const VOICE_TARGET_RATE: u32 = 16_000;
+const MIN_VOICE_SAMPLES: usize = 1_600;
+const VOICE_LEVEL_THRESHOLD: u8 = 12;
+const VOICE_SPEECH_MIN_MS: u64 = 250;
+const VOICE_SILENCE_HANG_MS: u64 = 1_200;
+const VOICE_NO_SPEECH_TIMEOUT_MS: u64 = 15_000;
+const VOICE_LEVEL_EMIT_INTERVAL_MS: u64 = 60;
+const VOICE_PRIVACY_RECHECK_INTERVAL_MS: u64 = 500;
+const VOICE_ERROR_MAX_CHARS: usize = 300;
+
+const VOICE_PRIVATE_ERROR: &str = "Modo privado ativo: captura de voz bloqueada.";
+const VOICE_EXCLUDED_ERROR: &str =
+    "Captura de voz bloqueada: o app em foco está na lista de exclusões.";
+const VOICE_ALREADY_ERROR: &str = "Já existe uma captura de voz em andamento.";
+const VOICE_STT_MISSING_ERROR: &str = "STT não configurado: defina STT_API_KEY ou salve a chave do provedor de voz no cofre do Windows.";
+const VOICE_NO_SPEECH_ERROR: &str = "Nenhuma fala detectada.";
+const VOICE_CANCELLED_DETAIL: &str = "Captura de voz interrompida.";
+const VOICE_EXCLUDED_CANCELLED_DETAIL: &str =
+    "Captura de voz interrompida: app excluído em primeiro plano.";
+const VOICE_TRANSCRIPT_DONE_DETAIL: &str = "Transcrição concluída.";
+const VOICE_IDLE_DETAIL: &str = "Pronto para capturar voz (máx. 30 s).";
+const VOICE_LISTENING_DETAIL: &str = "Ouvindo...";
+const VOICE_PROCESSING_DETAIL: &str = "Transcrevendo áudio...";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceStatus {
+    status: String,
+    detail: String,
+    stt_configured: bool,
+    stt_provider: String,
+    stt_source: String,
+    capturing: bool,
+    last_transcript: Option<String>,
+    max_duration_ms: u64,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceStateEvent {
+    status: String,
+    detail: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceLevelEvent {
+    level: u8,
+    captured_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceTranscriptEvent {
+    text: String,
+    is_final: bool,
+    error: Option<String>,
+}
+
+struct ActiveVoiceCapture {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct VoiceInner {
+    status: String,
+    detail: String,
+    error: Option<String>,
+    last_transcript: Option<String>,
+    active: Option<ActiveVoiceCapture>,
+    next_id: u64,
+}
+
+impl Default for VoiceInner {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            detail: String::new(),
+            error: None,
+            last_transcript: None,
+            active: None,
+            next_id: 0,
+        }
+    }
+}
+
+struct VoiceState {
+    inner: Mutex<VoiceInner>,
+}
+
+impl Default for VoiceState {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(VoiceInner::default()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceVadDecision {
+    Continue,
+    StopSpeechEnded,
+    StopNoSpeechTimeout,
+    StopMaxDuration,
+}
+
+/// Pure speech/silence tracker: detects speech after at least ~250 ms above
+/// the level threshold, stops after ~1200 ms of trailing silence, and bounds
+/// no-speech (~15 s) and total (~30 s) capture duration.
+#[derive(Debug, Clone, Default)]
+struct VoiceVad {
+    total_ms: u64,
+    consecutive_speech_ms: u64,
+    speech_detected: bool,
+    trailing_silence_ms: u64,
+}
+
+impl VoiceVad {
+    fn observe(&mut self, level: u8, chunk_ms: u64) -> VoiceVadDecision {
+        self.total_ms = self.total_ms.saturating_add(chunk_ms);
+        if level >= VOICE_LEVEL_THRESHOLD {
+            self.consecutive_speech_ms = self.consecutive_speech_ms.saturating_add(chunk_ms);
+            if !self.speech_detected && self.consecutive_speech_ms >= VOICE_SPEECH_MIN_MS {
+                self.speech_detected = true;
+            }
+            if self.speech_detected {
+                self.trailing_silence_ms = 0;
+            }
+        } else {
+            self.consecutive_speech_ms = 0;
+            if self.speech_detected {
+                self.trailing_silence_ms = self.trailing_silence_ms.saturating_add(chunk_ms);
+            }
+        }
+        if self.total_ms >= MAX_VOICE_DURATION_MS {
+            VoiceVadDecision::StopMaxDuration
+        } else if self.speech_detected && self.trailing_silence_ms >= VOICE_SILENCE_HANG_MS {
+            VoiceVadDecision::StopSpeechEnded
+        } else if !self.speech_detected && self.total_ms >= VOICE_NO_SPEECH_TIMEOUT_MS {
+            VoiceVadDecision::StopNoSpeechTimeout
+        } else {
+            VoiceVadDecision::Continue
+        }
+    }
+
+    fn speech_detected(&self) -> bool {
+        self.speech_detected
+    }
+}
+
+fn voice_level_emit_due(elapsed_ms: u64, last_emit_ms: Option<u64>) -> bool {
+    match last_emit_ms {
+        None => true,
+        Some(last) => elapsed_ms.saturating_sub(last) >= VOICE_LEVEL_EMIT_INTERVAL_MS,
+    }
+}
+
+fn voice_privacy_recheck_due(elapsed_ms: u64, last_recheck_ms: Option<u64>) -> bool {
+    match last_recheck_ms {
+        None => true,
+        Some(last) => elapsed_ms.saturating_sub(last) >= VOICE_PRIVACY_RECHECK_INTERVAL_MS,
+    }
+}
+
+fn truncate_voice_error(input: &str, max_chars: usize) -> String {
+    match input.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => input[..byte_idx].to_string(),
+        None => input.to_string(),
+    }
+}
+
+fn redact_after_keyword(input: &str, keyword: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(keyword) {
+        let start = cursor + rel;
+        let value_start = start + keyword.len();
+        out.push_str(&input[cursor..value_start]);
+        let rest = &input[value_start..];
+        let ws_len = rest.len().saturating_sub(rest.trim_start().len());
+        let trimmed_rest = &rest[ws_len..];
+        let token_len = trimmed_rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}' | ']'))
+            .unwrap_or(trimmed_rest.len());
+        out.push_str(&rest[..ws_len]);
+        if token_len == 0 {
+            cursor = value_start;
+            continue;
+        }
+        out.push_str("[redacted]");
+        cursor = value_start + ws_len + token_len;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_sk_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find("sk-") {
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let rest = &input[start + "sk-".len()..];
+        let token_len = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')))
+            .unwrap_or(rest.len());
+        if token_len == 0 {
+            out.push_str("sk-");
+            cursor = start + "sk-".len();
+            continue;
+        }
+        out.push_str("[redacted]");
+        cursor = start + "sk-".len() + token_len;
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn github_token_prefix_len(rest: &str) -> Option<usize> {
+    if rest.starts_with("github_pat_") {
+        return Some("github_pat_".len());
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0] == b'g'
+        && bytes[1] == b'h'
+        && matches!(bytes[2], b'p' | b'o' | b'u' | b's' | b'r')
+        && bytes[3] == b'_'
+    {
+        return Some(4);
+    }
+    None
+}
+
+/// Redact GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`
+/// followed by at least 8 token characters) without echoing any token part.
+fn redact_github_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        if let Some(prefix_len) = github_token_prefix_len(rest) {
+            let boundary = cursor == 0 || {
+                let previous = input[..cursor].chars().next_back().unwrap_or(' ');
+                !(previous.is_ascii_alphanumeric() || previous == '_')
+            };
+            if boundary {
+                let tail = &rest[prefix_len..];
+                let tail_len = tail
+                    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                    .unwrap_or(tail.len());
+                if tail_len >= 8 {
+                    out.push_str("[redacted]");
+                    cursor += prefix_len + tail_len;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Sanitize an error string before it is stored or emitted: redacts the API
+/// key, `Bearer`/`xi-api-key`/`Authorization` values, `sk-...` tokens and
+/// GitHub tokens, collapses control characters/whitespace and truncates the
+/// result.
+fn sanitize_voice_error(input: &str, api_key: Option<&str>) -> String {
+    let mut text = input.to_string();
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        text = text.replace(key, "[redacted]");
+    }
+    text = redact_after_keyword(&text, "bearer ");
+    text = redact_after_keyword(&text, "xi-api-key:");
+    text = redact_after_keyword(&text, "authorization:");
+    text = redact_sk_tokens(&text);
+    text = redact_github_tokens(&text);
+    let cleaned: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        return "Erro desconhecido na captura de voz.".to_string();
+    }
+    truncate_voice_error(trimmed, VOICE_ERROR_MAX_CHARS)
+}
+
+fn stored_stt_key() -> Option<String> {
+    WindowsSecretStore.get(SecretKind::SttApiKey).ok().flatten()
+}
+
+fn resolve_voice_stt_config() -> SttConfig {
+    let env_config = SttConfig::from_env_with_stored_key(None);
+    if env_config.key().is_some() {
+        return env_config;
+    }
+    SttConfig::from_env_with_stored_key(stored_stt_key())
+}
+
+fn voice_stt_config_error(config: &SttConfig) -> Option<String> {
+    if config.key().is_none() {
+        return Some(VOICE_STT_MISSING_ERROR.to_string());
+    }
+    match config.validate() {
+        Ok(()) => None,
+        Err(ProviderError::MissingSttApiKey) => Some(VOICE_STT_MISSING_ERROR.to_string()),
+        Err(err) => Some(format!(
+            "Configuração de STT inválida: {}",
+            sanitize_voice_error(&err.to_string(), config.key())
+        )),
+    }
+}
+
+fn voice_stt_status(config: &SttConfig) -> (bool, String, String) {
+    (
+        voice_stt_config_error(config).is_none(),
+        config.provider.as_str().to_string(),
+        config.key_source.as_str().to_string(),
+    )
+}
+
+fn voice_capture_preflight(
+    private_mode: bool,
+    excluded_foreground: bool,
+    already_capturing: bool,
+) -> Result<(), &'static str> {
+    if private_mode {
+        return Err(VOICE_PRIVATE_ERROR);
+    }
+    if excluded_foreground {
+        return Err(VOICE_EXCLUDED_ERROR);
+    }
+    if already_capturing {
+        return Err(VOICE_ALREADY_ERROR);
+    }
+    Ok(())
+}
+
+fn voice_status_detail(
+    private_mode: bool,
+    status: &str,
+    runtime_detail: &str,
+    config_error: Option<&str>,
+) -> String {
+    if matches!(status, "error" | "listening" | "processing") && !runtime_detail.is_empty() {
+        return runtime_detail.to_string();
+    }
+    if private_mode {
+        return VOICE_PRIVATE_ERROR.to_string();
+    }
+    if let Some(error) = config_error {
+        return error.to_string();
+    }
+    if !runtime_detail.is_empty() {
+        return runtime_detail.to_string();
+    }
+    VOICE_IDLE_DETAIL.to_string()
+}
+
+fn voice_status_snapshot(state: &AppState, config: &SttConfig) -> VoiceStatus {
+    let private_mode = is_private_mode(state);
+    let config_error = voice_stt_config_error(config);
+    let (configured, provider, source) = voice_stt_status(config);
+    let (status, runtime_detail, error, last_transcript, capturing) = {
+        let inner = state
+            .voice
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            inner.status.clone(),
+            inner.detail.clone(),
+            inner.error.clone(),
+            inner.last_transcript.clone(),
+            inner.active.is_some(),
+        )
+    };
+    let detail = voice_status_detail(
+        private_mode,
+        &status,
+        &runtime_detail,
+        config_error.as_deref(),
+    );
+    let error = if private_mode && status == "idle" {
+        None
+    } else {
+        error
+    };
+    // Fail closed: never hand a stale transcript to a concurrent
+    // `get_voice_status` while private mode is active.
+    let last_transcript = if private_mode { None } else { last_transcript };
+    VoiceStatus {
+        status,
+        detail,
+        stt_configured: configured,
+        stt_provider: provider,
+        stt_source: source,
+        capturing,
+        last_transcript,
+        max_duration_ms: MAX_VOICE_DURATION_MS,
+        error,
+    }
+}
+
+fn emit_voice_event<T: Serialize>(app: &AppHandle, event: &str, payload: &T) {
+    // Main-window-only delivery: never fall back to a global broadcast.
+    let _ = app.emit_to("main", event, payload);
+}
+
+fn emit_voice_state(app: &AppHandle, status: &str, detail: &str, error: Option<&str>) {
+    let payload = VoiceStateEvent {
+        status: status.to_string(),
+        detail: detail.to_string(),
+        error: error.map(str::to_string),
+    };
+    emit_voice_event(app, "voice://state", &payload);
+}
+
+fn emit_voice_level(app: &AppHandle, level: u8, captured_ms: u64) {
+    let payload = VoiceLevelEvent { level, captured_ms };
+    emit_voice_event(app, "voice://level", &payload);
+}
+
+fn emit_voice_transcript(app: &AppHandle, text: &str, is_final: bool, error: Option<&str>) {
+    let payload = VoiceTranscriptEvent {
+        text: text.to_string(),
+        is_final,
+        error: error.map(str::to_string),
+    };
+    emit_voice_event(app, "voice://transcript", &payload);
+}
+
+fn voice_is_owner(inner: &VoiceInner, id: u64) -> bool {
+    inner.active.as_ref().is_some_and(|active| active.id == id)
+}
+
+fn voice_private_mode_active(privacy: &PrivacyState) -> bool {
+    *privacy
+        .private_mode
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn finish_voice_success(
+    app: &AppHandle,
+    shared: &VoiceState,
+    privacy: &PrivacyState,
+    id: u64,
+    text: String,
+) -> bool {
+    let (join, text, emit) = {
+        let mut inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !voice_is_owner(&inner, id) {
+            return false;
+        }
+        let cancelled = inner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.cancel.load(Ordering::SeqCst));
+        let join = inner.active.take().and_then(|active| active.join);
+        if cancelled || voice_private_mode_active(privacy) {
+            // Cancelled or private mode enabled while transcription was in
+            // flight: discard the transcript and never emit a stale status.
+            inner.status = "idle".to_string();
+            inner.detail = VOICE_CANCELLED_DETAIL.to_string();
+            inner.error = None;
+            (join, text, false)
+        } else {
+            inner.status = "idle".to_string();
+            inner.detail = VOICE_TRANSCRIPT_DONE_DETAIL.to_string();
+            inner.error = None;
+            inner.last_transcript = Some(text.clone());
+            (join, text, true)
+        }
+    };
+    // Dropping the worker's own JoinHandle just detaches it; never join self.
+    drop(join);
+    if !emit || voice_private_mode_active(privacy) {
+        return false;
+    }
+    emit_voice_transcript(app, &text, true, None);
+    emit_voice_state(app, "idle", VOICE_TRANSCRIPT_DONE_DETAIL, None);
+    true
+}
+
+fn finish_voice_error(
+    app: &AppHandle,
+    shared: &VoiceState,
+    privacy: &PrivacyState,
+    id: u64,
+    detail: &str,
+    transcript_final_error: bool,
+) -> bool {
+    let (join, emit, emit_transcript) = {
+        let mut inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !voice_is_owner(&inner, id) {
+            return false;
+        }
+        let cancelled = inner
+            .active
+            .as_ref()
+            .is_some_and(|active| active.cancel.load(Ordering::SeqCst));
+        let join = inner.active.take().and_then(|active| active.join);
+        if cancelled || voice_private_mode_active(privacy) {
+            inner.status = "idle".to_string();
+            inner.detail = VOICE_CANCELLED_DETAIL.to_string();
+            inner.error = None;
+            (join, false, false)
+        } else {
+            inner.status = "error".to_string();
+            inner.detail = detail.to_string();
+            inner.error = Some(detail.to_string());
+            (join, true, transcript_final_error)
+        }
+    };
+    drop(join);
+    if !emit || voice_private_mode_active(privacy) {
+        return false;
+    }
+    emit_voice_state(app, "error", detail, Some(detail));
+    if emit_transcript {
+        emit_voice_transcript(app, "", true, Some(detail));
+    }
+    true
+}
+
+fn finish_voice_cancelled(
+    app: &AppHandle,
+    shared: &VoiceState,
+    privacy: &PrivacyState,
+    id: u64,
+    detail: &str,
+) -> bool {
+    let (join, emit) = {
+        let mut inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !voice_is_owner(&inner, id) {
+            return false;
+        }
+        let join = inner.active.take().and_then(|active| active.join);
+        inner.status = "idle".to_string();
+        inner.detail = detail.to_string();
+        inner.error = None;
+        let emit = !voice_private_mode_active(privacy);
+        (join, emit)
+    };
+    drop(join);
+    if emit && !voice_private_mode_active(privacy) {
+        emit_voice_state(app, "idle", detail, None);
+    }
+    true
+}
+
+/// Hard-cancel the active voice capture (global stop/private mode): stop the
+/// microphone, drop audio without transcribing, clear the active handle and
+/// emit an idle state. A worker blocked in an STT request is detached instead
+/// of joined so global stop never waits for a slow network call; its result is
+/// discarded by the cancel flag/ownership check.
+fn cancel_voice_capture_hard_inner(
+    app: &AppHandle,
+    voice: &VoiceState,
+    privacy: &PrivacyState,
+    detail: &str,
+) {
+    let (active, should_join, emit) = {
+        let mut inner = voice
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(active) = inner.active.take() else {
+            return;
+        };
+        // Store cancel while holding the voice lock so a worker racing into
+        // finish_voice_success/error observes it together with the ownership
+        // transition (closes the private-mode transcript race).
+        active.cancel.store(true, Ordering::SeqCst);
+        let should_join = inner.status != "processing";
+        inner.status = "idle".to_string();
+        inner.detail = detail.to_string();
+        inner.error = None;
+        // In private mode the frontend resets its own UI; suppress the idle
+        // event just like finish_voice_cancelled does.
+        let emit = !voice_private_mode_active(privacy);
+        (active, should_join, emit)
+    };
+    if emit {
+        emit_voice_state(app, "idle", detail, None);
+    }
+    if should_join {
+        if let Some(join) = active.join {
+            let _ = join.join();
+        }
+    } else {
+        drop(active.join);
+    }
+}
+
+fn cancel_voice_capture_hard(app: &AppHandle, state: &AppState, detail: &str) {
+    cancel_voice_capture_hard_inner(app, &state.voice, &state.privacy, detail);
+}
+
+fn clear_voice_transcript(state: &AppState) {
+    let mut inner = state
+        .voice
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    inner.last_transcript = None;
+}
+
+/// Pure shutdown decision: only a worker still in the cancellable capture loop
+/// is safe to join. A worker in `processing` may be blocked in a slow STT
+/// network call (up to ~40 s) and must be detached instead.
+fn shutdown_should_join(status: &str) -> bool {
+    status != "processing"
+}
+
+/// Take the active voice capture for shutdown, storing cancel and clearing
+/// active/state under a single voice lock. Returns `(active, should_join)`.
+fn take_voice_capture_for_shutdown(
+    voice: &VoiceState,
+    detail: &str,
+) -> Option<(ActiveVoiceCapture, bool)> {
+    let mut inner = voice
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let active = inner.active.take()?;
+    active.cancel.store(true, Ordering::SeqCst);
+    let should_join = shutdown_should_join(&inner.status);
+    inner.status = "idle".to_string();
+    inner.detail = detail.to_string();
+    inner.error = None;
+    Some((active, should_join))
+}
+
+fn shutdown_voice_capture(state: &AppState) {
+    if let Some((active, should_join)) =
+        take_voice_capture_for_shutdown(&state.voice, VOICE_CANCELLED_DETAIL)
+    {
+        if should_join {
+            if let Some(join) = active.join {
+                let _ = join.join();
+            }
+        } else {
+            // Detach an in-flight transcription worker instead of blocking exit.
+            drop(active.join);
+        }
+    }
+}
+
+/// Drop guard that clears voice ownership if the worker unwinds before a
+/// finish helper runs, so a panic never leaves a phantom active capture.
+struct VoiceWorkerCleanup<'a> {
+    shared: &'a VoiceState,
+    id: u64,
+}
+
+impl Drop for VoiceWorkerCleanup<'_> {
+    fn drop(&mut self) {
+        let mut inner = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if voice_is_owner(&inner, self.id) {
+            inner.active = None;
+            inner.status = "idle".to_string();
+            inner.detail = VOICE_CANCELLED_DETAIL.to_string();
+            inner.error = None;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_voice_capture_worker(
+    app: AppHandle,
+    shared: Arc<VoiceState>,
+    privacy: Arc<PrivacyState>,
+    config: SttConfig,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    stop_requested: Arc<AtomicBool>,
+) {
+    let _cleanup = VoiceWorkerCleanup {
+        shared: &shared,
+        id,
+    };
+    let mut capture = WasapiCapture::new();
+    if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
+        // Cancelled/private before start: never touch the microphone.
+        finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+        return;
+    }
+    if let Err(err) = capture.start() {
+        let message = sanitize_voice_error(
+            &format!("Falha ao iniciar a captura de voz: {err}"),
+            config.key(),
+        );
+        finish_voice_error(&app, &shared, &privacy, id, &message, false);
+        return;
+    }
+    if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
+        // Cancelled/private while starting: stop, drop capture and do not process.
+        let _ = capture.stop();
+        drop(capture);
+        finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+        return;
+    }
+    let max_samples = (MAX_VOICE_DURATION_MS as usize) * (VOICE_TARGET_RATE as usize) / 1000;
+    let mut samples: Vec<i16> = Vec::new();
+    let mut captured_ms: u64 = 0;
+    let mut last_level_emit_ms: Option<u64> = None;
+    let mut last_privacy_recheck_ms: Option<u64> = None;
+    let mut vad = VoiceVad::default();
+    let started_at = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = capture.stop();
+            samples.fill(0);
+            samples.clear();
+            finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+            return;
+        }
+        if voice_private_mode_active(&privacy) {
+            let _ = capture.stop();
+            samples.fill(0);
+            samples.clear();
+            finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+            return;
+        }
+        if stop_requested.load(Ordering::SeqCst) {
+            break;
+        }
+        let elapsed_wall_ms = started_at.elapsed().as_millis() as u64;
+        if voice_privacy_recheck_due(elapsed_wall_ms, last_privacy_recheck_ms) {
+            last_privacy_recheck_ms = Some(elapsed_wall_ms);
+            let (private_now, excluded_now) = {
+                let state = app.state::<AppState>();
+                (is_private_mode(&state), foreground_excluded(&state))
+            };
+            if private_now {
+                let _ = capture.stop();
+                samples.fill(0);
+                samples.clear();
+                finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+                return;
+            }
+            if excluded_now {
+                let _ = capture.stop();
+                samples.fill(0);
+                samples.clear();
+                finish_voice_cancelled(
+                    &app,
+                    &shared,
+                    &privacy,
+                    id,
+                    VOICE_EXCLUDED_CANCELLED_DETAIL,
+                );
+                return;
+            }
+        }
+        if elapsed_wall_ms >= MAX_VOICE_DURATION_MS || samples.len() >= max_samples {
+            break;
+        }
+        if !vad.speech_detected() && elapsed_wall_ms >= VOICE_NO_SPEECH_TIMEOUT_MS {
+            break;
+        }
+        match capture.read_chunk(Duration::from_millis(VOICE_CHUNK_TIMEOUT_MS)) {
+            Ok(Some(chunk)) => {
+                if chunk.samples.is_empty() {
+                    continue;
+                }
+                let level = rms_level(&chunk.samples);
+                let chunk_ms = ((chunk.samples.len() as u64) * 1000
+                    / u64::from(chunk.sample_rate.max(1)))
+                .max(1);
+                captured_ms = captured_ms
+                    .saturating_add(chunk_ms)
+                    .min(MAX_VOICE_DURATION_MS);
+                if voice_level_emit_due(captured_ms, last_level_emit_ms) {
+                    last_level_emit_ms = Some(captured_ms);
+                    emit_voice_level(&app, level, captured_ms);
+                }
+                let remaining = max_samples.saturating_sub(samples.len());
+                let take = chunk.samples.len().min(remaining);
+                samples.extend_from_slice(&chunk.samples[..take]);
+                match vad.observe(level, chunk_ms) {
+                    VoiceVadDecision::Continue => {}
+                    VoiceVadDecision::StopSpeechEnded
+                    | VoiceVadDecision::StopNoSpeechTimeout
+                    | VoiceVadDecision::StopMaxDuration => break,
+                }
+                if take == 0 || samples.len() >= max_samples {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                samples.fill(0);
+                samples.clear();
+                let message =
+                    sanitize_voice_error(&format!("Falha na captura de voz: {err}"), config.key());
+                finish_voice_error(&app, &shared, &privacy, id, &message, false);
+                return;
+            }
+        }
+    }
+
+    let _ = capture.stop();
+    drop(capture);
+    if cancel.load(Ordering::SeqCst) {
+        samples.fill(0);
+        finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+        return;
+    }
+    {
+        let inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !voice_is_owner(&inner, id) {
+            samples.fill(0);
+            return;
+        }
+    }
+    if !vad.speech_detected() || samples.len() < MIN_VOICE_SAMPLES {
+        samples.fill(0);
+        finish_voice_error(&app, &shared, &privacy, id, VOICE_NO_SPEECH_ERROR, false);
+        return;
+    }
+    // Re-check before encoding so a cancel/private transition never reaches
+    // processing or the network. The lock is never held across encode/upload.
+    if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
+        samples.fill(0);
+        samples.clear();
+        finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+        return;
+    }
+    let mut wav = encode_wav_pcm16(&samples, VOICE_TARGET_RATE);
+    samples.fill(0);
+    samples.clear();
+    if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
+        wav.fill(0);
+        drop(wav);
+        finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+        return;
+    }
+    {
+        let mut inner = shared
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !voice_is_owner(&inner, id) {
+            drop(inner);
+            wav.fill(0);
+            drop(wav);
+            return;
+        }
+        if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
+            drop(inner);
+            wav.fill(0);
+            drop(wav);
+            finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+            return;
+        }
+        inner.status = "processing".to_string();
+        inner.detail = VOICE_PROCESSING_DETAIL.to_string();
+        inner.error = None;
+    }
+    emit_voice_state(&app, "processing", VOICE_PROCESSING_DETAIL, None);
+    let result = transcribe_audio(&config, &wav);
+    wav.fill(0);
+    drop(wav);
+    if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
+        finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
+        return;
+    }
+    match result {
+        Ok(text) => {
+            finish_voice_success(&app, &shared, &privacy, id, text);
+        }
+        Err(err) => {
+            let message =
+                sanitize_voice_error(&format!("Falha na transcrição: {err}"), config.key());
+            finish_voice_error(&app, &shared, &privacy, id, &message, true);
+        }
+    }
+}
+
+#[tauri::command]
+fn get_voice_status(
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceStatus, String> {
+    ensure_main_webview(&webview)?;
+    let config = resolve_voice_stt_config();
+    Ok(voice_status_snapshot(&state, &config))
+}
+
+#[tauri::command]
+fn save_stt_api_key(
+    key: String,
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceStatus, String> {
+    ensure_main_webview(&webview)?;
+    let normalized = validate_stt_api_key(&key)?;
+    WindowsSecretStore
+        .set(SecretKind::SttApiKey, &normalized)
+        .map_err(|err| format!("Falha ao salvar a chave de voz no cofre do Windows: {err}"))?;
+    let config = resolve_voice_stt_config();
+    Ok(voice_status_snapshot(&state, &config))
+}
+
+#[tauri::command]
+fn clear_stt_api_key(
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceStatus, String> {
+    ensure_main_webview(&webview)?;
+    WindowsSecretStore
+        .delete(SecretKind::SttApiKey)
+        .map_err(|err| format!("Falha ao remover a chave de voz do cofre do Windows: {err}"))?;
+    let config = resolve_voice_stt_config();
+    Ok(voice_status_snapshot(&state, &config))
+}
+
+#[tauri::command]
+fn start_voice_capture(
+    app: AppHandle,
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceStatus, String> {
+    ensure_main_webview(&webview)?;
+    let private_mode = is_private_mode(&state);
+    let excluded_foreground = if private_mode {
+        false
+    } else {
+        foreground_excluded(&state)
+    };
+    let already_capturing = {
+        let inner = state
+            .voice
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.active.is_some()
+    };
+    voice_capture_preflight(private_mode, excluded_foreground, already_capturing)
+        .map_err(str::to_string)?;
+    let config = resolve_voice_stt_config();
+    if let Some(error) = voice_stt_config_error(&config) {
+        return Err(error);
+    }
+    if !WasapiCapture::is_supported() {
+        return Err("Captura de voz indisponível nesta plataforma.".to_string());
+    }
+    let config_for_status = config.clone();
+
+    let (id, cancel, stop_flag) = {
+        let mut inner = state
+            .voice
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.active.is_some() {
+            return Err(VOICE_ALREADY_ERROR.to_string());
+        }
+        let id = inner.next_id.wrapping_add(1).max(1);
+        inner.next_id = id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        inner.active = Some(ActiveVoiceCapture {
+            id,
+            cancel: cancel.clone(),
+            stop: stop_flag.clone(),
+            join: None,
+        });
+        inner.status = "listening".to_string();
+        inner.detail = VOICE_LISTENING_DETAIL.to_string();
+        inner.error = None;
+        // A new capture invalidates the previous transcript.
+        inner.last_transcript = None;
+        (id, cancel, stop_flag)
+    };
+    if is_private_mode(&state) {
+        // Narrow the TOCTOU window: private mode toggled after the preflight
+        // but before the capture was registered as active.
+        cancel_voice_capture_hard(&app, &state, VOICE_CANCELLED_DETAIL);
+        return Err(VOICE_PRIVATE_ERROR.to_string());
+    }
+    emit_voice_state(&app, "listening", VOICE_LISTENING_DETAIL, None);
+
+    let voice_for_thread = state.voice.clone();
+    let privacy_for_thread = state.privacy.clone();
+    let app_for_thread = app.clone();
+    let cancel_for_thread = cancel.clone();
+    let stop_for_thread = stop_flag.clone();
+    let spawn = std::thread::Builder::new()
+        .name("mda-voice-capture".to_string())
+        .spawn(move || {
+            run_voice_capture_worker(
+                app_for_thread,
+                voice_for_thread,
+                privacy_for_thread,
+                config,
+                id,
+                cancel_for_thread,
+                stop_for_thread,
+            );
+        });
+    match spawn {
+        Ok(handle) => {
+            let orphan = {
+                let mut inner = state
+                    .voice
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match inner.active.as_mut() {
+                    Some(active) if active.id == id => {
+                        active.join = Some(handle);
+                        None
+                    }
+                    _ => Some(handle),
+                }
+            };
+            if let Some(handle) = orphan {
+                cancel.store(true, Ordering::SeqCst);
+                let _ = handle.join();
+            }
+        }
+        Err(err) => {
+            let message = sanitize_voice_error(
+                &format!("Falha ao iniciar a thread de captura de voz: {err}"),
+                config_for_status.key(),
+            );
+            let updated = {
+                let mut inner = state
+                    .voice
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if inner.active.as_ref().is_some_and(|active| active.id == id) {
+                    inner.active = None;
+                    inner.status = "error".to_string();
+                    inner.detail = message.clone();
+                    inner.error = Some(message.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                emit_voice_state(&app, "error", &message, Some(&message));
+            }
+            return Err(message);
+        }
+    }
+    Ok(voice_status_snapshot(&state, &config_for_status))
+}
+
+#[tauri::command]
+fn stop_voice_capture(
+    _app: AppHandle,
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceStatus, String> {
+    ensure_main_webview(&webview)?;
+    {
+        let inner = state
+            .voice
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = inner.active.as_ref() {
+            active.stop.store(true, Ordering::SeqCst);
+        }
+    }
+    let config = resolve_voice_stt_config();
+    Ok(voice_status_snapshot(&state, &config))
 }
 
 #[cfg(test)]
@@ -8053,5 +9180,380 @@ mod tests {
             (3976, -1056)
         );
         assert_eq!(hud_top_right_position(0, 0, 320, 480), (0, 24));
+    }
+
+    #[test]
+    fn voice_vad_requires_speech_then_stops_on_silence() {
+        let mut vad = VoiceVad::default();
+        // 4 x 50 ms = 200 ms of loud audio is below the 250 ms threshold.
+        for _ in 0..4 {
+            assert_eq!(vad.observe(30, 50), VoiceVadDecision::Continue);
+        }
+        assert!(!vad.speech_detected());
+        // The 5th chunk reaches 250 ms and marks speech as detected.
+        assert_eq!(vad.observe(30, 50), VoiceVadDecision::Continue);
+        assert!(vad.speech_detected());
+        // Below-threshold chunks (level 11) count as trailing silence.
+        assert_eq!(vad.observe(11, 50), VoiceVadDecision::Continue);
+        for _ in 0..22 {
+            assert_eq!(vad.observe(0, 50), VoiceVadDecision::Continue);
+        }
+        // 23 x 50 ms = 1150 ms silence; the 24th reaches 1200 ms.
+        assert_eq!(vad.observe(0, 50), VoiceVadDecision::StopSpeechEnded);
+    }
+
+    #[test]
+    fn voice_vad_bounds_no_speech_and_max_duration() {
+        let mut no_speech = VoiceVad::default();
+        let mut decision = VoiceVadDecision::Continue;
+        for _ in 0..300 {
+            decision = no_speech.observe(0, 50);
+            if decision != VoiceVadDecision::Continue {
+                break;
+            }
+        }
+        assert_eq!(decision, VoiceVadDecision::StopNoSpeechTimeout);
+        assert!(!no_speech.speech_detected());
+
+        let mut speaking = VoiceVad::default();
+        let mut max_decision = VoiceVadDecision::Continue;
+        for _ in 0..600 {
+            max_decision = speaking.observe(50, 50);
+            if max_decision != VoiceVadDecision::Continue {
+                break;
+            }
+        }
+        assert_eq!(max_decision, VoiceVadDecision::StopMaxDuration);
+        assert!(speaking.speech_detected());
+    }
+
+    #[test]
+    fn voice_level_emit_throttles_interval() {
+        assert!(voice_level_emit_due(0, None));
+        assert!(!voice_level_emit_due(0, Some(0)));
+        assert!(!voice_level_emit_due(59, Some(0)));
+        assert!(voice_level_emit_due(60, Some(0)));
+        assert!(voice_level_emit_due(150, Some(60)));
+        assert!(!voice_level_emit_due(30, Some(60)));
+    }
+
+    #[test]
+    fn voice_error_sanitization_redacts_and_truncates() {
+        let key = "sk-live-1234567890";
+        let input = format!(
+            "Falha Bearer abc.def xi-api-key: el-secret Authorization: custom-token {key} sk-othertoken {}",
+            "x".repeat(500)
+        );
+        let out = sanitize_voice_error(&input, Some(key));
+        assert!(!out.contains(key), "out: {out}");
+        assert!(!out.contains("abc.def"), "out: {out}");
+        assert!(!out.contains("el-secret"), "out: {out}");
+        assert!(!out.contains("custom-token"), "out: {out}");
+        assert!(!out.contains("sk-othertoken"), "out: {out}");
+        assert!(out.contains("[redacted]"));
+        assert!(out.chars().count() <= VOICE_ERROR_MAX_CHARS);
+        assert!(!out.contains('\n'));
+        assert_eq!(
+            sanitize_voice_error("  \n\t ", None),
+            "Erro desconhecido na captura de voz."
+        );
+    }
+
+    #[test]
+    fn voice_error_sanitization_redacts_github_tokens_without_echo() {
+        let tokens: Vec<String> = [
+            ("ghp_", "LeakMarker0123456789abcdef"),
+            ("gho_", "LeakMarker0123456789"),
+            ("ghu_", "LeakMarker0123456789"),
+            ("ghs_", "LeakMarker0123456789"),
+            ("ghr_", "LeakMarker0123456789"),
+            ("github_pat_", "11LeakMarker0123456789_abcdefghij"),
+        ]
+        .into_iter()
+        .map(|(prefix, tail)| format!("{prefix}{tail}"))
+        .collect();
+        for token in &tokens {
+            let input = format!("Falha ao transcrever com token {token} retornado");
+            let out = sanitize_voice_error(&input, None);
+            assert!(!out.contains(token.as_str()), "token echoed: {out}");
+            assert!(!out.contains("LeakMarker"), "token part echoed: {out}");
+            assert!(out.contains("[redacted]"), "out: {out}");
+        }
+    }
+
+    #[test]
+    fn voice_privacy_recheck_throttles_interval() {
+        assert!(voice_privacy_recheck_due(0, None));
+        assert!(!voice_privacy_recheck_due(0, Some(0)));
+        assert!(!voice_privacy_recheck_due(499, Some(0)));
+        assert!(voice_privacy_recheck_due(500, Some(0)));
+        assert!(voice_privacy_recheck_due(1000, Some(500)));
+        assert!(!voice_privacy_recheck_due(700, Some(500)));
+    }
+
+    #[test]
+    fn shutdown_decision_detaches_only_processing_workers() {
+        assert!(!shutdown_should_join("processing"));
+        assert!(shutdown_should_join("listening"));
+        assert!(shutdown_should_join("idle"));
+        assert!(shutdown_should_join("error"));
+    }
+
+    #[test]
+    fn shutdown_detaches_processing_worker_without_waiting() {
+        let voice = VoiceState::default();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            let _ = done_tx.send(());
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker started");
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = voice.inner.lock().unwrap();
+            inner.status = "processing".to_string();
+            inner.active = Some(ActiveVoiceCapture {
+                id: 7,
+                cancel: cancel.clone(),
+                stop: Arc::new(AtomicBool::new(false)),
+                join: Some(worker),
+            });
+        }
+        let started = Instant::now();
+        let (active, should_join) = take_voice_capture_for_shutdown(&voice, VOICE_CANCELLED_DETAIL)
+            .expect("active capture");
+        assert!(!should_join);
+        assert!(cancel.load(Ordering::SeqCst));
+        if should_join {
+            if let Some(join) = active.join {
+                let _ = join.join();
+            }
+        } else {
+            drop(active.join);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "shutdown waited on an in-flight transcription worker"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "worker should still be blocked in the fake STT call"
+        );
+        {
+            let inner = voice.inner.lock().unwrap();
+            assert!(inner.active.is_none());
+            assert_eq!(inner.status, "idle");
+            assert_eq!(inner.detail, VOICE_CANCELLED_DETAIL);
+            assert!(inner.error.is_none());
+        }
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker released");
+    }
+
+    #[test]
+    fn voice_worker_cleanup_clears_owner_state_on_drop() {
+        let voice = VoiceState::default();
+        {
+            let mut inner = voice.inner.lock().unwrap();
+            inner.status = "processing".to_string();
+            inner.active = Some(ActiveVoiceCapture {
+                id: 3,
+                cancel: Arc::new(AtomicBool::new(false)),
+                stop: Arc::new(AtomicBool::new(false)),
+                join: None,
+            });
+        }
+        {
+            let _cleanup = VoiceWorkerCleanup {
+                shared: &voice,
+                id: 3,
+            };
+        }
+        let inner = voice.inner.lock().unwrap();
+        assert!(inner.active.is_none());
+        assert_eq!(inner.status, "idle");
+        assert_eq!(inner.detail, VOICE_CANCELLED_DETAIL);
+    }
+
+    #[test]
+    fn voice_capture_preflight_blocks_private_excluded_and_duplicate() {
+        assert_eq!(
+            voice_capture_preflight(true, true, true),
+            Err(VOICE_PRIVATE_ERROR)
+        );
+        assert_eq!(
+            voice_capture_preflight(false, true, true),
+            Err(VOICE_EXCLUDED_ERROR)
+        );
+        assert_eq!(
+            voice_capture_preflight(false, false, true),
+            Err(VOICE_ALREADY_ERROR)
+        );
+        assert_eq!(voice_capture_preflight(false, false, false), Ok(()));
+    }
+
+    #[test]
+    fn voice_stt_status_reports_provider_source_and_config_errors() {
+        use mda_provider::stt::{SttKeySource, SttProvider};
+
+        let missing = SttConfig {
+            provider: SttProvider::ElevenLabs,
+            url: mda_provider::stt::DEFAULT_ELEVENLABS_STT_URL.to_string(),
+            model: mda_provider::stt::DEFAULT_ELEVENLABS_STT_MODEL.to_string(),
+            api_key: None,
+            key_source: SttKeySource::Missing,
+        };
+        assert_eq!(
+            voice_stt_status(&missing),
+            (false, "elevenlabs".to_string(), "missing".to_string())
+        );
+        assert_eq!(
+            voice_stt_config_error(&missing).as_deref(),
+            Some(VOICE_STT_MISSING_ERROR)
+        );
+
+        let env_store = |source, key: &str| SttConfig {
+            provider: SttProvider::OpenAI,
+            url: mda_provider::stt::DEFAULT_OPENAI_STT_URL.to_string(),
+            model: mda_provider::stt::DEFAULT_OPENAI_STT_MODEL.to_string(),
+            api_key: Some(key.to_string()),
+            key_source: source,
+        };
+        let env = env_store(SttKeySource::Env, "sk-env-123456");
+        assert_eq!(
+            voice_stt_status(&env),
+            (true, "openai".to_string(), "env".to_string())
+        );
+        assert_eq!(voice_stt_config_error(&env), None);
+        let store = env_store(SttKeySource::Store, "sk-store-123456");
+        assert_eq!(
+            voice_stt_status(&store),
+            (true, "openai".to_string(), "store".to_string())
+        );
+
+        let mut invalid_url = store.clone();
+        invalid_url.url = "http://api.openai.com/v1/audio/transcriptions".to_string();
+        let error = voice_stt_config_error(&invalid_url).expect("invalid url must fail");
+        assert!(
+            error.contains("Configuração de STT inválida"),
+            "error: {error}"
+        );
+        assert!(!error.contains("sk-store-123456"));
+        assert_eq!(
+            voice_stt_status(&invalid_url),
+            (false, "openai".to_string(), "store".to_string())
+        );
+    }
+
+    #[test]
+    fn voice_status_snapshot_uses_privacy_and_config_detail() {
+        use mda_provider::stt::{SttKeySource, SttProvider};
+
+        let state = AppState::default();
+        let mut config = SttConfig {
+            provider: SttProvider::OpenAI,
+            url: mda_provider::stt::DEFAULT_OPENAI_STT_URL.to_string(),
+            model: mda_provider::stt::DEFAULT_OPENAI_STT_MODEL.to_string(),
+            api_key: None,
+            key_source: SttKeySource::Missing,
+        };
+        let status = voice_status_snapshot(&state, &config);
+        assert_eq!(status.status, "idle");
+        assert!(!status.stt_configured);
+        assert!(!status.capturing);
+        assert_eq!(status.stt_source, "missing");
+        assert_eq!(status.max_duration_ms, MAX_VOICE_DURATION_MS);
+        assert_eq!(status.detail, VOICE_STT_MISSING_ERROR);
+
+        config.api_key = Some("sk-test-123456".to_string());
+        config.key_source = SttKeySource::Env;
+        let status = voice_status_snapshot(&state, &config);
+        assert!(status.stt_configured);
+        assert_eq!(status.stt_source, "env");
+        assert_eq!(status.detail, VOICE_IDLE_DETAIL);
+
+        state.voice.inner.lock().unwrap().last_transcript =
+            Some("transcrição anterior".to_string());
+        let status = voice_status_snapshot(&state, &config);
+        assert_eq!(
+            status.last_transcript.as_deref(),
+            Some("transcrição anterior")
+        );
+
+        *state.privacy.private_mode.lock().unwrap() = true;
+        let status = voice_status_snapshot(&state, &config);
+        assert_eq!(status.detail, VOICE_PRIVATE_ERROR);
+        assert_eq!(status.error, None);
+        assert_eq!(status.last_transcript, None);
+    }
+
+    #[test]
+    fn voice_contract_serializes_camel_case() {
+        let status = VoiceStatus {
+            status: "idle".to_string(),
+            detail: "detalhe".to_string(),
+            stt_configured: true,
+            stt_provider: "openai".to_string(),
+            stt_source: "env".to_string(),
+            capturing: false,
+            last_transcript: Some("olá".to_string()),
+            max_duration_ms: MAX_VOICE_DURATION_MS,
+            error: None,
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        for key in [
+            "status",
+            "detail",
+            "sttConfigured",
+            "sttProvider",
+            "sttSource",
+            "capturing",
+            "lastTranscript",
+            "maxDurationMs",
+            "error",
+        ] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(value.get("stt_configured").is_none());
+        assert!(value.get("stt_provider").is_none());
+        assert!(value.get("stt_source").is_none());
+        assert!(value.get("last_transcript").is_none());
+        assert!(value.get("max_duration_ms").is_none());
+        assert_eq!(value["maxDurationMs"], MAX_VOICE_DURATION_MS);
+
+        let state_event = VoiceStateEvent {
+            status: "idle".to_string(),
+            detail: "ok".to_string(),
+            error: None,
+        };
+        let state_value = serde_json::to_value(&state_event).unwrap();
+        assert_eq!(state_value["status"], "idle");
+        assert_eq!(state_value["detail"], "ok");
+        assert!(state_value["error"].is_null());
+
+        let level = VoiceLevelEvent {
+            level: 42,
+            captured_ms: 120,
+        };
+        let level_value = serde_json::to_value(&level).unwrap();
+        assert_eq!(level_value["level"], 42);
+        assert_eq!(level_value["capturedMs"], 120);
+
+        let transcript = VoiceTranscriptEvent {
+            text: "oi".to_string(),
+            is_final: true,
+            error: None,
+        };
+        let transcript_value = serde_json::to_value(&transcript).unwrap();
+        assert_eq!(transcript_value["text"], "oi");
+        assert_eq!(transcript_value["isFinal"], true);
+        assert!(transcript_value["error"].is_null());
     }
 }

@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="pt-BR" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
     <title>MultiDive AI</title>
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
@@ -67,10 +67,6 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m9 8-4 4 4 4M15 8l4 4-4 4M13.5 5.5l-3 13" stroke-linecap="round" stroke-linejoin="round"/></svg>
             OCM
           </a>
-          <a class="nav-item" href="#features" title="Roteiro">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M5 12h14M5 12l4-4M5 12l4 4M19 12l-4-4M19 12l-4 4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            Roteiro
-          </a>
         </nav>
 
         <div class="sidebar-foot">
@@ -104,13 +100,31 @@
             <h1>Veja a tela. <span>Desça e faça.</span></h1>
             <p class="topbar-subtitle">Agente de desktop com visão, planejamento e execução controlada.</p>
           </div>
-          <div class="provider-chip" id="provider-chip" title="Provider principal">
-            <span class="provider-logo" aria-hidden="true">DS</span>
-            <div class="provider-meta">
-              <strong id="chip-model">deepseek-flash</strong>
-              <span id="chip-key">DeepSeek API · vision</span>
+          <div class="topbar-actions">
+            <button
+              class="icon-btn theme-toggle-btn"
+              id="theme-toggle-btn"
+              type="button"
+              aria-label="Ativar tema escuro"
+              title="Ativar tema escuro"
+              aria-pressed="false"
+            >
+              <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20 14.2A8.2 8.2 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2Z" />
+              </svg>
+              <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4.2" />
+                <path d="M12 2.8v2.3M12 18.9v2.3M2.8 12h2.3M18.9 12h2.3M5.5 5.5l1.6 1.6M16.9 16.9l1.6 1.6M18.5 5.5l-1.6 1.6M7.1 16.9l-1.6 1.6" />
+              </svg>
+            </button>
+            <div class="provider-chip" id="provider-chip" title="Provider principal">
+              <span class="provider-logo" aria-hidden="true">DS</span>
+              <div class="provider-meta">
+                <strong id="chip-model">deepseek-flash</strong>
+                <span id="chip-key">DeepSeek API · vision</span>
+              </div>
+              <span class="status-dot" id="chip-dot"></span>
             </div>
-            <span class="status-dot" id="chip-dot"></span>
           </div>
         </header>
 
@@ -165,6 +179,23 @@
                     <span class="prompt-count" id="prompt-count">0 / 2000</span>
                   </div>
                   <div class="composer-actions">
+                    <button
+                      class="voice-btn"
+                      id="voice-btn"
+                      type="button"
+                      aria-label="Iniciar captura de voz"
+                      aria-pressed="false"
+                      title="Captura de voz (WASAPI + STT)"
+                      data-voice-state="idle"
+                    >
+                      <svg class="voice-icon-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="9" y="3.5" width="6" height="11" rx="3" />
+                        <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5M8.5 20.5h7" />
+                      </svg>
+                      <svg class="voice-icon-stop" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <rect x="7" y="7" width="10" height="10" rx="2" />
+                      </svg>
+                    </button>
                     <button class="plan-btn" id="plan-btn" type="button" disabled>
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.5l-1.9-5.7L4.5 10.9 10.1 9 12 3.5Z" stroke-linejoin="round"/><path d="M18.5 15.5 19.4 18l2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.5Z" stroke-linejoin="round"/></svg>
                       <span>Plano DeepSeek</span>
@@ -183,6 +214,17 @@
                 <button class="quick-chip danger-soft" type="button" data-prompt="Digite: rm -rf ./build">rm -rf ./build</button>
                 <button class="quick-chip danger-soft" type="button" data-prompt="Digite: del /s /q C:\">del /s /q C:\</button>
                 <button class="quick-chip" type="button" data-prompt="Digite: DEEPSEEK_API_KEY=sk-exemplo123456789">chave no texto</button>
+              </div>
+
+              <div class="voice-panel" id="voice-panel" data-voice-state="idle" hidden>
+                <span class="voice-dot" aria-hidden="true"></span>
+                <span class="voice-status-text" id="voice-status-text">Voz inativa</span>
+                <span class="voice-level" id="voice-level" role="meter" aria-label="Nível do microfone" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <span class="voice-level-fill" id="voice-level-fill"></span>
+                </span>
+                <span class="voice-timer" id="voice-timer">0:00 / 0:30</span>
+                <button class="ghost-btn voice-stop-btn" id="voice-stop-btn" type="button" hidden>Parar</button>
+                <span class="voice-transcript" id="voice-transcript" hidden></span>
               </div>
 
               <div class="result-panel" id="result-panel" hidden>
@@ -212,9 +254,8 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v7A2.5 2.5 0 0 1 17.5 17H11l-4.5 3v-3H6.5A2.5 2.5 0 0 1 4 14.5v-7Z" stroke-linejoin="round"/><path d="M8.5 9.5h7M8.5 12.5h4.5" stroke-linecap="round"/></svg>
                   </div>
                   <div>
-                    <span class="eyebrow">Fase 1 · raciocínio em nuvem</span>
                     <h2>Plano dry-run com DeepSeek</h2>
-                    <p>Envia o frame + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate. Planejar nunca executa: em <strong>Guide</strong>, o passo é destacado num overlay click-through sem executar; em <strong>Background</strong>, passos aprovados usam UI Automation sem mover o mouse; em <strong>Drive</strong>, input real com confirmação e janela alvo em primeiro plano.</p>
+                    <p>Streaming SSE · safety gate por ação · planejar nunca executa.</p>
                   </div>
                 </div>
                 <div class="plan-state-wrap">
@@ -247,7 +288,7 @@
                 </div>
                 <div class="plan-empty-copy">
                   <strong>Nenhum plano gerado ainda</strong>
-                  <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória. Para destacar um passo sem executar, ative <strong>Guide</strong>; para executar passos aprovados, ative <strong>Background</strong> (UI Automation) ou <strong>Drive</strong> (input real) e aprove cada um.</span>
+                  <span>Digite um objetivo acima e clique em <em>Plano DeepSeek</em>. Cada passo é revisado pela política antes de qualquer execução.</span>
                 </div>
                 <button class="plan-empty-cta" id="plan-empty-cta" type="button">Gerar plano agora</button>
               </div>
@@ -261,6 +302,61 @@
                 <div class="plan-summary" id="plan-summary"></div>
               </div>
             </section>
+
+            <article class="card" id="mcp">
+              <div class="card-head">
+                <div class="card-icon mint">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8.5 5.5 4 12l4.5 6.5M15.5 5.5 20 12l-4.5 6.5M13.5 6l-3 12" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                </div>
+                <div>
+                  <h2>OCM Automação &amp; MCP</h2>
+                  <p>Servidor MCP local e perfis OCM</p>
+                </div>
+                <span class="tag muted" id="mcp-tag">Desligado</span>
+              </div>
+
+              <div class="mcp-grid">
+                <div class="ocm-box">
+                  <div class="ocm-status">
+                    <span class="status-dot neutral" id="mcp-dot"></span>
+                    <span id="mcp-detail" aria-live="polite">Verificando servidor MCP local...</span>
+                  </div>
+                  <div class="mcp-actions">
+                    <button class="ghost-btn" id="mcp-start-btn" type="button" disabled>Iniciar servidor MCP</button>
+                    <button class="ghost-btn" id="mcp-stop-btn" type="button" disabled>Parar</button>
+                    <button class="ghost-btn" id="mcp-preset-btn" type="button" disabled>Gerar preset OCM</button>
+                    <button class="ghost-btn" id="mcp-preset-reveal-btn" type="button" hidden disabled>Revelar preset completo (contém token)</button>
+                  </div>
+                  <pre class="ocm-output mcp-preset-output" id="mcp-preset-output" aria-live="polite" hidden></pre>
+                </div>
+
+                <div class="ocm-box">
+                  <div class="ocm-runner">
+                    <label class="ocm-runner-label" for="ocm-profile-select">Perfil OCM na janela do OpenCode (Drive)</label>
+                    <div class="mcp-profile-grid">
+                      <select class="ocm-input" id="ocm-profile-select">
+                        <option value="orchestrate">/orchestrate</option>
+                        <option value="plan">/plan</option>
+                      </select>
+                      <input class="ocm-input" id="ocm-profile-task" type="text" spellcheck="false" autocomplete="off" placeholder="tarefa/objetivo (opcional)" aria-label="Tarefa ou objetivo opcional do perfil OCM" />
+                      <button class="ghost-btn ocm-run-btn ocm-profile-run-btn" id="ocm-profile-run-btn" type="button">Executar perfil no OpenCode (Drive)</button>
+                    </div>
+                    <pre class="ocm-output" id="ocm-automation-output" aria-live="polite" hidden></pre>
+                  </div>
+                </div>
+
+                <div class="ocm-box">
+                  <div class="ocm-runner">
+                    <label class="ocm-runner-label" for="ocm-project-dir">Abrir projeto no OpenCode</label>
+                    <div class="ocm-runner-row">
+                      <input class="ocm-input" id="ocm-project-dir" type="text" spellcheck="false" autocomplete="off" placeholder="C:\caminho\absoluto\do\projeto" />
+                      <button class="ghost-btn ocm-run-btn" id="ocm-project-launch-btn" type="button">Abrir no OpenCode</button>
+                    </div>
+                    <pre class="ocm-output" id="ocm-launch-output" aria-live="polite" hidden></pre>
+                  </div>
+                </div>
+              </div>
+            </article>
           </div>
 
           <div class="col col-right">
@@ -270,17 +366,10 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2.5" y="5" width="19" height="13" rx="2.5"/><path d="M8.5 21h7M12 17.5V21" stroke-linecap="round"/><path d="m7.5 11.5 3 3 6-6" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </div>
                 <div class="capture-title">
-                  <span class="eyebrow">Fase 1 · percepção nativa</span>
                   <h2>Captura e percepção</h2>
-                  <p>WGC + D3D11 · fallback GDI · loop change-gated (~4 fps)</p>
+                  <p>WGC + D3D11 · fallback GDI · change-gated (~4 fps)</p>
                 </div>
               </div>
-              <p class="capture-desc">
-                Captura real do monitor selecionado (multi-monitor) pelo Windows Graphics Capture com sessão
-                persistente, fallback automático para GDI e loop <strong>change-gated (~4 fps)</strong>.
-                Frames JPEG de até 1280 px só saem quando a tela muda ou no heartbeat —
-                e ficam <strong>apenas em memória</strong>.
-              </p>
               <div class="capture-actions">
                 <button class="send-btn capture-btn" id="capture-btn" type="button">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2l1.2-1.6h4.6L15.5 6h2A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-8Z" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="3.2"/></svg>
@@ -299,16 +388,11 @@
                 <div class="capture-placeholder" id="capture-placeholder">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2.5" y="4.5" width="19" height="13" rx="2.5"/><path d="M8.5 21h7M12 17.5V21" stroke-linecap="round"/><path d="m8 11 2.5 2.5L16 8" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   <strong>Prévia da captura</strong>
-                  <span>Clique em “Capturar tela agora” para testar o backend nativo.</span>
+                  <span>Clique em “Capturar tela agora” para testar.</span>
                 </div>
                 <img id="capture-image" alt="Prévia do frame capturado do desktop" hidden />
               </div>
               <div class="capture-meta" id="capture-meta" hidden></div>
-              <p class="card-note">
-                O loop mantém a sessão WGC/D3D11 viva entre frames e não grava nem envia
-                imagens para a nuvem. Próximo passo: envio em streaming ao
-                <code>deepseek-flash</code> em modo dry-run.
-              </p>
             </section>
 
             <section class="uia-card" id="uia-section">
@@ -318,9 +402,8 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 19 7v6c0 4.2-2.6 6.8-7 8.5-4.4-1.7-7-4.3-7-8.5V7l7-3.5Z" stroke-linejoin="round"/><path d="M9 11.5h6M9 14.5h4" stroke-linecap="round"/></svg>
                   </div>
                   <div>
-                    <span class="eyebrow">Fase 2 · UI Automation</span>
                     <h2>Árvore acessível do alvo</h2>
-                    <p>Lê a árvore do último alvo externo <strong>sem capturar valores de senha</strong> (campos de senha e descendentes ficam sem nome/id). Nomes podem incluir títulos de abas/documentos; nada é gravado nem enviado à nuvem. Os padrões <code>Invoke</code>, <code>Toggle</code>, <code>SelectionItem</code>, <code>ExpandCollapse</code> e <code>Scroll</code> alimentam o modo <strong>Background</strong> sem mover o mouse ou injetar teclado.</p>
+                    <p>Último alvo externo, sem valores de senha.</p>
                   </div>
                 </div>
                 <div class="uia-actions">
@@ -331,7 +414,7 @@
                 </div>
               </div>
               <div class="uia-meta" id="uia-meta" hidden></div>
-              <div class="uia-empty" id="uia-empty">Nenhuma árvore lida ainda — traga a janela alvo para frente uma vez, volte ao app e clique em “Inspecionar alvo (UIA)”.</div>
+              <div class="uia-empty" id="uia-empty">Nenhuma árvore lida ainda — traga a janela alvo para frente e clique em “Inspecionar alvo (UIA)”.</div>
               <div class="uia-list" id="uia-list" hidden></div>
             </section>
 
@@ -343,7 +426,7 @@
                   </div>
                   <div>
                     <h2>Modelo &amp; Provider</h2>
-                    <p>DeepSeek em nuvem, latência controlada</p>
+                    <p>DeepSeek em nuvem</p>
                   </div>
                   <span class="tag" id="model-tag">Pronto</span>
                 </div>
@@ -354,16 +437,30 @@
                   <div class="kv"><span>Thinking</span><span class="value-pill">disabled</span></div>
                   <div class="kv"><span>API key</span><span class="key-state" id="key-state">Verificando...</span></div>
                 </div>
-                <p class="card-note" id="provider-note">A chave fica no Windows Credential Manager/DPAPI ou em <code>DEEPSEEK_API_KEY</code>; nunca no repositório.</p>
+                <p class="card-note" id="provider-note" hidden>A chave fica no Windows Credential Manager/DPAPI ou em <code>DEEPSEEK_API_KEY</code>; nunca no repositório.</p>
                 <div class="secret-manager">
                   <label class="secret-label" for="secret-key-input">Salvar chave no cofre do Windows</label>
                   <div class="secret-row">
                     <input class="secret-input" id="secret-key-input" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-..." aria-label="Chave da API DeepSeek" />
                     <button class="ghost-btn secret-save-btn" id="secret-save-btn" type="button">Salvar chave</button>
-                    <button class="ghost-btn secret-clear-btn" id="secret-clear-btn" type="button">Remover do cofre</button>
+                    <button class="ghost-btn secret-clear-btn" id="secret-clear-btn" type="button" aria-label="Remover chave do cofre do Windows">Remover</button>
                   </div>
                   <pre class="secret-output" id="secret-output" hidden></pre>
                 </div>
+                <details class="stt-config">
+                  <summary>Voz / STT — <span id="stt-provider-label">Carregando...</span></summary>
+                  <div class="stt-body">
+                    <div class="stt-state-row">
+                      <span class="key-state" id="stt-key-state">Verificando...</span>
+                    </div>
+                    <div class="stt-row">
+                      <input class="secret-input stt-input" id="stt-key-input" type="password" autocomplete="new-password" spellcheck="false" placeholder="chave do provedor STT (ex.: OpenAI/ElevenLabs)" aria-label="Chave do provedor STT" />
+                      <button class="ghost-btn stt-save-btn" id="stt-save-btn" type="button">Salvar chave STT</button>
+                      <button class="ghost-btn stt-clear-btn" id="stt-clear-btn" type="button">Remover</button>
+                    </div>
+                    <pre class="secret-output stt-output" id="stt-output" hidden></pre>
+                  </div>
+                </details>
               </article>
 
               <article class="card" id="privacy">
@@ -372,8 +469,8 @@
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 19 7v6c0 4.2-2.6 6.8-7 8.5-4.4-1.7-7-4.3-7-8.5V7l7-3.5Z" stroke-linejoin="round"/><path d="M9.5 12.2 11.2 14l3.3-3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
                   </div>
                   <div>
-                    <h2>Privacidade &amp; Exclusões</h2>
-                    <p>Modo privado e apps fora do agente</p>
+                    <h2>Privacidade</h2>
+                    <p>Modo privado e exclusões</p>
                   </div>
                   <span class="tag" id="privacy-tag">Normal</span>
                 </div>
@@ -383,7 +480,7 @@
                     <button class="ghost-btn privacy-toggle" id="privacy-toggle" type="button">Ativar modo privado</button>
                   </div>
                 </div>
-                <p class="card-note" id="privacy-note">No modo privado, plano, captura, UIA, overlay e execução ficam bloqueados; a percepção é parada e o alvo é limpo. Apps excluídos (pelo executável, ex.: <code>notepad.exe</code>) nunca viram alvo nem recebem ações.</p>
+                <p class="card-note" id="privacy-note" hidden>No modo privado, plano, captura, UIA, overlay e execução ficam bloqueados; a percepção é parada e o alvo é limpo. Apps excluídos (pelo executável, ex.: <code>notepad.exe</code>) nunca viram alvo nem recebem ações.</p>
                 <div class="secret-row">
                   <input class="secret-input" id="privacy-app-input" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: notepad.exe" aria-label="Executável excluído" />
                   <button class="ghost-btn" id="privacy-app-add" type="button">Excluir app</button>
@@ -399,7 +496,7 @@
                   </div>
                   <div>
                     <h2>Segurança fail-closed</h2>
-                    <p>O modelo nunca aprova a própria ação</p>
+                    <p>Aprovação sempre humana</p>
                   </div>
                   <span class="tag amber-tag">Ativo</span>
                 </div>
@@ -413,9 +510,9 @@
                   </button>
                 </div>
                 <ul class="mini-list">
-                  <li><span class="dot mint-dot"></span>Comandos catastróficos bloqueados (<code>format</code>, <code>rm -rf /</code>, <code>del /s /q</code>)</li>
-                  <li><span class="dot amber-dot"></span>Ações destrutivas ou sensíveis exigem confirmação explícita</li>
-                  <li><span class="dot blue-dot"></span>Teclado/mouse físicos ou <code>Esc</code> duas vezes interrompem o agente</li>
+                  <li><span class="dot mint-dot"></span>Bloqueia <code>format</code>, <code>rm -rf /</code> e <code>del /s /q</code></li>
+                  <li><span class="dot amber-dot"></span>Ações destrutivas/sensíveis pedem confirmação</li>
+                  <li><span class="dot blue-dot"></span>Teclado/mouse físicos ou <code>Esc</code> 2× interrompem</li>
                 </ul>
               </article>
 
@@ -426,21 +523,21 @@
                   </div>
                   <div>
                     <h2>opencode-master</h2>
-                    <p>Ponte tipada e com allowlist</p>
+                    <p>Ponte CLI com allowlist</p>
                   </div>
                   <span class="tag" id="ocm-tag">Verificar</span>
                 </div>
                 <div class="ocm-box">
                   <div class="ocm-status">
                     <span class="status-dot neutral" id="ocm-dot"></span>
-                    <span id="ocm-detail">Clique para executar <code>ocm version</code> com saída redigida.</span>
+                    <span id="ocm-detail">Clique em Verificar OCM para ver a versão.</span>
                   </div>
                   <button class="ghost-btn" id="ocm-check-btn" type="button">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 5v4.5h-4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                     Verificar OCM
                   </button>
                   <div class="ocm-runner">
-                    <label class="ocm-runner-label" for="ocm-args">Comando allow-list (leitura direta; mutantes pedem confirmação)</label>
+                    <label class="ocm-runner-label" for="ocm-args">Comando allow-list</label>
                     <div class="ocm-runner-row">
                       <input class="ocm-input" id="ocm-args" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: list --json" />
                       <button class="ghost-btn ocm-run-btn" id="ocm-run-btn" type="button">Executar OCM</button>
@@ -448,78 +545,10 @@
                     <pre class="ocm-output" id="ocm-output" hidden></pre>
                   </div>
                 </div>
-                <p class="card-note">Comandos permitidos: <code>doctor</code>, <code>list</code>, <code>models</code>, <code>skills</code>, <code>rules</code>, <code>mcp</code>, <code>memory</code>, <code>sessions</code>, <code>worktree</code>. Comandos mutantes (<code>rules add</code>, <code>skills enable</code>, <code>secrets exec</code>…) exigem confirmação explícita em duas etapas vinculada aos argumentos exatos; <code>secrets reveal</code> e flags <code>--value</code> são sempre negados.</p>
               </article>
             </div>
-
-            <article class="card" id="mcp">
-              <div class="card-head">
-                <div class="card-icon mint">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M8.5 5.5 4 12l4.5 6.5M15.5 5.5 20 12l-4.5 6.5M13.5 6l-3 12" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                </div>
-                <div>
-                  <h2>OCM Automação &amp; MCP</h2>
-                  <p>Servidor MCP local, perfis e abertura de projetos</p>
-                </div>
-                <span class="tag muted" id="mcp-tag">Desligado</span>
-              </div>
-
-              <div class="ocm-box">
-                <div class="ocm-status">
-                  <span class="status-dot neutral" id="mcp-dot"></span>
-                  <span id="mcp-detail" aria-live="polite">Verificando servidor MCP local...</span>
-                </div>
-                <div class="mcp-actions">
-                  <button class="ghost-btn" id="mcp-start-btn" type="button" disabled>Iniciar servidor MCP</button>
-                  <button class="ghost-btn" id="mcp-stop-btn" type="button" disabled>Parar</button>
-                  <button class="ghost-btn" id="mcp-preset-btn" type="button" disabled>Gerar preset OCM</button>
-                  <button class="ghost-btn" id="mcp-preset-reveal-btn" type="button" hidden disabled>Revelar preset completo (contém token)</button>
-                </div>
-                <pre class="ocm-output mcp-preset-output" id="mcp-preset-output" aria-live="polite" hidden></pre>
-                <p class="card-note">Servidor MCP local em loopback <code>127.0.0.1</code> com bearer token. Ferramentas: <code>observe</code>, <code>screenshot</code>, <code>act</code>, <code>run_goal</code>, <code>status</code> e <code>stop</code>. Confirmações de ações sensíveis ou destrutivas acontecem somente na UI do MultiDive.</p>
-              </div>
-
-              <div class="ocm-box">
-                <div class="ocm-runner">
-                  <label class="ocm-runner-label" for="ocm-profile-select">Perfil OCM na janela do OpenCode (modo Drive)</label>
-                  <div class="mcp-profile-grid">
-                    <select class="ocm-input" id="ocm-profile-select">
-                      <option value="orchestrate">/orchestrate</option>
-                      <option value="plan">/plan</option>
-                    </select>
-                    <input class="ocm-input" id="ocm-profile-task" type="text" spellcheck="false" autocomplete="off" placeholder="tarefa/objetivo (opcional)" aria-label="Tarefa ou objetivo opcional do perfil OCM" />
-                    <button class="ghost-btn ocm-run-btn ocm-profile-run-btn" id="ocm-profile-run-btn" type="button">Executar perfil no OpenCode (Drive)</button>
-                  </div>
-                  <pre class="ocm-output" id="ocm-automation-output" aria-live="polite" hidden></pre>
-                </div>
-                <p class="card-note">Digita o comando slash na última janela externa em primeiro plano (a janela do OpenCode/OCM) no modo <strong>Drive</strong>; exige correspondência de handle, PID e bounds. Ações sensíveis ou destrutivas podem exigir uma segunda confirmação.</p>
-              </div>
-
-              <div class="ocm-box">
-                <div class="ocm-runner">
-                  <label class="ocm-runner-label" for="ocm-project-dir">Abrir projeto no OpenCode</label>
-                  <div class="ocm-runner-row">
-                    <input class="ocm-input" id="ocm-project-dir" type="text" spellcheck="false" autocomplete="off" placeholder="C:\caminho\absoluto\do\projeto" />
-                    <button class="ghost-btn ocm-run-btn" id="ocm-project-launch-btn" type="button">Abrir no OpenCode</button>
-                  </div>
-                  <pre class="ocm-output" id="ocm-launch-output" aria-live="polite" hidden></pre>
-                </div>
-                <p class="card-note">Usa <code>MDA_OPENCODE_BIN</code> ou o <code>opencode</code> instalado no PATH; abre o projeto sem shell do sistema.</p>
-              </div>
-            </article>
           </div>
         </div>
-
-        <section class="roadmap-card" id="features">
-          <div class="roadmap-head">
-            <div>
-              <span class="eyebrow">Estado da fundação</span>
-              <h2>O que já está pronto nesta build</h2>
-            </div>
-            <span class="engine-pill" id="engine-pill">Rust + Tauri 2 + WebView2</span>
-          </div>
-          <div class="feature-grid" id="feature-grid"></div>
-        </section>
 
         <footer class="footer">
           <span>MultiDive AI · projeto clean-room · MIT © 2026 Diego Belarmino</span>

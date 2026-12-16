@@ -5,6 +5,7 @@
 //! GDI `BitBlt` fallback. The crate compiles on other platforms with stub
 //! backends returning `Unsupported`, keeping the workspace portable.
 
+pub mod audio;
 pub mod capture;
 pub mod hooks;
 pub mod hotkey;
@@ -16,6 +17,7 @@ pub mod uia;
 #[cfg(windows)]
 mod windows_impl;
 
+pub use audio::{downmix_to_mono_f32, encode_wav_pcm16, resample_linear, rms_level, WasapiCapture};
 pub use capture::{
     run_capture_stream, CaptureBackend, CaptureError, CapturedFrame, StreamControl, StreamOptions,
     StreamStats, StreamSummary, StreamUpdate, WindowsCapture,
@@ -30,4 +32,4 @@ pub use input::{
     ExecutionReport, ExternalTarget, InputError,
 };
 pub use pipeline::{LatencySummary, LatencyWindow};
-pub use secret::{validate_api_key, WindowsSecretStore};
+pub use secret::{validate_api_key, validate_stt_api_key, WindowsSecretStore};
