@@ -8,6 +8,7 @@
 pub mod capture;
 pub mod input;
 pub mod pipeline;
+pub mod uia;
 
 #[cfg(windows)]
 mod windows_impl;

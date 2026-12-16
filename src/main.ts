@@ -19,7 +19,37 @@ interface AppInfo {
   screenModel: string;
   apiKeyPresent: boolean;
   previewOnly: boolean;
+  executionMode: string;
   features: FeatureView[];
+}
+
+type ExecutionMode = "preview" | "background" | "drive";
+
+interface AccessibilityBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface AccessibilityElement {
+  depth: number;
+  controlType: string;
+  name: string;
+  automationId: string;
+  bounds: AccessibilityBounds | null;
+  enabled: boolean;
+  offscreen: boolean;
+  isPassword: boolean;
+  patterns: string[];
+}
+
+interface AccessibilitySnapshot {
+  targetTitle: string;
+  durationMs: number;
+  totalVisited: number;
+  truncated: boolean;
+  elements: AccessibilityElement[];
 }
 
 interface DryRunResult {
@@ -170,6 +200,10 @@ const planResult = byId<HTMLDivElement>("plan-result");
 const planNarrative = byId<HTMLParagraphElement>("plan-narrative");
 const planSummary = byId<HTMLDivElement>("plan-summary");
 const planExecBar = byId<HTMLDivElement>("plan-exec-bar");
+const uiaBtn = byId<HTMLButtonElement>("uia-btn");
+const uiaMeta = byId<HTMLDivElement>("uia-meta");
+const uiaEmpty = byId<HTMLDivElement>("uia-empty");
+const uiaList = byId<HTMLDivElement>("uia-list");
 
 let perceptionRunning = false;
 let perceptionEventsReady = false;
@@ -181,6 +215,7 @@ let planExecuting = false;
 let currentPlan: CurrentPlan | null = null;
 let execArmTimer: number | undefined;
 let armedExecButton: HTMLButtonElement | null = null;
+let executionMode: ExecutionMode = "preview";
 
 type HTMLStrongElement = HTMLElement;
 
@@ -200,12 +235,13 @@ function mockAppInfo(): AppInfo {
     screenModel: "deepseek-flash",
     apiKeyPresent: false,
     previewOnly: true,
+    executionMode: "preview",
     features: [
       { id: "safety", label: "Safety gate fail-closed", status: "ready", detail: "Regras de risco, bloqueio de comandos destrutivos e confirmação humana." },
       { id: "provider", label: "DeepSeek vision payload + SSE", status: "ready", detail: "Payload multimodal, thinking desligado e decoder SSE incremental testados." },
       { id: "ocm", label: "Ponte opencode-master", status: "ready", detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm." },
       { id: "capture", label: "Captura WGC/D3D11 + loop change-gated", status: "ready", detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória." },
-      { id: "input", label: "Executor aprovado (SendInput · Drive)", status: "ready", detail: "Execução por passo com aprovação explícita, alvo em primeiro plano revalidado; Esc 2× ou troca de foco interrompem. UI Automation em background fica para a próxima fase." },
+      { id: "input", label: "Execução aprovada: Drive SendInput + Background UIA", status: "ready", detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide/overlay ficam para a próxima fase." },
       { id: "voice", label: "Voz WASAPI + STT", status: "planned", detail: "Fase 3: captura de áudio, transcrição parcial e barge-in." },
     ],
   };
@@ -283,22 +319,37 @@ function riskClass(risk: string): string {
   return "safe";
 }
 
-function applyPreviewState(previewOnly: boolean): void {
+function normalizeExecutionMode(raw: string | undefined, previewOnly: boolean): ExecutionMode {
+  if (raw === "preview" || raw === "background" || raw === "drive") {
+    return raw;
+  }
+  return previewOnly ? "preview" : "drive";
+}
+
+function applyExecutionMode(mode: ExecutionMode): void {
+  executionMode = mode;
+  const previewOnly = mode === "preview";
   previewSwitch.setAttribute("aria-checked", String(previewOnly));
   sidebarPill.classList.toggle("live", !previewOnly);
   const strong = sidebarPill.querySelector("strong");
   const span = sidebarPill.querySelector("span");
-  if (strong) strong.textContent = previewOnly ? "Preview ativo" : "Drive ativo";
+  if (strong) {
+    strong.textContent =
+      mode === "preview" ? "Preview ativo" : mode === "background" ? "Background ativo" : "Drive ativo";
+  }
   if (span) {
     span.textContent = previewOnly
       ? "Nada é executado sem aprovação"
-      : "Execução real só com aprovação por passo";
+      : mode === "background"
+        ? "UI Automation sem mover o mouse"
+        : "Execução real só com aprovação por passo";
   }
-  if (appInfo) appInfo.previewOnly = previewOnly;
+  if (appInfo) {
+    appInfo.executionMode = mode;
+    appInfo.previewOnly = previewOnly;
+  }
   document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
-    const mode = button.dataset.mode;
-    if (mode === "preview") button.classList.toggle("active", previewOnly);
-    else if (mode === "drive") button.classList.toggle("active", !previewOnly);
+    button.classList.toggle("active", button.dataset.mode === mode);
   });
   refreshExecUi();
 }
@@ -330,7 +381,7 @@ function renderAppInfo(info: AppInfo): void {
       "Chave DeepSeek ausente — defina DEEPSEEK_API_KEY antes de gerar o plano";
   }
 
-  applyPreviewState(info.previewOnly);
+  applyExecutionMode(normalizeExecutionMode(info.executionMode, info.previewOnly));
 
   featureGrid.innerHTML = info.features
     .map(
@@ -413,21 +464,24 @@ function renderResult(result: DryRunResult): void {
   sessionState.textContent = stateByStatus[result.status] ?? "Aguardando seu comando";
 }
 
-async function setPreviewMode(next: boolean): Promise<void> {
+async function setExecutionMode(mode: ExecutionMode): Promise<void> {
   if (!appInfo) return;
   if (planExecuting) {
     showToast("Aguarde a ação aprovada atual terminar antes de trocar o modo.");
     return;
   }
   try {
-    const enabled = isTauri
-      ? await invoke<boolean>("set_preview_mode", { enabled: next })
-      : next;
-    applyPreviewState(enabled);
+    const applied = isTauri
+      ? await invoke<string>("set_execution_mode", { mode })
+      : mode;
+    const parsed = normalizeExecutionMode(applied, applied === "preview");
+    applyExecutionMode(parsed);
     showToast(
-      enabled
+      parsed === "preview"
         ? "Preview ativado: nada será executado no desktop."
-        : "Drive ativado: execução real só com aprovação explícita por passo.",
+        : parsed === "background"
+          ? "Background ativado: cliques/scroll usam UI Automation sem mover o mouse."
+          : "Drive ativado: execução real só com aprovação explícita por passo.",
     );
   } catch (error) {
     showToast(`Não foi possível alterar o modo: ${String(error)}`);
@@ -436,8 +490,7 @@ async function setPreviewMode(next: boolean): Promise<void> {
 
 async function togglePreview(): Promise<void> {
   if (!appInfo) return;
-  const current = previewSwitch.getAttribute("aria-checked") === "true";
-  await setPreviewMode(!current);
+  await setExecutionMode(executionMode === "preview" ? "drive" : "preview");
 }
 
 async function checkOcm(): Promise<void> {
@@ -808,11 +861,22 @@ function disarmExecButtons(resetText = true): void {
   }
 }
 
+function isBackgroundCapable(actionKind: string): boolean {
+  return (
+    actionKind === "click" ||
+    actionKind === "double_click" ||
+    actionKind === "right_click" ||
+    actionKind === "scroll" ||
+    actionKind === "wait"
+  );
+}
+
 function refreshExecUi(): void {
   if (planBtn) {
     planBtn.disabled = planRunning || planExecuting || !planEventsAttached;
   }
-  const previewOnly = appInfo?.previewOnly ?? true;
+  const mode = executionMode;
+  const previewOnly = mode === "preview";
   const steps = currentPlan?.steps ?? [];
   const hasMutableStep =
     currentPlan !== null &&
@@ -822,19 +886,31 @@ function refreshExecUi(): void {
       planExecBar.hidden = true;
     } else {
       planExecBar.hidden = false;
-      planExecBar.classList.toggle("drive", !previewOnly);
+      planExecBar.classList.toggle("drive", mode === "drive");
+      planExecBar.classList.toggle("background", mode === "background");
       const target = currentPlan.targetTitle
         ? `«${currentPlan.targetTitle}»`
         : "nenhuma janela alvo aprovada neste plano — gere um novo plano com a janela alvo em foco";
-      planExecBar.textContent = previewOnly
-        ? "Modo Preview ativo — ative Drive no topo para executar passos aprovados. Nada roda sem aprovação."
-        : `Drive ativo · alvo: ${target} · aprovação por passo · Esc 2× ou troca de foco interrompem.`;
+      planExecBar.textContent =
+        mode === "preview"
+          ? "Modo Preview ativo — ative Background ou Drive no topo para executar passos aprovados. Nada roda sem aprovação."
+          : mode === "background"
+            ? `Background ativo · UI Automation sem mover o mouse · alvo: ${target} · aprovação por passo · teclado/movimento exigem Drive.`
+            : `Drive ativo · alvo: ${target} · aprovação por passo · Esc 2× ou troca de foco interrompem.`;
     }
   }
   document.querySelectorAll<HTMLButtonElement>(".plan-exec-btn").forEach((btn) => {
     if (btn.dataset.executed === "true") return;
     const executable = btn.dataset.executable === "true";
-    btn.disabled = !executable || previewOnly || planExecuting;
+    const sequence = btn.dataset.sequence;
+    const step = currentPlan?.steps.find((item) => String(item.sequence) === sequence);
+    const backgroundUnsupported =
+      mode === "background" && step !== undefined && !isBackgroundCapable(step.actionKind);
+    btn.disabled =
+      !executable || previewOnly || planExecuting || backgroundUnsupported;
+    btn.title = backgroundUnsupported
+      ? "Use o modo Drive para teclado/movimento; Background cobre clique, duplo clique, botão direito, scroll e wait."
+      : "";
   });
 }
 
@@ -943,7 +1019,7 @@ async function executePlanStepClick(
           : step.risk === "sensitive"
             ? "Confirmar sensível"
             : "Confirmar execução";
-      button.disabled = appInfo?.previewOnly ?? true;
+      button.disabled = executionMode === "preview";
       showToast(
         `Confirmação obrigatória: ${outcome.message} — clique novamente para confirmar.`,
       );
@@ -1200,6 +1276,95 @@ async function cancelPlan(): Promise<void> {
   }
 }
 
+function renderUiaSnapshot(snapshot: AccessibilitySnapshot): void {
+  uiaMeta.hidden = false;
+  const chips: string[] = [
+    `<span class="meta-chip">${snapshot.elements.length} elementos</span>`,
+    `<span class="meta-chip">${snapshot.totalVisited} visitados</span>`,
+    `<span class="meta-chip">${snapshot.durationMs} ms</span>`,
+    `<span class="meta-chip">${escapeHtml(snapshot.targetTitle || "alvo sem título")}</span>`,
+  ];
+  if (snapshot.truncated) {
+    chips.push('<span class="meta-chip amber">truncado no limite</span>');
+  }
+  uiaMeta.innerHTML = chips.join("");
+
+  if (snapshot.elements.length === 0) {
+    uiaList.hidden = true;
+    uiaList.innerHTML = "";
+    uiaEmpty.hidden = false;
+    uiaEmpty.textContent =
+      "A árvore do alvo não retornou elementos dentro do limite de profundidade/nós.";
+    return;
+  }
+
+  uiaEmpty.hidden = true;
+  uiaList.hidden = false;
+  uiaList.innerHTML = snapshot.elements
+    .map((element) => {
+      const name = element.isPassword
+        ? "campo protegido"
+        : element.name || "(sem nome)";
+      const bounds = element.bounds
+        ? `${element.bounds.x},${element.bounds.y} · ${element.bounds.width}×${element.bounds.height}`
+        : "sem bounds";
+      const flags = [
+        element.enabled ? "" : "desabilitado",
+        element.offscreen ? "fora da tela" : "",
+        element.isPassword ? "senha" : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const patterns = element.patterns.length
+        ? element.patterns
+            .map((pattern) => `<span class="uia-pattern">${escapeHtml(pattern)}</span>`)
+            .join("")
+        : '<span class="uia-pattern none">sem padrões</span>';
+      return `
+        <div class="uia-element ${element.isPassword ? "password" : ""}">
+          <div class="uia-element-top">
+            <span class="uia-role">${escapeHtml(element.controlType)}</span>
+            <span class="uia-id">${escapeHtml(element.automationId)}</span>
+          </div>
+          <strong class="uia-name">${escapeHtml(truncateText(name, 120))}</strong>
+          <span class="uia-bounds">${escapeHtml(bounds)}${flags ? ` · ${escapeHtml(flags)}` : ""}</span>
+          <div class="uia-patterns">${patterns}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function inspectUia(): Promise<void> {
+  if (!isTauri) {
+    showToast("UI Automation só funciona dentro do app Tauri no Windows.");
+    return;
+  }
+  const label = uiaBtn.querySelector("span");
+  const original = label?.textContent ?? "Inspecionar alvo (UIA)";
+  uiaBtn.disabled = true;
+  if (label) label.textContent = "Lendo árvore...";
+  try {
+    const snapshot = await invoke<AccessibilitySnapshot>("get_uia_snapshot", {
+      refresh: true,
+    });
+    renderUiaSnapshot(snapshot);
+    showToast(
+      `UI Automation: ${snapshot.elements.length} elementos visitados em ${snapshot.durationMs} ms.`,
+    );
+  } catch (error) {
+    uiaMeta.hidden = true;
+    uiaList.hidden = true;
+    uiaList.innerHTML = "";
+    uiaEmpty.hidden = false;
+    uiaEmpty.textContent = `Falha ao ler acessibilidade: ${String(error)}`;
+    showToast(`UI Automation recusado: ${String(error)}`);
+  } finally {
+    uiaBtn.disabled = false;
+    if (label) label.textContent = original;
+  }
+}
+
 async function bootstrap(): Promise<void> {
   try {
     const info = isTauri
@@ -1224,6 +1389,7 @@ captureBtn.addEventListener("click", () => void captureScreen());
 liveBtn.addEventListener("click", () => void togglePerception());
 planBtn.addEventListener("click", () => void runPlan());
 planCancelBtn.addEventListener("click", () => void cancelPlan());
+uiaBtn.addEventListener("click", () => void inspectUia());
 
 promptInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
@@ -1245,13 +1411,12 @@ document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
   button.addEventListener("click", () => {
     if (button.disabled) return;
     const mode = button.dataset.mode;
-    if (mode === "preview") {
-      if (appInfo && !appInfo.previewOnly) void setPreviewMode(true);
-      else showToast("Preview já está ativo: nada é executado no desktop.");
-    } else if (mode === "drive") {
-      if (appInfo && appInfo.previewOnly) void setPreviewMode(false);
-      else showToast("Drive já está ativo — aprove cada passo individualmente.");
+    if (mode !== "preview" && mode !== "background" && mode !== "drive") return;
+    if (mode === executionMode) {
+      showToast("Este modo já está ativo.");
+      return;
     }
+    void setExecutionMode(mode);
   });
 });
 

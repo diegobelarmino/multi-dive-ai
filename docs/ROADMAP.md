@@ -1,12 +1,14 @@
 # Roadmap — MultiDive AI
 
-Status: **Phase 0 complete; Phase 1 in progress** — real Windows capture and a persistent
-change-gated loop are validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback,
-1280×720 JPEG; release steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly).
-The DeepSeek dry-run planner streams over real HTTP/SSE (`mda-provider` + `mda-session`)
-into the Tauri UI with opt-in screenshots and safety classification. Plan generation never
-executes anything; separately, approved steps of the last plan can be executed in Drive
-mode with per-step approval and backend-enforced confirmation.
+Status: **Phase 0 complete; Phase 1 complete except fixture tests/latency instrumentation;
+Phase 2 in progress** — real Windows capture and a persistent change-gated loop are
+validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback, 1280×720 JPEG; release
+steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly). The DeepSeek
+dry-run planner streams over real HTTP/SSE (`mda-provider` + `mda-session`) into the Tauri
+UI with opt-in screenshots and safety classification. Plan generation never executes
+anything; separately, approved steps of the last plan can be executed in **Background**
+(UI Automation patterns, no mouse/keyboard injection) or **Drive** (SendInput on the
+foreground target) with per-step approval and backend-enforced confirmation.
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -24,7 +26,7 @@ mode with per-step approval and backend-enforced confirmation.
 - [x] UI "Capturar tela agora" preview with backend/resolution/latency chips and in-memory base64 frame
 - [x] Persistent WGC/D3D11 session + change-gated loop (~4 fps, latest-frame-wins draining, heartbeat) with GDI fallback; `stream_probe` validated in debug and release
 - [x] Tauri perception controller (`start_perception`/`stop_perception`/status/latest frame, `perception://frame` + `perception://ended` events) and UI "Iniciar percepção" live preview with per-frame telemetry
-- [ ] UI Automation cached snapshots (exclude password/values; map elements)
+- [x] UI Automation bounded snapshots (`mda-win/src/uia.rs`: BFS depth 1–6 / up to 200 nodes, password fields expose no name/id, `ValuePattern.CurrentValue` never read, cached in memory per target/plan with invalidation on target change) and UI "Inspecionar alvo (UIA)" card
 - [ ] Native overlay controller (transparent always-on-top window + rings/annotations)
 - [x] Dry-run loop with DeepSeek `deepseek-flash` streaming over SSE (real HTTP/SSE transport)
 - [x] `mda-provider` streaming clients: blocking `DeepSeekClient` (`ureq` 2 + rustls) and cancellable async `DeepSeekAsyncClient` (`reqwest` 0.12 rustls + tokio, abort flags polled at least every 25 ms, stalled-mock cancel tests <450 ms); shared HTTPS remote / loopback-only HTTP policy, no redirects, wall-clock deadline (60 s in Tauri), 2 MiB response and 1 MiB SSE buffer caps, sanitized/truncated errors, local TCP mock tests
@@ -37,8 +39,8 @@ mode with per-step approval and backend-enforced confirmation.
 - [x] `mda-win/src/input.rs` foreground executor: `ExternalTarget` observation (own process/invisible/empty title/shell classes rejected), target activation re-validated by exact HWND/foreground, SendInput Click/DoubleClick/RightClick/Move/Type (Unicode)/Key/Hotkey (modifiers + held-key cleanup)/Scroll/Wait, `WindowFromPoint` guard, double-Esc poll (600 ms) and foreground takeover abort; pure validation/mapping tests only (no real SendInput in automated tests)
 - [x] Drive approval UI: Preview/Drive sync, per-step "Executar", backend-issued single-use nonce for sensitive/destructive (5 s TTL, two clicks), fresh `SafetyGate` re-evaluation, target snapshot bound to handle+PID, executed steps cannot rerun, new plan invalidates old plan; `set_preview_mode` refused during execution
 - [ ] Keyboard/mouse low-level hooks (global hook; double-Esc poll + foreground takeover already covered by the executor monitor)
-- [ ] Background UIA patterns (invoke/toggle/selection/value) with target revalidation
-- [ ] Guide/Background modes (currently only Preview/Drive) and target preview before execution
+- [x] Background UIA patterns (`mda-win/src/uia.rs` + Tauri `execution_mode`): Click/DoubleClick via Invoke/Toggle/SelectionItem/ExpandCollapse, RightClick via ExpandCollapse, Scroll via ScrollPattern, Wait interruptible; target handle + PID + bounds revalidated before pattern calls, password/disabled/cross-process elements rejected, unsupported actions (Type/Key/Hotkey/Move/Done/Ask) rejected before COM; no SendInput/SetCursorPos/SetForegroundWindow
+- [ ] Guide mode (Preview/Background/Drive implemented) and target preview before execution
 - [ ] Permission onboarding + app exclusion/private-window mode
 
 ## Phase 3 — Voice & realtime

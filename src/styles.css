@@ -1239,6 +1239,17 @@ textarea::placeholder {
   box-shadow: 0 0 0 4px rgba(255, 200, 107, 0.12);
 }
 
+.plan-exec-bar.background {
+  border-color: rgba(92, 157, 255, 0.28);
+  background: rgba(92, 157, 255, 0.06);
+  color: #dbeaff;
+}
+
+.plan-exec-bar.background::before {
+  background: var(--blue);
+  box-shadow: 0 0 0 4px rgba(92, 157, 255, 0.12);
+}
+
 .plan-exec-btn {
   display: inline-flex;
   align-items: center;
@@ -1339,6 +1350,198 @@ textarea::placeholder {
   font-size: 0.8rem;
   line-height: 1.5;
   word-break: break-word;
+}
+
+/* ---------- UI Automation card ---------- */
+
+.uia-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 22px;
+  border-radius: var(--radius-xl);
+  border: 1px solid rgba(92, 157, 255, 0.18);
+  background:
+    radial-gradient(620px 240px at 10% -20%, rgba(92, 157, 255, 0.1), transparent 65%),
+    linear-gradient(155deg, rgba(13, 22, 40, 0.86), rgba(7, 12, 24, 0.84));
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  backdrop-filter: blur(18px);
+}
+
+.uia-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.uia-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  max-width: 760px;
+}
+
+.uia-title .card-icon {
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+}
+
+.uia-title .eyebrow {
+  margin-bottom: 4px;
+  color: #9ec4ff;
+  font-size: 0.66rem;
+}
+
+.uia-title h2 {
+  margin: 0;
+  font-size: 1.12rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+.uia-title p {
+  margin: 5px 0 0;
+  font-size: 0.8rem;
+  line-height: 1.55;
+  color: var(--text-soft);
+}
+
+.uia-title p strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.uia-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.uia-btn {
+  width: auto;
+  padding: 9px 13px;
+  border-radius: 11px;
+  font-size: 0.77rem;
+}
+
+.uia-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.uia-meta[hidden],
+.uia-list[hidden],
+.uia-empty[hidden] {
+  display: none;
+}
+
+.uia-empty {
+  padding: 13px 14px;
+  border-radius: 13px;
+  border: 1px dashed rgba(148, 180, 220, 0.2);
+  background: rgba(8, 12, 24, 0.35);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.uia-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: 8px;
+  max-height: 300px;
+  overflow: auto;
+  padding-right: 2px;
+}
+
+.uia-element {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 11px;
+  border-radius: 11px;
+  border: 1px solid rgba(148, 180, 220, 0.12);
+  background: rgba(255, 255, 255, 0.026);
+  min-width: 0;
+}
+
+.uia-element.password {
+  border-color: rgba(255, 200, 107, 0.26);
+  background: rgba(255, 200, 107, 0.045);
+}
+
+.uia-element-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.uia-role {
+  font-family: var(--mono);
+  font-size: 0.64rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #b9d7ff;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: rgba(92, 157, 255, 0.11);
+  border: 1px solid rgba(92, 157, 255, 0.18);
+}
+
+.uia-id {
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uia-name {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uia-bounds {
+  font-family: var(--mono);
+  font-size: 0.62rem;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.uia-patterns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.uia-pattern {
+  font-family: var(--mono);
+  font-size: 0.6rem;
+  color: #9fe8d8;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(88, 245, 212, 0.08);
+  border: 1px solid rgba(88, 245, 212, 0.14);
+}
+
+.uia-pattern.none {
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(148, 180, 220, 0.1);
 }
 
 /* ---------- Capture card ---------- */

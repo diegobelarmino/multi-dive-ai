@@ -121,9 +121,10 @@ Traits para:
 ### `mda-win` — captura e execução aprovada
 - Captura: WGC + D3D11 com fallback GDI, JPEG em memória, change gate e frame ring
   (detalhes na implementação e nos testes do crate).
-- `input.rs`: `ExternalTarget` (handle, PID, título) e `external_foreground_target()`,
-  que ignora o próprio app, janelas invisíveis/sem título e as classes shell
-  (`Progman`, `WorkerW`, `Shell_TrayWnd`).
+- `input.rs`: `ExternalTarget` (handle, PID, título e retângulo da janela) e
+  `external_foreground_target()`, que ignora o próprio app, janelas invisíveis/sem título
+  e as classes shell (`Progman`, `WorkerW`, `Shell_TrayWnd`). `same_window` exige handle,
+  PID e bounds iguais (janela movida/redimensionada invalida o plano).
 - `execute_action(action, target, monitor)`: valida ação/campos/teclas **antes** de
   qualquer injeção; converte coordenadas normalizadas 0..1000 usando origem/tamanho do
   monitor; suporta Click, DoubleClick, RightClick, Move, Type (Unicode UTF-16), Key,
@@ -138,6 +139,23 @@ Traits para:
 - Testes são puros (mapeamento de ponto, parsing de teclas/atalhos, rejeição de alvo/ação
   inválidos antes da injeção, observação de foreground nunca retorna o próprio processo);
   a injeção real via SendInput não é exercitada por testes automatizados.
+- `uia.rs` — **UI Automation (modo Background)**:
+  - `snapshot_target(target, max_depth, max_nodes)`: BFS limitado (profundidade 1–6, até
+    200 nós; o Tauri passa 4/80; nomes/ids truncados em 120/80 chars) na árvore ControlView
+    do alvo; nunca lê `ValuePattern.CurrentValue`; campos de senha só expõem
+    `isPassword = true` sem nome/id. Cacheado em memória por alvo/plano e invalidado quando
+    o alvo ou o plano muda.
+  - `execute_action_background(action, target, monitor)`: não chama `SendInput`,
+    `SetCursorPos` nem `SetForegroundWindow`. Revalida handle + PID + bounds antes das
+    chamadas de padrão e rejeita Type/Key/Hotkey/Move/Done/Ask antes do COM (use Drive).
+    Suporta Click/DoubleClick (Invoke → Toggle → SelectionItem → ExpandCollapse),
+    RightClick (ExpandCollapse quando recolhido), Scroll (ScrollPattern vertical: ~5% por
+    passo, clamp 0–100, com fallback de incremento) e Wait (0–5000 ms em fatias de 25 ms)
+    interrompível por `Esc` 2×. Área em branco não cai no elemento raiz/janela. Elementos
+    de senha, desabilitados ou de outro processo são rejeitados. Testes puros cobrem
+    limites, mapeamento de control types/padrões, escolha do menor elemento contendo o
+    ponto e rejeição de alvo/ação antes do COM; ações Background reais ainda precisam de
+    verificação manual em apps reais.
 
 ## Fluxo da sessão
 
@@ -186,33 +204,46 @@ Traits para:
    passos, alvo aprovado). Um novo plano limpa o anterior; geração de plano e execução são
    serializadas por `ExecutionState.phase` (idle/planning/executing, com guard RAII).
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` só
-   aceita modo **Drive** (`preview_only=false`), token não vazio e fase idle. Valida id do
-   plano/token, passo existente e não executado, não `Blocked`/`Done`/`Ask`, reavalia a ação
-   com o `SafetyGate` atual e exige que o alvo salvo (handle + PID) ainda seja a janela
-   externa em foco; senão é preciso gerar um novo plano. Só o monitor principal é usado.
+   aceita modo **Background** ou **Drive** (nunca Preview), token não vazio e fase idle.
+   Valida id do plano/token, passo existente e não executado, não `Blocked`/`Done`/`Ask`,
+   reavalia a ação com o `SafetyGate` atual e exige que o alvo salvo (handle + PID + bounds)
+   ainda seja o alvo externo atual; senão é preciso gerar um novo plano. Só o monitor
+   principal é usado. `set_execution_mode` alterna Preview/Background/Drive sob lock e é
+   recusado durante execução; `set_preview_mode` permanece como alias Preview/Drive.
 3. Bloqueado nunca executa. `Allow` executa no clique explícito em **Executar**.
-   Sensível/destrutivo retorna `needs_confirmation` com um nonce de uso único emitido pelo
-   backend (validade 5 s, um por plano, ligado a sequência+nonce); o segundo clique envia
-   `confirmRisk=true` + nonce válido e consome o nonce. `confirmRisk=true` isolado é
-   rejeitado — a confirmação em duas etapas é garantida no backend, não só na UI.
-4. A execução roda em thread bloqueante (`execute_action`); o passo marcado como executado
-   não roda de novo e o resultado retorna `ExecuteOutcome` (`executed`|`needs_confirmation`,
-   mensagem, duração, título do alvo, eventos de input, token). Erros do executor viram
-   mensagens PT na UI.
-5. `Esc` duas vezes (600 ms) ou troca de foco interrompem e liberam modificadores; um passo
-   executado durante o qual o plano mudou retorna erro pedindo novo plano. `set_preview_mode`
-   recusa trocar o modo durante execução.
+   Sensível/destrutivo retorna `needs_confirmation` com um nonce de uso único de 128 bits
+   (OS-random) emitido pelo backend (validade 5 s, um por plano, ligado a sequência+nonce;
+   tentativa falha invalida o nonce); o segundo clique envia `confirmRisk=true` + nonce
+   válido e consome o nonce. `confirmRisk=true` isolado é rejeitado — a confirmação em duas
+   etapas é garantida no backend, não só na UI.
+4. A execução roda em thread bloqueante: em **Drive** chama `execute_action` (SendInput);
+   em **Background** chama `execute_action_background` (padrões UIA, sem mover o mouse ou
+   injetar teclado; passos de teclado/movimento são desabilitados na UI e rejeitados no
+   backend). O passo marcado como executado não roda de novo e o resultado retorna
+   `ExecuteOutcome` (`executed`|`needs_confirmation`, mensagem, duração, título do alvo,
+   eventos de input, token). Erros do executor viram mensagens na UI.
+5. Em Drive, `Esc` duas vezes (600 ms) ou troca de foco interrompem e liberam modificadores;
+   em Background, `Esc` 2× interrompe cliques/scroll/espera e o alvo é revalidado por
+   handle/PID/bounds. Um passo executado durante o qual o plano mudou retorna erro pedindo
+   novo plano. A barra de execução da UI mostra dicas por modo e a barra lateral indica
+   Preview/Background/Drive ativo; o botão **Guide** fica desabilitado até o overlay nativo.
+   O cartão "Árvore acessível do alvo" chama `get_uia_snapshot(refresh?)` sob demanda
+   (snapshot cacheado em memória e invalidado quando o alvo/plano muda; nada de valores ou
+   frames é logado).
 
 ## Segurança e privacidade
 
 - Modelo nunca pode aprovar a si mesmo; confirmação vem do usuário/UI.
 - Bloqueio de `type` em campos de senha e comandos destrutivos; modo `Preview` não
-  injeta input; `Drive` exige consentimento explícito e é o único modo que executa.
+  executa nada; `Background` usa apenas padrões UIA sem injeção de input; `Drive` exige
+  consentimento explícito para SendInput no alvo em primeiro plano.
 - Execução aprovada é fail-closed: confirmação em duas etapas com nonce emitido pelo
   backend (5 s, uso único) para sensível/destrutivo, reavaliação fresca do `SafetyGate`,
-  vínculo ao alvo em foco (handle + PID), `WindowFromPoint` em cliques/scroll, limpeza de
-  modificadores e interrupção por `Esc` 2× em 600 ms ou troca de foco. Bloqueados nunca
-  rodam; o próprio app e a shell nunca são alvo.
+  vínculo ao alvo em foco (handle + PID + bounds), `WindowFromPoint` em cliques/scroll no
+  Drive, limpeza de modificadores e interrupção por `Esc` 2× em 600 ms ou troca de foco.
+  Background revalida handle/PID/bounds, rejeita campos de senha/desabilitados/outro
+  processo e não ativa a janela. Snapshots UIA nunca leem valores nem nome/id de senhas.
+  Bloqueados nunca rodam; o próprio app e a shell nunca são alvo.
 - Chaves apenas em env ou cofre do SO; saída de CLI redigida; logs de auditoria sem segredos.
   Hoje o plano dry-run lê somente `DEEPSEEK_API_KEY`; a UI do Credential Manager/DPAPI
   permanece como passo futuro.
@@ -242,11 +273,16 @@ Traits para:
   bytes, deadline, redirects, sanitização de erros, cancelamento em servidor travado <450 ms)
   e loop dry-run com transporte fake; `mda-safety` testa `set_preview_only` preservando
   termos sensíveis customizados.
-- `mda-win::input` puro: mapeamento de ponto, parsing de teclas/atalhos, rejeição de
-  ação/alvo inválidos antes de injetar, observação de foreground sem o próprio processo
-  (sem SendInput real).
-- Tauri: testes de aprovação/execução (nonce de duas etapas, alvo, fases, plano alterado)
-  e de `set_preview_mode`.
+- `mda-win::input` puro: mapeamento de ponto, parsing de teclas/atalhos, vínculo do alvo
+  a handle/PID/bounds, rejeição de ação/alvo inválidos antes de injetar, observação de
+  foreground sem o próprio processo (sem SendInput real).
+- `mda-win::uia` puro: limites do snapshot, catálogo de control types/padrões, escolha do
+  menor elemento contendo o ponto, direção/clamp do scroll, rejeição de ações não
+  suportadas e validação de alvo antes do COM (sem acionar padrões reais). O exemplo
+  `cargo run -p mda-win --example uia_probe` faz apenas leitura de um snapshot real; ações
+  UIA ao vivo ainda precisam de verificação manual em apps reais.
+- Tauri: testes de aprovação/execução (nonce de duas etapas, alvo, fases, plano alterado),
+  modos Preview/Background/Drive, e de `set_preview_mode`.
 - Integração: provedor fake + desktop fake; fixture de janela Windows para captura/UIA/SendInput.
 - Windows CI: type-check + testes de plataforma em desktop real quando habilitado.
 - Frontend: `tsc --noEmit` + build Vite; smoke visual/manual.
@@ -261,6 +297,9 @@ Traits para:
 - Latência de nuvem (DeepSeek) é variável; mitigar com captura change-gated, downscale,
   comandos locais instantâneos, streaming incremental e decisor rápido local. O plano
   dry-run tem deadline de 60 s e limites de bytes; streams longos são truncados.
+- No Background, a automação depende dos padrões UIA expostos por cada app (nem todo
+  controle oferece Invoke/Toggle/Scroll); quando o padrão falta, a saída é o Drive ou
+  gerar novo plano. Ações UIA reais não são cobertas por testes automatizados.
 - Portar macOS/Linux não é apenas recompilar: captura, permissões, acessibilidade e
   injeção de input exigem backends nativos por SO (ver `docs/ROADMAP.md`).
 

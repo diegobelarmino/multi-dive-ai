@@ -13,6 +13,7 @@ use mda_session::{
 };
 use mda_win::input::{execute_action, external_foreground_target, ExternalTarget, InputError};
 use mda_win::pipeline::EmitReason;
+use mda_win::uia::{execute_action_background, snapshot_target, AccessibilitySnapshot};
 use mda_win::{
     run_capture_stream, CaptureBackend, StreamControl, StreamOptions, StreamStats, StreamSummary,
     WindowsCapture,
@@ -24,9 +25,41 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutionMode {
+    Preview,
+    Background,
+    Drive,
+}
+
+impl ExecutionMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Preview => "preview",
+            Self::Background => "background",
+            Self::Drive => "drive",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "preview" => Ok(Self::Preview),
+            "background" => Ok(Self::Background),
+            "drive" => Ok(Self::Drive),
+            other => Err(format!(
+                "Modo de execução inválido: `{other}` (use preview, background ou drive)."
+            )),
+        }
+    }
+
+    fn is_preview(self) -> bool {
+        matches!(self, Self::Preview)
+    }
+}
+
 struct AppState {
     safety: Mutex<SafetyGate>,
-    preview_only: Mutex<bool>,
+    execution_mode: Mutex<ExecutionMode>,
     perception: Arc<PerceptionShared>,
     capture_thread: Mutex<Option<ActiveCapture>>,
     dry_run: Arc<DryRunShared>,
@@ -37,7 +70,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             safety: Mutex::new(SafetyGate::new(PolicyConfig::default())),
-            preview_only: Mutex::new(true),
+            execution_mode: Mutex::new(ExecutionMode::Preview),
             perception: Arc::new(PerceptionShared::default()),
             capture_thread: Mutex::new(None),
             dry_run: Arc::new(DryRunShared::default()),
@@ -57,9 +90,10 @@ struct ExecutionState {
     /// 0 idle, 1 planning, 2 executing — serializes plan generation and
     /// approved execution so they cannot overlap.
     phase: Arc<AtomicU8>,
-    /// Serializes `set_preview_mode` against execution phase acquisition and
-    /// its mode/gate snapshot.
+    /// Serializes mode changes against execution phase acquisition and its
+    /// mode/gate snapshot.
     mode_lock: Mutex<()>,
+    last_uia_snapshot: Mutex<Option<AccessibilitySnapshot>>,
 }
 
 #[derive(Clone)]
@@ -386,6 +420,7 @@ struct AppInfo {
     screen_model: &'static str,
     api_key_present: bool,
     preview_only: bool,
+    execution_mode: &'static str,
     features: Vec<FeatureView>,
 }
 
@@ -415,11 +450,11 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
     } else {
         config.base_url.clone()
     };
-    let preview_only = state
-        .preview_only
+    let execution_mode = *state
+        .execution_mode
         .lock()
-        .map(|guard| *guard)
-        .unwrap_or(true);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let preview_only = execution_mode.is_preview();
 
     AppInfo {
         name: "MultiDive AI",
@@ -432,6 +467,7 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
         screen_model: DEFAULT_DEEPSEEK_MODEL,
         api_key_present,
         preview_only,
+        execution_mode: execution_mode.as_str(),
         features: vec![
             FeatureView {
                 id: "safety",
@@ -460,9 +496,9 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
             },
             FeatureView {
                 id: "input",
-                label: "Executor aprovado (SendInput · Drive)",
+                label: "Execução aprovada: Drive SendInput + Background UIA",
                 status: "ready",
-                detail: "Execução por passo com aprovação explícita, alvo em primeiro plano revalidado; Esc 2× ou troca de foco interrompem. UI Automation em background fica para a próxima fase.",
+                detail: "Drive injeta input no alvo em primeiro plano (HWND exato, WindowFromPoint, Esc 2×/troca de foco). Background usa UI Automation (Invoke/Toggle/Selection/Expand/Scroll) sem mover o mouse. Guide/overlay ficam para a próxima fase.",
             },
             FeatureView {
                 id: "voice",
@@ -491,9 +527,9 @@ fn dry_run_intent(text: String, state: State<AppState>) -> DryRunResult {
     let trimmed = text.trim().to_string();
     let redacted = redact_sensitive(&trimmed);
     let preview_only = state
-        .preview_only
+        .execution_mode
         .lock()
-        .map(|guard| *guard)
+        .map(|guard| guard.is_preview())
         .unwrap_or(true);
     let gate = state
         .safety
@@ -555,10 +591,9 @@ fn dry_run_intent(text: String, state: State<AppState>) -> DryRunResult {
     }
 }
 
-#[tauri::command]
-fn set_preview_mode(enabled: bool, state: State<AppState>) -> Result<bool, String> {
+fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<ExecutionMode, String> {
     let execution = state.execution.clone();
-    let _mode = execution
+    let _mode_lock = execution
         .mode_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -570,13 +605,32 @@ fn set_preview_mode(enabled: bool, state: State<AppState>) -> Result<bool, Strin
             .safety
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        gate.set_preview_only(enabled);
+        gate.set_preview_only(mode.is_preview());
     }
-    let mut preview = state
-        .preview_only
+    let mut current = state
+        .execution_mode
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    *preview = enabled;
+    *current = mode;
+    Ok(mode)
+}
+
+#[tauri::command]
+fn set_execution_mode(mode: String, state: State<AppState>) -> Result<String, String> {
+    let parsed = ExecutionMode::parse(&mode)?;
+    let applied = apply_execution_mode(parsed, &state)?;
+    Ok(applied.as_str().to_string())
+}
+
+/// Compatibility alias: Preview (true) or Drive (false).
+#[tauri::command]
+fn set_preview_mode(enabled: bool, state: State<AppState>) -> Result<bool, String> {
+    let mode = if enabled {
+        ExecutionMode::Preview
+    } else {
+        ExecutionMode::Drive
+    };
+    apply_execution_mode(mode, &state)?;
     Ok(enabled)
 }
 
@@ -1478,6 +1532,9 @@ async fn run_dry_run_plan(
                 if let Ok(mut slot) = execution.last_plan.lock() {
                     *slot = Some(stored);
                 }
+                if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+                    *cache = None;
+                }
             }
             let steps: Vec<PlanStepEvent> = report
                 .steps
@@ -1535,6 +1592,63 @@ fn cancel_dry_run(state: State<AppState>) -> bool {
     }
 }
 
+#[tauri::command]
+async fn get_uia_snapshot(
+    refresh: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<AccessibilitySnapshot, String> {
+    let execution = state.execution.clone();
+    if !refresh.unwrap_or(false) {
+        let target_opt = execution
+            .last_target
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let target_usable = target_opt
+            .as_ref()
+            .is_some_and(|target| target.handle_is_valid());
+        if !target_usable {
+            if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+                *cache = None;
+            }
+        } else if let Ok(cache) = execution.last_uia_snapshot.lock() {
+            if let Some(cached) = cache.clone() {
+                return Ok(cached);
+            }
+        }
+    }
+    let target = execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .ok_or_else(|| {
+            "Nenhuma janela externa em foco registrada como alvo. Alt-tabe para a janela alvo, volte ao app e tente novamente."
+                .to_string()
+        })?;
+    let snapshot_result =
+        tauri::async_runtime::spawn_blocking(move || snapshot_target(&target, 4, 80))
+            .await
+            .map_err(|err| format!("Tarefa de acessibilidade falhou: {err}"))?;
+    match snapshot_result {
+        Ok(snapshot) => {
+            if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+                *cache = Some(snapshot.clone());
+            }
+            Ok(snapshot)
+        }
+        Err(err) => {
+            if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+                *cache = None;
+            }
+            Err(match err {
+                InputError::UiAutomation(reason) => format!("UI Automation: {reason}"),
+                other => other.to_string(),
+            })
+        }
+    }
+}
+
 /// Execute one explicitly approved step from the last completed dry-run plan
 /// in Drive mode. Blocked steps never run; sensitive/destructive/sensitive
 /// steps require `confirm_risk=true` (second confirmation). The target is the
@@ -1553,19 +1667,19 @@ async fn execute_plan_step(
     let execution = state.execution.clone();
     // Reserve the execution phase and snapshot the mode/gate under the same
     // lock used by `set_preview_mode`, so a Preview switch cannot interleave.
-    let (phase_guard, gate) = {
+    let (phase_guard, gate, mode) = {
         let _mode = execution
             .mode_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let phase_guard = ExecutionPhaseGuard::begin_execution(&execution)?;
-        let preview_only = *state
-            .preview_only
+        let mode = *state
+            .execution_mode
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if preview_only {
+        if mode.is_preview() {
             return Err(
-                "Modo Preview ativo: ative o modo Drive antes de executar ações no desktop."
+                "Modo Preview ativo: ative Background ou Drive antes de executar ações."
                     .to_string(),
             );
         }
@@ -1575,7 +1689,7 @@ async fn execute_plan_step(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .config()
             .clone();
-        (phase_guard, SafetyGate::new(policy))
+        (phase_guard, SafetyGate::new(policy), mode)
     };
     let Some(token) = client_token
         .as_deref()
@@ -1665,7 +1779,15 @@ async fn execute_plan_step(
     let (result, _phase_guard) = tauri::async_runtime::spawn_blocking(move || {
         // The phase guard travels with the worker so dropping the command
         // future cannot free the execution slot while input is still injected.
-        let result = execute_action(&action_worker, &target_worker, &monitor);
+        let result = match mode {
+            ExecutionMode::Background => {
+                execute_action_background(&action_worker, &target_worker, &monitor)
+            }
+            ExecutionMode::Drive => execute_action(&action_worker, &target_worker, &monitor),
+            ExecutionMode::Preview => Err(InputError::InvalidAction(
+                "Modo Preview não executa ações.".to_string(),
+            )),
+        };
         (result, phase_guard)
     })
     .await
@@ -1695,11 +1817,19 @@ async fn execute_plan_step(
                         .to_string(),
                 );
             }
+            let mode_label = match mode {
+                ExecutionMode::Background => "em Background (UI Automation)",
+                ExecutionMode::Drive => "em Drive (SendInput)",
+                ExecutionMode::Preview => "em Preview",
+            };
             Ok(ExecuteOutcome {
                 plan_id,
                 sequence,
                 status: "executed".to_string(),
-                message: format!("Passo {sequence} executado no alvo \"{}\".", target.title()),
+                message: format!(
+                    "Passo {sequence} executado {mode_label} no alvo \"{}\".",
+                    target.title()
+                ),
                 duration_ms,
                 target_title,
                 input_events: report.input_events,
@@ -1723,6 +1853,9 @@ async fn execute_plan_step(
             InputError::Injection(reason) => format!("Falha ao injetar input: {reason}"),
             InputError::UnsupportedKey(reason) => {
                 format!("Tecla ou atalho não suportado: {reason}")
+            }
+            InputError::UiAutomation(reason) => {
+                format!("UI Automation falhou: {reason}")
             }
         }),
     }
@@ -1756,7 +1889,15 @@ pub fn run() {
             std::thread::sleep(Duration::from_millis(120));
             if let Some(target) = external_foreground_target() {
                 if let Ok(mut guard) = tracker_state.last_target.lock() {
+                    let changed = guard
+                        .as_ref()
+                        .is_none_or(|previous| !previous.same_window(&target));
                     *guard = Some(target);
+                    if changed {
+                        if let Ok(mut cache) = tracker_state.last_uia_snapshot.lock() {
+                            *cache = None;
+                        }
+                    }
                 }
             }
         });
@@ -1766,6 +1907,8 @@ pub fn run() {
             get_app_info,
             dry_run_intent,
             set_preview_mode,
+            set_execution_mode,
+            get_uia_snapshot,
             check_ocm,
             describe_action_kind,
             list_displays,
@@ -1789,8 +1932,40 @@ mod tests {
     #[test]
     fn initial_state_is_preview_only() {
         let state = AppState::default();
-        assert!(*state.preview_only.lock().unwrap());
+        assert_eq!(
+            *state.execution_mode.lock().unwrap(),
+            ExecutionMode::Preview
+        );
         assert!(state.safety.lock().unwrap().config().preview_only);
+    }
+
+    #[test]
+    fn execution_mode_parses_and_applies_under_phase_lock() {
+        assert_eq!(
+            ExecutionMode::parse(" Background ").unwrap(),
+            ExecutionMode::Background
+        );
+        assert_eq!(ExecutionMode::parse("DRIVE").unwrap(), ExecutionMode::Drive);
+        assert!(ExecutionMode::parse("guide").is_err());
+        let state = AppState::default();
+        let running = ExecutionPhaseGuard::begin_execution(&state.execution).unwrap();
+        assert!(apply_execution_mode(ExecutionMode::Drive, &state).is_err());
+        drop(running);
+        assert_eq!(
+            apply_execution_mode(ExecutionMode::Background, &state).unwrap(),
+            ExecutionMode::Background
+        );
+        assert!(!state.safety.lock().unwrap().config().preview_only);
+        assert_eq!(
+            *state.execution_mode.lock().unwrap(),
+            ExecutionMode::Background
+        );
+        apply_execution_mode(ExecutionMode::Preview, &state).unwrap();
+        assert!(state.safety.lock().unwrap().config().preview_only);
+        assert_eq!(
+            *state.execution_mode.lock().unwrap(),
+            ExecutionMode::Preview
+        );
     }
 
     #[test]

@@ -47,20 +47,30 @@ code comments, commit messages, and technical docs are in English unless noted.
   logged, cached or persisted). Keep the 24-step / 48k stream-char / 4000 goal-char bounds
   and `cancel_dry_run` working. Tests use local TCP mock servers / fake transports, not the
   real API.
-- **Approved execution (`mda-win/src/input.rs` + Tauri):** `run_dry_run_plan` itself never
-  injects input; execution is the separate `execute_plan_step` command and only works in
-  Drive mode (`preview_only=false`). Never weaken these invariants: fresh `SafetyGate`
-  re-evaluation, `Blocked`/`Done`/`Ask` never executed, backend-enforced two-step
-  confirmation (single-use nonce, 5 s TTL) for sensitive/destructive — `confirmRisk=true`
-  alone must stay rejected, target snapshot (handle + PID) must match the current external
-  foreground window (otherwise require a new plan), exact foreground HWND + `WindowFromPoint`
-  checks, modifier cleanup, and abort on double-Esc (600 ms) or focus takeover. Plan and
-  execution are serialized by `ExecutionState.phase`; a new plan invalidates the old plan;
-  `set_preview_mode` must refuse toggling during execution and preserve custom sensitive
-  terms. Tests must remain pure (point mapping, key/hotkey parsing, invalid
-  target/action rejection before injection, foreground observation never own process); do
-  not add automated tests that inject real SendInput; actual Windows injection is validated
-  manually only.
+- **Approved execution (`mda-win/src/input.rs`, `uia.rs` + Tauri):** `run_dry_run_plan`
+  itself never injects input; execution is the separate `execute_plan_step` command and
+  only works outside Preview (`ExecutionMode::{Preview,Background,Drive}`;
+  `set_execution_mode` validates the string, `set_preview_mode(true/false)` is the
+  Preview/Drive alias). Never weaken these invariants: fresh `SafetyGate` re-evaluation,
+  `Blocked`/`Done`/`Ask` never executed, backend-enforced two-step confirmation (single-use
+  nonce, 5 s TTL) for sensitive/destructive — `confirmRisk=true` alone must stay rejected,
+  target snapshot (handle + PID + window bounds) must match the current external foreground
+  target (otherwise require a new plan), and plan/execution are serialized by
+  `ExecutionState.phase`. **Drive** additionally keeps exact foreground HWND +
+  `WindowFromPoint` checks, modifier cleanup, and abort on double-Esc (600 ms) or focus
+  takeover. **Background** (`uia.rs`) must stay injection-free: no `SendInput`,
+  `SetCursorPos` or `SetForegroundWindow`; it revalidates target handle + PID + bounds
+  before pattern calls, rejects Type/Key/Hotkey/Move/Done/Ask before COM, rejects
+  password/disabled/cross-process elements, and only uses Invoke/Toggle/SelectionItem/
+  ExpandCollapse/Scroll patterns plus an interruptible Wait. Snapshots are bounded
+  (depth 1–6, ≤200 nodes, names/ids truncated), never read `ValuePattern.CurrentValue`
+  and never expose password field names/ids; cached snapshots are invalidated when the
+  target or plan changes. A new plan invalidates the old plan; mode changes must be
+  refused during execution and preserve custom sensitive terms. Tests must remain pure (point
+  mapping, key/hotkey parsing, snapshot limits/mapping, invalid target/action rejection
+  before injection/COM, foreground observation never own process); do not add automated
+  tests that inject real SendInput or drive real UIA actions; actual Windows injection is
+  validated manually only.
 
 ## Layout
 
@@ -85,7 +95,9 @@ code comments, commit messages, and technical docs are in English unless noted.
   logic stays platform-independent and unit-tested); `input.rs` provides
   `ExternalTarget`/`external_foreground_target` and the approved SendInput executor
   `execute_action` (target activation, foreground/point guards, double-Esc + takeover
-  abort; pure validation/mapping tests only)
+  abort; pure validation/mapping tests only); `uia.rs` provides bounded UI Automation
+  snapshots (`snapshot_target`, `examples/uia_probe.rs`) and the Background-mode executor
+  `execute_action_background` (control patterns only, no input injection)
 - `docs/` — architecture, clean-room record and roadmap (PT + EN where applicable)
 
 ## opencode-master usage

@@ -101,8 +101,8 @@
             </div>
             <div class="mode-switch" role="group" aria-label="Modo de execução">
               <button class="mode-btn active" data-mode="preview" type="button">Preview</button>
-              <button class="mode-btn" data-mode="guide" type="button" disabled title="Disponível na Fase 2">Guide</button>
-              <button class="mode-btn" data-mode="background" type="button" disabled title="Disponível na Fase 2">Background</button>
+              <button class="mode-btn" data-mode="guide" type="button" disabled title="Guide com overlay nativo entra na próxima fase">Guide</button>
+              <button class="mode-btn" data-mode="background" type="button" title="Background: UI Automation (clique/scroll) sem mover o mouse">Background</button>
               <button class="mode-btn" data-mode="drive" type="button" title="Modo Drive: execução real somente com aprovação explícita por passo">Drive</button>
             </div>
           </div>
@@ -174,7 +174,7 @@
               <div>
                 <span class="eyebrow">Fase 1 · raciocínio em nuvem</span>
                 <h2>Plano dry-run com DeepSeek</h2>
-                <p>Envia o frame + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate. Planejar nunca executa: em <strong>Drive</strong>, passos aprovados podem rodar um a um, com confirmação e janela alvo em primeiro plano.</p>
+                <p>Envia o frame + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate. Planejar nunca executa: em <strong>Background</strong>, passos aprovados usam UI Automation sem mover o mouse; em <strong>Drive</strong>, input real com confirmação e janela alvo em primeiro plano.</p>
               </div>
             </div>
             <div class="plan-state-wrap">
@@ -200,7 +200,7 @@
             </div>
             <div>
               <strong>Nenhum plano gerado ainda</strong>
-              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória. Para executar passos aprovados, ative <strong>Drive</strong> e aprove cada um.</span>
+              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória. Para executar passos aprovados, ative <strong>Background</strong> (UI Automation) ou <strong>Drive</strong> (input real) e aprove cada um.</span>
             </div>
           </div>
 
@@ -212,6 +212,30 @@
             <p class="plan-narrative" id="plan-narrative"></p>
             <div class="plan-summary" id="plan-summary"></div>
           </div>
+        </section>
+
+        <section class="uia-card" id="uia-section">
+          <div class="uia-head">
+            <div class="uia-title">
+              <div class="card-icon blue">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 19 7v6c0 4.2-2.6 6.8-7 8.5-4.4-1.7-7-4.3-7-8.5V7l7-3.5Z" stroke-linejoin="round"/><path d="M9 11.5h6M9 14.5h4" stroke-linecap="round"/></svg>
+              </div>
+              <div>
+                <span class="eyebrow">Fase 2 · UI Automation</span>
+                <h2>Árvore acessível do alvo</h2>
+                <p>Lê a árvore do último alvo externo <strong>sem capturar valores de senha</strong> (campos de senha e descendentes ficam sem nome/id). Nomes podem incluir títulos de abas/documentos; nada é gravado nem enviado à nuvem. Os padrões <code>Invoke</code>, <code>Toggle</code>, <code>SelectionItem</code>, <code>ExpandCollapse</code> e <code>Scroll</code> alimentam o modo <strong>Background</strong> sem mover o mouse ou injetar teclado.</p>
+              </div>
+            </div>
+            <div class="uia-actions">
+              <button class="ghost-btn uia-btn" id="uia-btn" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="6.2"/><path d="m16 16 4.5 4.5M11 8.2v5.6M8.2 11h5.6" stroke-linecap="round"/></svg>
+                <span>Inspecionar alvo (UIA)</span>
+              </button>
+            </div>
+          </div>
+          <div class="uia-meta" id="uia-meta" hidden></div>
+          <div class="uia-empty" id="uia-empty">Nenhuma árvore lida ainda — traga a janela alvo para frente uma vez, volte ao app e clique em “Inspecionar alvo (UIA)”.</div>
+          <div class="uia-list" id="uia-list" hidden></div>
         </section>
 
         <section class="capture-card" id="capture">

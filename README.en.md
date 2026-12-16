@@ -45,8 +45,9 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 - **Phase 0 complete:** Rust core, fail-closed safety gate, DeepSeek payload/SSE, allow-listed/redacted OCM bridge, elegant Tauri UI, CI, NSIS (~2.2 MiB) and MSI (~3.3 MiB) installers.
 - **Phase 1 in progress:** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, **persistent WGC session** and **change-gated loop (~4 fps + heartbeat)** validated on a 1920×1080 desktop; release steady-state capture ~3 ms + encode ~6 ms per emitted frame (~1 ms average tick). The UI includes on-demand preview and **live continuous perception** with telemetry, all in memory.
 - **DeepSeek dry-run planner:** real HTTP/SSE transport (`mda-provider` + `mda-session`) streaming `deepseek-flash` through the cancellable async client; the **Plano dry-run com DeepSeek** card shows each step with its safety-gate verdict (`allow`/`confirm`/`block`) and executes nothing during planning, with **opt-in** screenshot (off by default, fresh capture with the app window hidden), responsive `Cancelar` (the stream is dropped in ~25 ms) and one plan at a time. Cancelling before send uploads nothing; frames are not cached or persisted; the key stays in `DEEPSEEK_API_KEY` only.
-- **Approved execution (Drive):** in Drive mode each step of the last plan has an **Executar** button; sensitive/destructive steps require two-step confirmation (backend-issued nonce, 5 s), the target is the last external foreground window and is revalidated, and double-Esc or focus takeover interrupts. Blocked steps never run; nothing runs in Preview.
-- **Next:** UI Automation, native overlay, voice, OCM UI/MCP, low-level hooks and signing.
+- **Approved execution (Drive):** in Drive mode each step of the last plan has an **Executar** button; sensitive/destructive steps require two-step confirmation (backend-issued nonce, 5 s), the target is the last external foreground window and is revalidated (handle + PID + bounds), and double-Esc or focus takeover interrupts. Blocked steps never run; nothing runs in Preview.
+- **Background with UI Automation:** Background mode runs approved steps without moving the mouse or injecting keyboard input — click/double-click via `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`, right-click via `ExpandCollapse`, scroll via `ScrollPattern` and an interruptible `wait`. The **Árvore acessível do alvo** card reads a bounded UIA snapshot without exposing passwords or values; keyboard/movement still require Drive.
+- **Next:** native overlay/Guide, voice, OCM UI/MCP, low-level hooks, fixture tests and signing.
 
 ## Documentation
 
@@ -75,14 +76,15 @@ npm run tauri build  # Windows installer (NSIS/MSI)
 - Key: `DEEPSEEK_API_KEY` env var (env-only for now; Windows Credential Manager/DPAPI integration is a future step); never in repo files.
 - **Dry-run plan:** only sends the goal (plus, when the **opt-in** switch is on, a JPEG frame captured on the spot with the app window hidden) when you click **Plano DeepSeek**. Each planned action passes the safety gate and streams into the step list with risk and verdict; `plan://step` events are correlated per run (`planId`/`clientToken`) and deduplicated by sequence. The plan alone injects nothing into the desktop; cancelling before send uploads nothing. One plan at a time, with `Cancelar`; there is no frame cache and nothing is persisted.
 
-## Approved execution (Drive mode)
+## Approved execution (Background and Drive modes)
 
-- The app starts in **Preview** (default): nothing is injected into the desktop. Switching to **Drive** is explicit and is refused while an execution is running.
-- With a completed plan, each eligible step shows **Executar**; `Done`, `Ask` and `blocked` steps cannot run (blocked never runs).
-- Sensitive/destructive steps require **two steps**: the first click requests a backend-issued confirmation (single-use nonce, 5 s TTL); the second click confirms. `confirmRisk` alone is rejected and a step runs only once.
-- The target is the last external foreground window (kept in memory; never the app itself, invisible windows or the shell). Execution reactivates and revalidates the exact window (handle + PID), uses only the primary monitor and checks `WindowFromPoint` for clicks/scroll.
-- Double-Esc within 600 ms, focus takeover or losing the target interrupts execution and releases modifiers; if the target window or focus changes, a new plan is required.
-- Real injection uses Windows **SendInput**; automated tests cover only pure validation/mapping (no real input injection). A new plan invalidates the previous plan.
+- The app starts in **Preview** (default): nothing executes on the desktop. Modes are **Preview**, **Background** and **Drive** (**Guide** stays disabled until the native overlay); switching is explicit and refused while an execution is running. The Preview switch syncs Preview ↔ Drive.
+- With a completed plan, each eligible step shows **Executar**; `Done`, `Ask` and `blocked` steps cannot run (blocked never runs). A new plan invalidates the previous one and an executed step cannot run again.
+- Sensitive/destructive steps require **two steps**: the first click requests a backend-issued confirmation (128-bit single-use nonce, 5 s TTL; a failed attempt invalidates the nonce); the second click confirms. `confirmRisk` alone is rejected.
+- The target is the last external foreground window (kept in memory; never the app itself, invisible windows or the shell), identified by **handle + PID + window rect**: moving/resizing or switching windows/focus requires a new plan.
+- In **Drive** (SendInput), execution reactivates and revalidates the exact foreground window, uses only the primary monitor and checks `WindowFromPoint` for clicks/scroll; double-Esc within 600 ms, focus takeover or target loss abort and release modifiers.
+- In **Background**, the executor validates the target handle + PID + bounds and uses only UIA patterns (no `SendInput`, `SetCursorPos` or `SetForegroundWindow`), rejecting password fields, disabled/cross-process elements, blank areas and keyboard/movement actions (`type`/`key`/`hotkey`/`move` require Drive; the UI disables those steps in Background and the backend is authoritative). UIA snapshots are bounded (depth/nodes; the UI uses 4/up to 80), never read `ValuePattern.CurrentValue` and hide password names/ids.
+- Real injection (SendInput/UIA) runs on Windows only; automated tests cover pure validation/mapping/limits/gating (no real SendInput or UIA actions). Background actions and live UIA patterns still need manual verification against real apps.
 
 ## opencode-master integration
 

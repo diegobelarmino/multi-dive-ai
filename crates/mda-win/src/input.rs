@@ -17,6 +17,8 @@ pub struct ExternalTarget {
     handle: isize,
     pid: u32,
     title: String,
+    /// Window rectangle `(left, top, right, bottom)` at observation time.
+    bounds: (i32, i32, i32, i32),
 }
 
 impl ExternalTarget {
@@ -26,6 +28,16 @@ impl ExternalTarget {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Window rectangle `(left, top, right, bottom)` observed with the target.
+    pub fn bounds(&self) -> (i32, i32, i32, i32) {
+        self.bounds
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn handle(&self) -> isize {
+        self.handle
     }
 
     pub fn handle_is_valid(&self) -> bool {
@@ -42,17 +54,29 @@ impl ExternalTarget {
         }
     }
 
-    /// Identity check for approval binding: same top-level window and process.
+    /// Identity check for approval binding: same top-level window, process,
+    /// and exact window rectangle (a moved/resized window forces a new plan).
     pub fn same_window(&self, other: &Self) -> bool {
-        self.handle == other.handle && self.pid == other.pid
+        self.handle == other.handle && self.pid == other.pid && self.bounds == other.bounds
     }
 
     #[cfg(test)]
-    fn for_test(handle: isize, pid: u32, title: &str) -> Self {
+    pub(crate) fn for_test(handle: isize, pid: u32, title: &str) -> Self {
+        Self::for_test_with_bounds(handle, pid, title, (0, 0, 0, 0))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_bounds(
+        handle: isize,
+        pid: u32,
+        title: &str,
+        bounds: (i32, i32, i32, i32),
+    ) -> Self {
         Self {
             handle,
             pid,
             title: title.to_string(),
+            bounds,
         }
     }
 }
@@ -80,6 +104,8 @@ pub enum InputError {
     Injection(String),
     #[error("unsupported key or hotkey: {0}")]
     UnsupportedKey(String),
+    #[error("UI Automation failed: {0}")]
+    UiAutomation(String),
 }
 
 /// Observe the current OS foreground window, returning it only when it belongs
@@ -325,7 +351,7 @@ mod imp {
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HWND, POINT};
+    use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN,
@@ -333,9 +359,10 @@ mod imp {
         MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetCursorPos,
-        SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE, WHEEL_DELTA,
+        GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowRect,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+        SetCursorPos, SetForegroundWindow, ShowWindow, WindowFromPoint, GA_ROOT, SW_RESTORE,
+        WHEEL_DELTA,
     };
 
     const MAX_TYPE_CHUNK: usize = 64;
@@ -362,6 +389,20 @@ mod imp {
                 "target window handle now belongs to pid {owner_pid} (expected {})",
                 target.pid
             )));
+        }
+        let mut current_bounds = RECT::default();
+        if unsafe { GetWindowRect(window, &mut current_bounds) }.is_err()
+            || (
+                current_bounds.left,
+                current_bounds.top,
+                current_bounds.right,
+                current_bounds.bottom,
+            ) != target.bounds
+        {
+            return Err(InputError::TargetChanged(
+                "target window moved or resized since plan approval; generate a new plan"
+                    .to_string(),
+            ));
         }
         unsafe {
             if IsIconic(window).as_bool() {
@@ -444,10 +485,15 @@ mod imp {
                     return None;
                 }
             }
+            let mut bounds = RECT::default();
+            if GetWindowRect(window, &mut bounds).is_err() {
+                return None;
+            }
             Some(ExternalTarget {
                 handle: window.0 as isize,
                 pid,
                 title,
+                bounds: (bounds.left, bounds.top, bounds.right, bounds.bottom),
             })
         }
     }
@@ -1233,6 +1279,37 @@ mod tests {
             execute_action(&missing_text, &target, &mon),
             Err(InputError::InvalidAction(_))
         ));
+    }
+
+    #[test]
+    fn same_window_binds_handle_pid_and_bounds() {
+        let base = ExternalTarget::for_test_with_bounds(0x1234, 4242, "Doc", (10, 20, 810, 620));
+        let same = ExternalTarget::for_test_with_bounds(0x1234, 4242, "Doc", (10, 20, 810, 620));
+        assert!(base.same_window(&same));
+        assert_eq!(base.bounds(), (10, 20, 810, 620));
+
+        // Different title alone does not invalidate identity.
+        let other_title =
+            ExternalTarget::for_test_with_bounds(0x1234, 4242, "Renamed", (10, 20, 810, 620));
+        assert!(base.same_window(&other_title));
+
+        for different in [
+            ExternalTarget::for_test_with_bounds(0x1235, 4242, "Doc", (10, 20, 810, 620)),
+            ExternalTarget::for_test_with_bounds(0x1234, 4243, "Doc", (10, 20, 810, 620)),
+            ExternalTarget::for_test_with_bounds(0x1234, 4242, "Doc", (11, 20, 810, 620)),
+            ExternalTarget::for_test_with_bounds(0x1234, 4242, "Doc", (10, 21, 810, 620)),
+            ExternalTarget::for_test_with_bounds(0x1234, 4242, "Doc", (10, 20, 811, 620)),
+            ExternalTarget::for_test_with_bounds(0x1234, 4242, "Doc", (10, 20, 810, 621)),
+        ] {
+            assert!(
+                !base.same_window(&different),
+                "expected mismatch for {different:?}"
+            );
+        }
+
+        let default_bounds = ExternalTarget::for_test(0x1234, 4242, "Doc");
+        assert_eq!(default_bounds.bounds(), (0, 0, 0, 0));
+        assert!(!default_bounds.same_window(&base));
     }
 
     #[test]

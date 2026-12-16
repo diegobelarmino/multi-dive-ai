@@ -119,9 +119,10 @@ Traits for:
 ### `mda-win` — capture and approved execution
 - Capture: WGC + D3D11 with GDI fallback, in-memory JPEG, change gate and frame ring
   (details in the crate implementation and tests).
-- `input.rs`: `ExternalTarget` (handle, PID, title) and `external_foreground_target()`,
-  which ignores the app itself, invisible/untitled windows and the shell classes
-  (`Progman`, `WorkerW`, `Shell_TrayWnd`).
+- `input.rs`: `ExternalTarget` (handle, PID, title and window rectangle) and
+  `external_foreground_target()`, which ignores the app itself, invisible/untitled windows
+  and the shell classes (`Progman`, `WorkerW`, `Shell_TrayWnd`). `same_window` requires
+  equal handle, PID and bounds (a moved/resized window invalidates the plan).
 - `execute_action(action, target, monitor)`: validates action/fields/keys **before** any
   injection; maps normalized 0..1000 coordinates using the monitor origin/size; supports
   Click, DoubleClick, RightClick, Move, Type (UTF-16 Unicode), Key, Hotkey (named keys,
@@ -137,6 +138,22 @@ Traits for:
 - Tests are pure (point mapping, key/hotkey parsing, invalid target/action rejection
   before injection, foreground observation never returns own process); real SendInput
   injection is not exercised by automated tests.
+- `uia.rs` — **UI Automation (Background mode)**:
+  - `snapshot_target(target, max_depth, max_nodes)`: bounded BFS (depth 1–6, up to 200
+    nodes; Tauri passes 4/80; names/ids truncated at 120/80 chars) over the target's
+    ControlView tree; never reads `ValuePattern.CurrentValue`; password fields only expose
+    `isPassword = true` with no name/id. Cached in memory per target/plan and invalidated
+    when the target or plan changes.
+  - `execute_action_background(action, target, monitor)`: never calls `SendInput`,
+    `SetCursorPos` or `SetForegroundWindow`. Revalidates handle + PID + bounds before any
+    pattern call and rejects Type/Key/Hotkey/Move/Done/Ask before COM (use Drive). Supports
+    Click/DoubleClick (Invoke → Toggle → SelectionItem → ExpandCollapse), RightClick
+    (ExpandCollapse when collapsed), Scroll (vertical ScrollPattern: ~5% per notch, clamped
+    0–100, with increment fallback) and Wait (0–5000 ms in 25 ms slices) interruptible by
+    double-Esc. Blank areas never fall back to the root/window element. Password, disabled
+    or cross-process elements are rejected. Pure tests cover limits, control-type/pattern
+    mapping, smallest-containing-element selection and invalid target/action rejection
+    before COM; real Background actions still need manual verification against real apps.
 
 ## Session flow
 
@@ -184,33 +201,47 @@ Traits for:
    steps, approved target). A new plan clears the previous one; plan generation and
    execution are serialized by `ExecutionState.phase` (idle/planning/executing, RAII guard).
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` only
-   accepts **Drive** mode (`preview_only=false`), a non-empty token and the idle phase. It
-   validates plan id/token, an existing, non-executed, non-`Blocked`/`Done`/`Ask` step,
-   re-evaluates the action with the current `SafetyGate`, and requires the saved target
-   (handle + PID) to still be the external foreground window; otherwise a new plan is
-   required. Only the primary monitor is used.
+   accepts **Background** or **Drive** mode (never Preview), a non-empty token and the idle
+   phase. It validates plan id/token, an existing, non-executed, non-`Blocked`/`Done`/`Ask`
+   step, re-evaluates the action with the current `SafetyGate`, and requires the saved target
+   (handle + PID + bounds) to still be the current external target; otherwise a new plan is
+   required. Only the primary monitor is used. `set_execution_mode` switches
+   Preview/Background/Drive under the phase lock and is refused during execution;
+   `set_preview_mode` remains the Preview/Drive alias.
 3. Blocked never runs. `Allow` runs on the explicit **Executar** click.
-   Sensitive/destructive returns `needs_confirmation` with a backend-issued single-use
-   nonce (5 s TTL, one per plan, bound to sequence+nonce); the second click sends
-   `confirmRisk=true` plus the valid nonce and consumes it. `confirmRisk=true` alone is
-   rejected — the two-step confirmation is enforced by the backend, not only the UI.
-4. Execution runs on a blocking thread (`execute_action`); an executed step cannot run
-   again and the result returns `ExecuteOutcome` (`executed`|`needs_confirmation`, message,
-   duration, target title, input events, token). Executor errors become PT UI messages.
-5. Double-Esc (600 ms) or focus takeover aborts and releases modifiers; a step executed
-   while the plan changed returns an error asking for a new plan. `set_preview_mode`
-   refuses to switch modes while an execution is running.
+   Sensitive/destructive returns `needs_confirmation` with a 128-bit OS-random single-use
+   nonce issued by the backend (5 s TTL, one per plan, bound to sequence+nonce; a failed
+   attempt invalidates the nonce); the second click sends `confirmRisk=true` plus the valid
+   nonce and consumes it. `confirmRisk=true` alone is rejected — the two-step confirmation
+   is enforced by the backend, not only the UI.
+4. Execution runs on a blocking thread: **Drive** calls `execute_action` (SendInput);
+   **Background** calls `execute_action_background` (UIA patterns, no mouse movement or
+   keyboard injection; keyboard/movement steps are disabled in the UI and rejected by the
+   backend). An executed step cannot run again and the result returns `ExecuteOutcome`
+   (`executed`|`needs_confirmation`, message, duration, target title, input events, token).
+   Executor errors become UI messages.
+5. In Drive, double-Esc (600 ms) or focus takeover aborts and releases modifiers; in
+   Background, double-Esc interrupts clicks/scroll/wait and the target is revalidated by
+   handle/PID/bounds. A step executed while the plan changed returns an error asking for a
+   new plan. The UI execution bar shows mode-specific hints and the sidebar pill shows
+   Preview/Background/Drive active; the **Guide** button stays disabled until the native
+   overlay. The "Árvore acessível do alvo" card calls `get_uia_snapshot(refresh?)` on demand
+   (snapshot cached in memory and invalidated when the target/plan changes; no values or
+   frames are logged).
 
 ## Security and privacy
 
 - The model can never approve itself; confirmation comes from the user/UI.
-- Password fields and destructive shell text are blocked; `Preview` never injects input;
-  `Drive` requires explicit consent and is the only mode that executes.
+- Password fields and destructive shell text are blocked; `Preview` executes nothing;
+  `Background` uses UIA patterns only with no input injection; `Drive` requires explicit
+  consent for SendInput on the foreground target.
 - Approved execution is fail-closed: backend-enforced two-step confirmation (single-use
   nonce, 5 s) for sensitive/destructive, fresh `SafetyGate` re-evaluation, binding to the
-  foreground target (handle + PID), `WindowFromPoint` for clicks/scroll, modifier cleanup,
-  and interruption by double-Esc within 600 ms or focus takeover. Blocked never runs; the
-  app itself and the shell are never targets.
+  target (handle + PID + bounds), `WindowFromPoint` for clicks/scroll in Drive, modifier
+  cleanup, and interruption by double-Esc within 600 ms or focus takeover. Background
+  revalidates handle/PID/bounds, rejects password/disabled/cross-process elements and does
+  not activate the window. UIA snapshots never read values or password names/ids. Blocked
+  never runs; the app itself and the shell are never targets.
 - Keys only in env or OS store; CLI output redacted; audit logs contain no secrets.
   Today the dry-run plan reads `DEEPSEEK_API_KEY` only; the Credential Manager/DPAPI UI
   remains a future step.
@@ -240,10 +271,16 @@ Traits for:
   limits, deadline, redirects, error sanitization, cancel on a stalled server <450 ms)
   and dry-run loop with a fake transport; `mda-safety` tests `set_preview_only` preserving
   custom sensitive terms.
-- Pure `mda-win::input` tests: point mapping, key/hotkey parsing, invalid action/target
-  rejection before injection, foreground observation never own process (no real SendInput).
-- Tauri: approval/execution tests (two-step nonce, target, phases, changed plan) and
-  `set_preview_mode`.
+- Pure `mda-win::input` tests: point mapping, key/hotkey parsing, target binding to
+  handle/PID/bounds, invalid action/target rejection before injection, foreground
+  observation never own process (no real SendInput).
+- Pure `mda-win::uia` tests: snapshot limits, control-type/pattern catalog, smallest
+  containing element selection, scroll direction/clamping, unsupported action rejection
+  and target validation before COM (no real pattern invocation). The
+  `cargo run -p mda-win --example uia_probe` example only reads a real snapshot; live UIA
+  actions still need manual verification against real apps.
+- Tauri: approval/execution tests (two-step nonce, target, phases, changed plan),
+  Preview/Background/Drive modes, and `set_preview_mode`.
 - Integration: fake provider + fake desktop; Windows window fixture for capture/UIA/SendInput.
 - Windows CI: type-check + platform tests on a real desktop when enabled.
 - Frontend: `tsc --noEmit` + Vite build; manual visual smoke.
@@ -258,6 +295,9 @@ Traits for:
 - Cloud latency (DeepSeek) is variable; mitigate with change-gated capture, downscale,
   instant local commands, incremental streaming, and a local fast decider. The dry-run
   plan enforces a 60 s deadline and byte limits; long streams are truncated.
+- Background automation depends on the UIA patterns each app exposes (not every control
+  offers Invoke/Toggle/Scroll); when a pattern is missing, fall back to Drive or generate a
+  new plan. Real UIA actions are not covered by automated tests.
 - Porting macOS/Linux is not just recompiling: capture, permissions, accessibility and input
   injection need native per-OS backends (see `docs/ROADMAP.md`).
 

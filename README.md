@@ -45,8 +45,9 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 - **Fase 0 concluída:** núcleo Rust, safety gate fail-closed, payload/SSE DeepSeek, ponte OCM com allowlist/redação, UI Tauri elegante, CI e instaladores NSIS (~2,2 MiB) / MSI (~3,3 MiB).
 - **Fase 1 em andamento:** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, **sessão WGC persistente** e **loop change-gated (~4 fps + heartbeat)** validados em desktop 1920×1080; em release, captura estável em ~3 ms + encode ~6 ms por frame emitido (~1 ms de tick médio). UI tem prévia sob demanda e **percepção contínua ao vivo** com telemetria, tudo em memória.
 - **Planner dry-run DeepSeek:** transporte HTTP/SSE real (`mda-provider` + `mda-session`) com `deepseek-flash` em streaming via cliente assíncrono cancelável; o cartão **Plano dry-run com DeepSeek** mostra os passos e o veredito do safety gate (`allow`/`confirm`/`block`) sem executar nada durante o planejamento, com screenshot **opt-in** (desligado por padrão, captura nova com a janela do app oculta), `Cancelar` responsivo (o stream é descartado em ~25 ms) e um plano por vez. Cancelar antes do envio não faz upload; frames não são armazenados em cache nem gravados; a chave continua só em `DEEPSEEK_API_KEY`.
-- **Execução aprovada (Drive):** no modo Drive, cada passo do último plano tem o botão **Executar**; passos sensíveis/destrutivos exigem confirmação em duas etapas (nonce emitido pelo backend, 5 s), o alvo é a última janela externa em foco e é revalidado, e `Esc` duas vezes ou troca de foco interrompem. Passos bloqueados nunca executam; nada roda em Preview.
-- **Próximos passos:** UI Automation, overlay nativo, voz, UI/MCP do OCM, hooks de baixo nível e assinatura.
+- **Execução aprovada (Drive):** no modo Drive, cada passo do último plano tem o botão **Executar**; passos sensíveis/destrutivos exigem confirmação em duas etapas (nonce emitido pelo backend, 5 s), o alvo é a última janela externa em foco e é revalidado (handle + PID + bounds), e `Esc` duas vezes ou troca de foco interrompem. Passos bloqueados nunca executam; nada roda em Preview.
+- **Background com UI Automation:** o modo Background executa passos aprovados sem mover o mouse nem injetar teclado — clique/duplo clique via `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`, botão direito via `ExpandCollapse`, scroll via `ScrollPattern` e `wait` interrompível. O cartão **Árvore acessível do alvo** lê um snapshot limitado da árvore UIA sem expor senhas nem valores; teclado/movimento continuam exigindo Drive.
+- **Próximos passos:** overlay nativo/Guide, voz, UI/MCP do OCM, hooks de baixo nível, testes de fixture e assinatura.
 
 ## Estrutura inicial
 
@@ -61,7 +62,7 @@ multi-dive-ai/
 │  ├─ mda-session/         # Prompt do planner e loop dry-run em streaming (sem injetar input)
 │  ├─ mda-ocm/             # Ponte tipada/allowlist para o CLI do opencode-master
 │  ├─ mda-platform/        # Traits de captura, input, a11y, áudio, overlay, segredos
-│  └─ mda-win/             # WGC + D3D11 + fallback GDI, JPEG, change gate e execução aprovada (SendInput)
+│  └─ mda-win/             # WGC + D3D11 + fallback GDI, JPEG, change gate, SendInput (Drive) e UIA (Background)
 ├─ docs/
 │  ├─ ARCHITECTURE.md      # Arquitetura detalhada (PT-BR)
 │  ├─ en/ARCHITECTURE.md   # Architecture (EN)
@@ -95,14 +96,15 @@ npm run tauri build  # Instalador Windows (NSIS/MSI)
 - Chave: variável `DEEPSEEK_API_KEY` (somente env por enquanto; o cofre do Windows Credential Manager/DPAPI é passo futuro); nunca em arquivo do repositório.
 - **Plano dry-run:** só envia o objetivo (e, se o switch **opt-in** estiver ligado, um frame JPEG capturado na hora com a janela do app oculta) ao clicar em **Plano DeepSeek**. Cada ação planejada passa pelo safety gate e chega em streaming na lista de passos com risco e veredito; os eventos `plan://step` são correlacionados por execução (`planId`/`clientToken`) e deduplicados por sequência. O plano sozinho não injeta nada no desktop; cancelar antes do envio não faz upload. Um plano por vez, com `Cancelar`; não há cache de frames e nada é gravado.
 
-## Execução aprovada (modo Drive)
+## Execução aprovada (modos Background e Drive)
 
-- O app inicia em **Preview** (modo padrão): nada é injetado no desktop. O alternar para **Drive** é explícito e fica bloqueado durante uma execução.
-- Com um plano concluído, cada passo elegível mostra **Executar**; `Done`, `Ask` e passos `blocked` não podem ser executados (bloqueado nunca roda).
-- Passos sensíveis/destrutivos exigem **duas etapas**: o primeiro clique pede uma confirmação emitida pelo backend (nonce de uso único, validade de 5 s); o segundo clique confirma. `confirmRisk` sozinho é rejeitado e o passo só executa uma vez.
-- O alvo é a última janela externa em foco (capturada em memória; nunca o próprio app, janelas invisíveis ou a shell). A execução reativa e revalida a janela exata (handle + PID), usa apenas o monitor principal e verifica `WindowFromPoint` para cliques/scroll.
-- `Esc` duas vezes em até 600 ms, troca de foco ou perda do alvo interrompem a execução e limpam modificadores; se a janela alvo ou o foco mudar, é preciso gerar um novo plano.
-- A injeção real usa **SendInput** no Windows; os testes automatizados cobrem só validação/mapeamento puro (sem injetar input real). Um plano novo invalida o plano anterior.
+- O app inicia em **Preview** (modo padrão): nada é executado no desktop. Os modos são **Preview**, **Background** e **Drive** (**Guide** fica desabilitado até o overlay nativo); a troca é explícita e fica bloqueada durante uma execução. O switch de Preview sincroniza Preview ↔ Drive.
+- Com um plano concluído, cada passo elegível mostra **Executar**; `Done`, `Ask` e passos `blocked` não podem ser executados (bloqueado nunca roda). Um plano novo invalida o anterior e um passo executado não roda de novo.
+- Passos sensíveis/destrutivos exigem **duas etapas**: o primeiro clique pede uma confirmação emitida pelo backend (nonce de uso único de 128 bits, validade de 5 s; tentativa falha invalida o nonce); o segundo clique confirma. `confirmRisk` sozinho é rejeitado.
+- O alvo é a última janela externa em foco (em memória; nunca o próprio app, janelas invisíveis ou a shell), identificado por **handle + PID + retângulo da janela**: mover/redimensionar, trocar de janela ou de foco exige gerar um novo plano.
+- Em **Drive** (SendInput), a execução reativa e revalida a janela exata no primeiro plano, usa apenas o monitor principal e verifica `WindowFromPoint` para cliques/scroll; `Esc` duas vezes em até 600 ms, troca de foco ou perda do alvo interrompem e limpam modificadores.
+- Em **Background**, o executor valida handle + PID + bounds do alvo e usa só padrões UIA (sem `SendInput`, `SetCursorPos` ou `SetForegroundWindow`), rejeitando campos de senha, elementos desabilitados/outro processo, área em branco e ações de teclado/movimento (`type`/`key`/`hotkey`/`move` exigem Drive; a UI desabilita esses passos no Background e o backend é autoritativo). O snapshot UIA é limitado (profundidade/nós; a UI usa 4/até 80), nunca lê `ValuePattern.CurrentValue` e oculta nome/id de senhas.
+- A injeção real (SendInput/UIA) roda só no Windows; os testes automatizados cobrem validação/mapeamento/limites/gating puros (sem SendInput real nem ações UIA reais). Ações Background e padrões UIA ao vivo ainda precisam de verificação manual em apps reais.
 
 ## Integração com opencode-master
 
