@@ -210,8 +210,19 @@ impl OcmBridge {
 
     /// Build a command only if the policy permits it without approval.
     pub fn build_command(&self, args: &[String]) -> Result<Command, OcmError> {
+        self.build_command_with_approval(args, false)
+    }
+
+    /// Build a command; mutating commands are only permitted when the caller
+    /// has already obtained explicit user approval for these exact args.
+    pub fn build_command_with_approval(
+        &self,
+        args: &[String],
+        approved: bool,
+    ) -> Result<Command, OcmError> {
         match classify_args(args) {
             OcmAccess::Allow => {}
+            OcmAccess::RequiresApproval if approved => {}
             OcmAccess::RequiresApproval => {
                 return Err(OcmError::ApprovalRequired(args.join(" ")));
             }
@@ -224,12 +235,23 @@ impl OcmBridge {
 
     /// Run an allow-listed command and return redacted output.
     pub fn run(&self, args: &[String]) -> Result<OcmOutput, OcmError> {
-        let mut command = self.build_command(args)?;
+        self.run_with_approval(args, false)
+    }
+
+    /// Run an allow-listed command with optional explicit approval for a
+    /// mutating command. Denied commands stay denied even when `approved`.
+    pub fn run_with_approval(
+        &self,
+        args: &[String],
+        approved: bool,
+    ) -> Result<OcmOutput, OcmError> {
+        let access = classify_args(args);
+        let mut command = self.build_command_with_approval(args, approved)?;
         let output = command
             .output()
             .map_err(|err| OcmError::Spawn(err.to_string()))?;
         Ok(OcmOutput {
-            access: OcmAccess::Allow,
+            access,
             success: output.status.success(),
             exit_code: output.status.code(),
             stdout: redact_sensitive(&String::from_utf8_lossy(&output.stdout)),
@@ -319,5 +341,28 @@ mod tests {
             Err(OcmError::Denied(_))
         ));
         assert!(bridge.build_command(&args(&["version"])).is_ok());
+    }
+
+    #[test]
+    fn approval_unlocks_mutations_but_never_denied_commands() {
+        let bridge = OcmBridge::new("ocm");
+        assert!(bridge
+            .build_command_with_approval(&args(&["rules", "add", "common"]), true)
+            .is_ok());
+        assert!(bridge
+            .build_command_with_approval(&args(&["secrets", "exec", "id", "--", "tool"]), true)
+            .is_ok());
+        assert!(matches!(
+            bridge.build_command_with_approval(&args(&["secrets", "reveal", "id"]), true),
+            Err(OcmError::Denied(_))
+        ));
+        assert!(matches!(
+            bridge.build_command_with_approval(&args(&["secrets", "add", "--value", "x"]), true),
+            Err(OcmError::Denied(_))
+        ));
+        assert!(matches!(
+            bridge.build_command_with_approval(&args(&["rules", "add", "common"]), false),
+            Err(OcmError::ApprovalRequired(_))
+        ));
     }
 }

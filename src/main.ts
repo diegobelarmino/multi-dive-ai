@@ -83,6 +83,20 @@ interface OcmCheck {
   exitCode: number | null;
 }
 
+interface OcmCommandOutcome {
+  status: "executed" | "approval_required" | string;
+  access: { allow?: null; requires_approval?: null; denied?: string } | string;
+  approved: boolean;
+  command: string;
+  message: string;
+  success: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  approvalToken: string | null;
+  expiresInMs: number | null;
+}
+
 interface CapturePreview {
   monitorId: string;
   width: number;
@@ -193,6 +207,9 @@ const ocmTag = byId<HTMLSpanElement>("ocm-tag");
 const ocmDot = byId<HTMLSpanElement>("ocm-dot");
 const ocmDetail = byId<HTMLSpanElement>("ocm-detail");
 const ocmCheckBtn = byId<HTMLButtonElement>("ocm-check-btn");
+const ocmArgsInput = byId<HTMLInputElement>("ocm-args");
+const ocmRunBtn = byId<HTMLButtonElement>("ocm-run-btn");
+const ocmOutput = byId<HTMLPreElement>("ocm-output");
 const featureGrid = byId<HTMLDivElement>("feature-grid");
 const toast = byId<HTMLDivElement>("toast");
 const captureBtn = byId<HTMLButtonElement>("capture-btn");
@@ -522,6 +539,88 @@ async function setExecutionMode(mode: ExecutionMode): Promise<void> {
 async function togglePreview(): Promise<void> {
   if (!appInfo) return;
   await setExecutionMode(executionMode === "preview" ? "drive" : "preview");
+}
+
+let ocmApprovalToken: string | null = null;
+let ocmArmTimer: number | undefined;
+
+function disarmOcmApproval(resetText = true): void {
+  window.clearTimeout(ocmArmTimer);
+  ocmArmTimer = undefined;
+  ocmApprovalToken = null;
+  ocmRunBtn.classList.remove("arm");
+  if (resetText) {
+    ocmRunBtn.textContent = "Executar OCM";
+  }
+}
+
+function renderOcmOutput(message: string, details: string, isError: boolean): void {
+  ocmOutput.hidden = false;
+  ocmOutput.classList.toggle("error", isError);
+  ocmOutput.textContent = details ? `${message}\n\n${details}` : message;
+}
+
+async function runOcmCommand(): Promise<void> {
+  const raw = ocmArgsInput.value.trim();
+  if (!raw) {
+    showToast("Informe um comando OCM (ex.: list --json).");
+    return;
+  }
+  if (!isTauri) {
+    showToast("Execução de comandos OCM só está disponível no app desktop.");
+    return;
+  }
+  const args = raw.split(/\s+/).filter(Boolean);
+  const approvalToken = ocmApprovalToken;
+  ocmRunBtn.disabled = true;
+  ocmArgsInput.disabled = true;
+  ocmRunBtn.textContent = approvalToken ? "Confirmando..." : "Executando...";
+  try {
+    const outcome = await invoke<OcmCommandOutcome>("run_ocm_command", {
+      args,
+      approvalToken,
+    });
+    if (outcome.status === "approval_required") {
+      ocmApprovalToken = outcome.approvalToken ?? null;
+      ocmRunBtn.classList.add("arm");
+      ocmRunBtn.textContent = "Confirmar OCM";
+      const ttl = outcome.expiresInMs ?? 10000;
+      ocmArmTimer = window.setTimeout(() => {
+        disarmOcmApproval();
+        renderOcmOutput(
+          "Confirmação OCM expirada. Clique em Executar OCM para gerar uma nova confirmação.",
+          "",
+          true,
+        );
+      }, ttl);
+      renderOcmOutput(outcome.message, "", false);
+      showToast(outcome.message);
+      return;
+    }
+    disarmOcmApproval();
+    const details = [
+      outcome.stdout.trim() ? `stdout (redigido):\n${outcome.stdout.trim()}` : "",
+      outcome.stderr.trim() ? `stderr (redigido):\n${outcome.stderr.trim()}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    renderOcmOutput(
+      `$ ocm ${outcome.command}\n${outcome.message}`,
+      details,
+      !outcome.success,
+    );
+    showToast(outcome.message);
+  } catch (error) {
+    disarmOcmApproval();
+    renderOcmOutput(`Falha no comando OCM: ${String(error)}`, "", true);
+    showToast(`Falha no comando OCM: ${String(error)}`);
+  } finally {
+    ocmRunBtn.disabled = false;
+    ocmArgsInput.disabled = false;
+    if (ocmRunBtn.textContent === "Executando..." || ocmRunBtn.textContent === "Confirmando...") {
+      ocmRunBtn.textContent = "Executar OCM";
+    }
+  }
 }
 
 async function checkOcm(): Promise<void> {
@@ -1486,6 +1585,13 @@ async function bootstrap(): Promise<void> {
 sendBtn.addEventListener("click", () => void runDryRun());
 previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
+ocmRunBtn.addEventListener("click", () => void runOcmCommand());
+ocmArgsInput.addEventListener("input", () => {
+  if (ocmApprovalToken) {
+    disarmOcmApproval();
+    ocmOutput.hidden = true;
+  }
+});
 captureBtn.addEventListener("click", () => void captureScreen());
 liveBtn.addEventListener("click", () => void togglePerception());
 planBtn.addEventListener("click", () => void runPlan());

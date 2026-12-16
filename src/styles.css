@@ -2097,6 +2097,75 @@ textarea::placeholder {
   margin-top: 5px;
 }
 
+.ocm-runner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ocm-runner-label {
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted, #8ea2bd);
+}
+
+.ocm-runner-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+}
+
+.ocm-input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 180, 220, 0.18);
+  background: rgba(8, 14, 26, 0.65);
+  color: inherit;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 0.76rem;
+}
+
+.ocm-input:focus-visible {
+  outline: 2px solid rgba(92, 157, 255, 0.55);
+  outline-offset: 1px;
+}
+
+.ocm-run-btn {
+  width: auto;
+  flex: none;
+  white-space: nowrap;
+}
+
+.ghost-btn.arm {
+  border-color: rgba(255, 190, 92, 0.55);
+  background: rgba(255, 190, 92, 0.14);
+  color: #ffe2b0;
+}
+
+.ocm-output {
+  margin: 0;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: rgba(4, 8, 16, 0.72);
+  border: 1px solid rgba(148, 180, 220, 0.12);
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 0.72rem;
+  line-height: 1.5;
+  color: var(--text-soft, #c4d2e6);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.ocm-output.error {
+  border-color: rgba(255, 120, 120, 0.35);
+  color: #ffc9c9;
+}
+
 .ghost-btn {
   display: inline-flex;
   align-items: center;

@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use mda_core::{Action, ActionKind, NormalizedPoint};
-use mda_ocm::{redact_sensitive, OcmBridge};
+use mda_ocm::{classify_args, redact_sensitive, OcmAccess, OcmBridge, OcmError, OcmOutput};
 use mda_platform::{CaptureConfig, MonitorInfo};
 use mda_provider::{
     ChatMessage, DeepSeekAsyncClient, DeepSeekConfig, ProviderError, StreamAction, StreamChunk,
@@ -72,6 +72,7 @@ struct AppState {
     capture_thread: Mutex<Option<ActiveCapture>>,
     dry_run: Arc<DryRunShared>,
     execution: Arc<ExecutionState>,
+    ocm: Arc<OcmState>,
 }
 
 impl Default for AppState {
@@ -83,9 +84,27 @@ impl Default for AppState {
             capture_thread: Mutex::new(None),
             dry_run: Arc::new(DryRunShared::default()),
             execution: Arc::new(ExecutionState::default()),
+            ocm: Arc::new(OcmState::default()),
         }
     }
 }
+
+/// Single-flight guard and pending two-step confirmation for mutating OCM
+/// commands (`rules add`, `skills enable`, `secrets exec`, ...).
+#[derive(Default)]
+struct OcmState {
+    lock: Mutex<()>,
+    pending: Mutex<Option<PendingOcmApproval>>,
+}
+
+#[derive(Clone)]
+struct PendingOcmApproval {
+    args: Vec<String>,
+    nonce: String,
+    expires_at_ms: u64,
+}
+
+const OCM_APPROVAL_TTL_MS: u64 = 10_000;
 
 const PHASE_IDLE: u8 = 0;
 const PHASE_PLANNING: u8 = 1;
@@ -917,6 +936,202 @@ fn check_ocm() -> OcmCheck {
             exit_code: None,
         },
     }
+}
+
+const OCM_MAX_ARGS: usize = 16;
+const OCM_MAX_ARG_CHARS: usize = 200;
+const OCM_MAX_OUTPUT_CHARS: usize = 6000;
+
+fn validate_ocm_args(args: &[String]) -> Result<Vec<String>, String> {
+    if args.is_empty() {
+        return Err("Informe um comando OCM (ex.: list).".to_string());
+    }
+    if args.len() > OCM_MAX_ARGS {
+        return Err(format!(
+            "Comando OCM com argumentos demais (máximo {OCM_MAX_ARGS})."
+        ));
+    }
+    let mut validated = Vec::with_capacity(args.len());
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            return Err("Argumento OCM vazio.".to_string());
+        }
+        if trimmed.chars().count() > OCM_MAX_ARG_CHARS {
+            return Err(format!(
+                "Argumento OCM muito longo (máximo {OCM_MAX_ARG_CHARS} caracteres)."
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("Argumento OCM contém caracteres de controle.".to_string());
+        }
+        validated.push(trimmed.to_string());
+    }
+    Ok(validated)
+}
+
+fn ocm_command_preview(args: &[String]) -> String {
+    truncate_chars(&redact_sensitive(&args.join(" ")), 160)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OcmCommandOutcome {
+    /// "executed" or "approval_required".
+    status: String,
+    access: OcmAccess,
+    approved: bool,
+    command: String,
+    message: String,
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    approval_token: Option<String>,
+    expires_in_ms: Option<u64>,
+}
+
+fn ocm_outcome_from_output(
+    args: &[String],
+    output: OcmOutput,
+    approved: bool,
+) -> OcmCommandOutcome {
+    let command = ocm_command_preview(args);
+    let message = if output.success {
+        "Comando OCM executado (saída redigida).".to_string()
+    } else {
+        format!("Comando OCM retornou código {:?}.", output.exit_code)
+    };
+    OcmCommandOutcome {
+        status: "executed".to_string(),
+        access: output.access,
+        approved,
+        command,
+        message,
+        success: output.success,
+        exit_code: output.exit_code,
+        stdout: truncate_chars(&output.stdout, OCM_MAX_OUTPUT_CHARS),
+        stderr: truncate_chars(&output.stderr, OCM_MAX_OUTPUT_CHARS),
+        approval_token: None,
+        expires_in_ms: None,
+    }
+}
+
+/// Classify and run an OCM command. Mutating commands return
+/// `approval_required` with a single-use nonce bound to the exact args and a
+/// short TTL; a second call with that token executes only then. Denied
+/// commands (`secrets reveal`, literal value flags, unknown commands) never
+/// run even with a token. The runner closure is injectable for tests.
+fn execute_ocm_command<F>(
+    args: Vec<String>,
+    approval_token: Option<String>,
+    ocm: &OcmState,
+    now: u64,
+    runner: F,
+) -> Result<OcmCommandOutcome, String>
+where
+    F: FnOnce(&[String], bool) -> Result<OcmOutput, OcmError>,
+{
+    let args = validate_ocm_args(&args)?;
+    let _guard = ocm
+        .lock
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let access = classify_args(&args);
+    match access {
+        OcmAccess::Denied(reason) => {
+            if let Ok(mut pending) = ocm.pending.lock() {
+                *pending = None;
+            }
+            Err(format!("Comando OCM negado pela política: {reason}"))
+        }
+        OcmAccess::Allow => {
+            if let Ok(mut pending) = ocm.pending.lock() {
+                *pending = None;
+            }
+            let output =
+                runner(&args, false).map_err(|err| format!("Falha ao executar OCM: {err}"))?;
+            Ok(ocm_outcome_from_output(&args, output, false))
+        }
+        OcmAccess::RequiresApproval => {
+            let provided = approval_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|token| !token.is_empty());
+            if let Some(token) = provided {
+                let valid = {
+                    let mut pending = ocm
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match pending.take() {
+                        Some(entry) => {
+                            !entry.nonce.is_empty()
+                                && entry.nonce == token
+                                && entry.args == args
+                                && now <= entry.expires_at_ms
+                        }
+                        None => false,
+                    }
+                };
+                if !valid {
+                    return Err(
+                        "Confirmação OCM inválida ou expirada. Clique em Executar novamente para gerar uma nova confirmação."
+                            .to_string(),
+                    );
+                }
+                let output =
+                    runner(&args, true).map_err(|err| format!("Falha ao executar OCM: {err}"))?;
+                return Ok(ocm_outcome_from_output(&args, output, true));
+            }
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random)
+                .map_err(|err| format!("Falha ao gerar confirmação OCM: {err}"))?;
+            let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+            if let Ok(mut pending) = ocm.pending.lock() {
+                *pending = Some(PendingOcmApproval {
+                    args: args.clone(),
+                    nonce: nonce.clone(),
+                    expires_at_ms: now.saturating_add(OCM_APPROVAL_TTL_MS),
+                });
+            }
+            let command = ocm_command_preview(&args);
+            Ok(OcmCommandOutcome {
+                status: "approval_required".to_string(),
+                access,
+                approved: false,
+                command: command.clone(),
+                message: format!(
+                    "`{command}` altera configuração do OCM e exige aprovação explícita. Clique novamente em até {}s para confirmar.",
+                    OCM_APPROVAL_TTL_MS / 1000
+                ),
+                success: false,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                approval_token: Some(nonce),
+                expires_in_ms: Some(OCM_APPROVAL_TTL_MS),
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn run_ocm_command(
+    args: Vec<String>,
+    approval_token: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<OcmCommandOutcome, String> {
+    let ocm = state.ocm.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let bridge = OcmBridge::from_env();
+        let now = now_ms();
+        execute_ocm_command(args, approval_token, &ocm, now, |args, approved| {
+            bridge.run_with_approval(args, approved)
+        })
+    })
+    .await
+    .map_err(|err| format!("Tarefa OCM falhou: {err}"))?
 }
 
 #[derive(Serialize)]
@@ -2401,6 +2616,7 @@ pub fn run() {
             get_uia_snapshot,
             show_guide_step,
             check_ocm,
+            run_ocm_command,
             describe_action_kind,
             list_displays,
             capture_screen_preview,
@@ -2985,6 +3201,160 @@ mod tests {
         assert_eq!(truncated.chars().count(), 11);
         assert!(truncated.ends_with('…'));
         assert_eq!(truncate_chars("curto", 10), "curto");
+    }
+
+    fn ocm_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    fn fake_ocm_output(stdout: &str) -> OcmOutput {
+        OcmOutput {
+            access: OcmAccess::Allow,
+            success: true,
+            exit_code: Some(0),
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    #[test]
+    fn ocm_read_only_command_runs_without_approval_and_denied_never_runs() {
+        let state = OcmState::default();
+        let mut seen_approved = None;
+        let outcome = execute_ocm_command(
+            ocm_args(&["list", "--json"]),
+            None,
+            &state,
+            1_000,
+            |args, approved| {
+                assert_eq!(args, ocm_args(&["list", "--json"]).as_slice());
+                seen_approved = Some(approved);
+                Ok(fake_ocm_output("itens"))
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.status, "executed");
+        assert_eq!(outcome.access, OcmAccess::Allow);
+        assert!(!outcome.approved);
+        assert_eq!(seen_approved, Some(false));
+        assert_eq!(outcome.stdout, "itens");
+
+        let denied = execute_ocm_command(
+            ocm_args(&["secrets", "reveal", "deepseek"]),
+            Some("qualquer-token".to_string()),
+            &state,
+            1_000,
+            |_, _| Err(OcmError::Spawn("runner não deveria rodar".to_string())),
+        )
+        .unwrap_err();
+        assert!(denied.contains("negado"));
+    }
+
+    #[test]
+    fn ocm_mutating_command_requires_single_use_bound_token() {
+        let state = OcmState::default();
+        let args = ocm_args(&["rules", "add", "common"]);
+        let first = execute_ocm_command(args.clone(), None, &state, 1_000, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap();
+        assert_eq!(first.status, "approval_required");
+        assert!(!first.approved);
+        assert_eq!(first.expires_in_ms, Some(OCM_APPROVAL_TTL_MS));
+        let token = first.approval_token.expect("token emitido");
+
+        // Wrong token clears the pending approval.
+        let wrong = execute_ocm_command(
+            args.clone(),
+            Some("deadbeef".to_string()),
+            &state,
+            1_200,
+            |_, _| Err(OcmError::Spawn("não deveria rodar".to_string())),
+        )
+        .unwrap_err();
+        assert!(wrong.contains("inválida"));
+        let reused = execute_ocm_command(args.clone(), Some(token), &state, 1_300, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap_err();
+        assert!(reused.contains("inválida"));
+
+        let first = execute_ocm_command(args.clone(), None, &state, 2_000, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap();
+        let token = first.approval_token.expect("novo token");
+        // Token is bound to the exact args.
+        let changed = execute_ocm_command(
+            ocm_args(&["rules", "add", "typescript"]),
+            Some(token.clone()),
+            &state,
+            2_100,
+            |_, _| Err(OcmError::Spawn("não deveria rodar".to_string())),
+        )
+        .unwrap_err();
+        assert!(changed.contains("inválida"));
+
+        let first = execute_ocm_command(args.clone(), None, &state, 3_000, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap();
+        let token = first.approval_token.expect("token final");
+        let executed = execute_ocm_command(
+            args.clone(),
+            Some(token.clone()),
+            &state,
+            3_500,
+            |args, approved| {
+                assert_eq!(args, ocm_args(&["rules", "add", "common"]).as_slice());
+                assert!(approved);
+                Ok(fake_ocm_output("ok"))
+            },
+        )
+        .unwrap();
+        assert_eq!(executed.status, "executed");
+        assert!(executed.approved);
+        assert!(executed.approval_token.is_none());
+        // Single-use: replaying the same token fails.
+        let replay = execute_ocm_command(args, Some(token), &state, 3_600, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap_err();
+        assert!(replay.contains("inválida"));
+    }
+
+    #[test]
+    fn ocm_approval_expires_and_args_are_bounded() {
+        let state = OcmState::default();
+        let first = execute_ocm_command(
+            ocm_args(&["skills", "enable", "tdd-workflow"]),
+            None,
+            &state,
+            10_000,
+            |_, _| Err(OcmError::Spawn("não deveria rodar".to_string())),
+        )
+        .unwrap();
+        let token = first.approval_token.expect("token");
+        let expired = execute_ocm_command(
+            ocm_args(&["skills", "enable", "tdd-workflow"]),
+            Some(token),
+            &state,
+            10_000 + OCM_APPROVAL_TTL_MS + 1,
+            |_, _| Err(OcmError::Spawn("não deveria rodar".to_string())),
+        )
+        .unwrap_err();
+        assert!(expired.contains("expirada"));
+
+        assert!(validate_ocm_args(&[]).is_err());
+        assert!(validate_ocm_args(&ocm_args(&["list", "a\nb"])).is_err());
+        assert!(validate_ocm_args(&ocm_args(&["list", "   "])).is_err());
+        assert!(validate_ocm_args(&vec!["list".to_string(); OCM_MAX_ARGS + 1]).is_err());
+        let long = "x".repeat(OCM_MAX_ARG_CHARS + 1);
+        assert!(validate_ocm_args(&ocm_args(&["list", &long])).is_err());
+        assert_eq!(
+            validate_ocm_args(&ocm_args(&[" list ", "--json"])).unwrap(),
+            ocm_args(&["list", "--json"])
+        );
     }
 
     #[test]

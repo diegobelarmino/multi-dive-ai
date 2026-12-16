@@ -101,7 +101,9 @@ architectural, safety, and UX ideas.
 - Typed wrapper around the `ocm` CLI with an allow-list for read/management commands
   (`doctor`, `list`, `models`, `tools`, `skills`, `rules`, `mcp`, `memory`,
   `sessions`, `instincts`, `worktree`, `agentshield`, `canvas`, `secrets exec`).
-- Higher-impact operations require explicit approval; output is redacted.
+- Higher-impact operations require explicit two-step approval (`run_ocm_command`:
+  single-use 10 s nonce bound to the exact args; redacted output; `secrets reveal`/`--value`
+  always denied).
 - App automation profile to open OpenCode/OCM and run `/orchestrate`, `/plan`, etc.
 - Bidirectional MCP: MultiDive exposes `observe/act/run/stop` to OCM agents and can
   delegate tasks to OCM via CLI/MCP.

@@ -47,8 +47,9 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 - **Planner dry-run DeepSeek:** transporte HTTP/SSE real (`mda-provider` + `mda-session`) com `deepseek-flash` em streaming via cliente assíncrono cancelável; o cartão **Plano dry-run com DeepSeek** mostra os passos e o veredito do safety gate (`allow`/`confirm`/`block`) sem executar nada durante o planejamento, com screenshot **opt-in** (desligado por padrão, captura nova com a janela do app oculta), `Cancelar` responsivo (o stream é descartado em ~25 ms) e um plano por vez. Cancelar antes do envio não faz upload; frames não são armazenados em cache nem gravados; a chave continua só em `DEEPSEEK_API_KEY`.
 - **Execução aprovada (Drive):** no modo Drive, cada passo do último plano tem o botão **Executar**; passos sensíveis/destrutivos exigem confirmação em duas etapas (nonce emitido pelo backend, 5 s), o alvo é a última janela externa em foco e é revalidado (handle + PID + bounds), e `Esc` duas vezes ou troca de foco interrompem. Passos bloqueados nunca executam; nada roda em Preview.
 - **Background com UI Automation:** o modo Background executa passos aprovados sem mover o mouse nem injetar teclado — clique via `Invoke`/`Toggle`/`SelectionItem`/`ExpandCollapse`, botão direito via `ExpandCollapse`, scroll via `ScrollPattern` e `wait` interrompível. O cartão **Árvore acessível do alvo** lê um snapshot limitado da árvore UIA sem expor senhas nem valores; duplo clique, teclado e movimento continuam exigindo Drive.
-- **Guide com overlay nativo:** o modo Guide destaca o passo escolhido num overlay transparente always-on-top e click-through (`overlay://annotations`), posicionado no monitor do alvo com anel/ripple no ponto ou nota textual; nada é executado nem injetado, e o overlay fecha ao trocar de modo, gerar novo plano ou clicar em **Ocultar overlay**.
-- **Próximos passos:** voz, UI/MCP do OCM, hooks de baixo nível, testes de fixture e assinatura.
+- **Guide com overlay nativo:** o modo Guide destaca o passo escolhido num overlay transparente always-on-top e click-through (`overlay://annotations`), posicionado no monitor primário com anel/ripple no ponto ou nota textual; nada é executado nem injetado, e o overlay fecha ao trocar de modo, gerar novo plano, mudar/fechar o alvo ou clicar em **Ocultar overlay**.
+- **OCM com aprovação em duas etapas:** o cartão opencode-master executa comandos allow-list direto (sem shell) com saída redigida; comandos mutantes (`rules add`, `skills enable`, `secrets exec`…) retornam `approval_required` com nonce de uso único (10 s) vinculado aos argumentos exatos e só rodam ao confirmar; `secrets reveal` e flags `--value` continuam sempre negados.
+- **Próximos passos:** voz, perfil de automação/MCP do OCM, hooks de baixo nível, testes de fixture e assinatura.
 
 ## Estrutura inicial
 
@@ -112,7 +113,9 @@ npm run tauri build  # Instalador Windows (NSIS/MSI)
 
 O `mda-ocm` expõe comandos permitidos do CLI `ocm` (`doctor`, `list`, `models`, `skills`,
 `rules`, `mcp`, `memory`, `sessions`, `instincts`, `worktree`, `agentshield`, `canvas`,
-`tools`, `secrets exec`), com saída redigida e aprovação para operações de maior impacto.
+`tools`, `secrets exec`), com saída redigida e sem shell. Comandos mutantes exigem
+confirmação explícita em duas etapas na UI (`run_ocm_command` emite nonce de uso único de
+10 s vinculado aos argumentos exatos; `secrets reveal`/`--value` são sempre negados).
 O app também terá um perfil de automação para abrir o OpenCode/OCM e executar comandos
 como `/orchestrate` e `/plan`, além de expor seu próprio MCP para os agentes do OCM.
 

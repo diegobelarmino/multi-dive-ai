@@ -349,8 +349,16 @@
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 5v4.5h-4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 Verificar OCM
               </button>
+              <div class="ocm-runner">
+                <label class="ocm-runner-label" for="ocm-args">Comando allow-list (execução direta, sem shell)</label>
+                <div class="ocm-runner-row">
+                  <input class="ocm-input" id="ocm-args" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: list --json" />
+                  <button class="ghost-btn ocm-run-btn" id="ocm-run-btn" type="button">Executar OCM</button>
+                </div>
+                <pre class="ocm-output" id="ocm-output" hidden></pre>
+              </div>
             </div>
-            <p class="card-note">Comandos permitidos: <code>doctor</code>, <code>list</code>, <code>models</code>, <code>skills</code>, <code>rules</code>, <code>mcp</code>, <code>memory</code>, <code>sessions</code>, <code>worktree</code>. <code>secrets reveal</code> é sempre negado.</p>
+            <p class="card-note">Comandos permitidos: <code>doctor</code>, <code>list</code>, <code>models</code>, <code>skills</code>, <code>rules</code>, <code>mcp</code>, <code>memory</code>, <code>sessions</code>, <code>worktree</code>. Comandos mutantes (<code>rules add</code>, <code>skills enable</code>, <code>secrets exec</code>…) exigem confirmação explícita em duas etapas vinculada aos argumentos exatos; <code>secrets reveal</code> e flags <code>--value</code> são sempre negados.</p>
           </article>
         </section>
 

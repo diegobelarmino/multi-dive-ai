@@ -54,7 +54,7 @@ confirmation.
 
 ## Phase 4 — opencode-master integration
 - [x] `mda-ocm` allow-list, shell-free execution, redacted output, `secrets reveal` denial
-- [ ] Confirmation flow for mutating OCM commands (`secrets exec`, `rules add`, `skills enable`, …)
+- [x] Confirmation flow for mutating OCM commands (`secrets exec`, `rules add`, `skills enable`, …)
 - [ ] OpenCode/OCM window automation profile (`/orchestrate`, `/plan`, project launcher)
 - [ ] Bidirectional MCP server (`observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`)
 - [ ] OCM preset/command to connect to MultiDive MCP
