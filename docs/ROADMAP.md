@@ -1,7 +1,8 @@
 # Roadmap — MultiDive AI
 
 Status: **Phase 0 complete; Phase 1 complete except fixture tests/latency instrumentation;
-Phase 2 in progress** — real Windows capture and a persistent change-gated loop are
+Phase 2 in progress (Guide/Background/Drive, tray, global stop hotkey, replanning cycle and
+Windows Credential Manager key store implemented)** - real Windows capture and a persistent change-gated loop are
 validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback, 1280×720 JPEG; release
 steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly). The DeepSeek
 dry-run planner streams over real HTTP/SSE (`mda-provider` + `mda-session`) into the Tauri
@@ -34,13 +35,16 @@ confirmation.
 - [x] `mda-provider` streaming clients: blocking `DeepSeekClient` (`ureq` 2 + rustls) and cancellable async `DeepSeekAsyncClient` (`reqwest` 0.12 rustls + tokio, abort flags polled at least every 25 ms, stalled-mock cancel tests <450 ms); shared HTTPS remote / loopback-only HTTP policy, no redirects, wall-clock deadline (60 s in Tauri), 2 MiB response and 1 MiB SSE buffer caps, sanitized/truncated errors, local TCP mock tests
 - [x] `mda-session`: strict planner prompt + `build_dry_run_messages`, `PlannerTransport` (with `flush_trailing` so interrupted streams never synthesize trailing actions), `run_dry_run`/`run_dry_run_messages` (incremental `ActionStreamParser` + `SafetyGate` classification, 24 steps / 48k stream chars / 4000 goal chars bounds, never injects input)
 - [x] Tauri plan commands (`run_dry_run_plan`/`cancel_dry_run`, single-flight registration kept alive by the session worker, session worker ↔ async network task over `mpsc`, `plan://step` events correlated by `planId`/`clientToken`, early cancel without upload, `PlanOutcome`) and UI "Plano DeepSeek" card with token-filtered/deduplicated streaming steps, safety verdicts, cancel and opt-in screenshot (off by default: fresh capture with the app window hidden, no frame cache, memory-only)
-- [x] Plan approval + approved execution path: completed plan stored in memory, per-step "Executar" button, Preview/Drive modes, backend-enforced two-step confirmation, target-bound foreground execution (see Phase 2); background/Guide modes remain pending
+- [x] Plan approval + approved execution path: completed plan stored in memory, per-step "Executar" button, Preview/Guide/Background/Drive modes, backend-enforced two-step confirmation, target-bound execution (see Phase 2)
+- [x] Human-in-the-loop replanning cycle: **Continuar ciclo** sends the same goal + fresh opt-in frame + up to 24 executed steps to DeepSeek for the next plan without repeating actions; every step still requires approval (autonomous no-click loop remains intentionally unimplemented)
 - [ ] Windows fixture integration tests + continuous latency instrumentation
 
 ## Phase 2 — Live control & safety
 - [x] `mda-win/src/input.rs` foreground executor: `ExternalTarget` observation (own process/invisible/empty title/shell classes rejected), target activation re-validated by exact HWND/foreground, SendInput Click/DoubleClick/RightClick/Move/Type (Unicode)/Key/Hotkey (modifiers + held-key cleanup)/Scroll/Wait, `WindowFromPoint` guard, double-Esc poll (600 ms) and foreground takeover abort; pure validation/mapping tests only (no real SendInput in automated tests)
 - [x] Drive approval UI: Preview/Drive sync, per-step "Executar", backend-issued single-use nonce for sensitive/destructive (5 s TTL, two clicks), fresh `SafetyGate` re-evaluation, target snapshot bound to handle+PID, executed steps cannot rerun, new plan invalidates old plan; `set_preview_mode` refused during execution
-- [ ] Keyboard/mouse low-level hooks (global hook; double-Esc poll + foreground takeover already covered by the executor monitor)
+- [x] System tray (Mostrar / Parar plano-percepção / Sair; close-to-tray) and global stop hotkey `Ctrl+Alt+Q` via `RegisterHotKey` (`mda-win/src/hotkey.rs`) cancelling the dry-run, stopping perception and clearing the overlay
+- [ ] Keyboard/mouse low-level hooks (generic WH_KEYBOARD_LL/WH_MOUSE_LL takeover; global stop hotkey, double-Esc poll + foreground takeover are already covered)
+- [x] DeepSeek API key in Windows Credential Manager (`mda-win/src/secret.rs`, `save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`, env fallback, validation/redaction, UI card)
 - [x] Background UIA patterns (`mda-win/src/uia.rs` + Tauri `execution_mode`): Click via Invoke/Toggle/SelectionItem/ExpandCollapse, RightClick via ExpandCollapse, Scroll via ScrollPattern, Wait interruptible; target handle + PID + bounds revalidated before pattern calls, password/disabled/offscreen/cross-process elements rejected, unsupported actions (DoubleClick/Type/Key/Hotkey/Move/Done/Ask) rejected before COM; no SendInput/SetCursorPos/SetForegroundWindow
 - [x] Guide mode (Preview/Guide/Background/Drive): highlights the selected plan step on the native overlay with a ring/label or text note, never executes or injects input; blocked steps stay disabled; overlay hides on mode change/new plan
 - [ ] Target preview before execution

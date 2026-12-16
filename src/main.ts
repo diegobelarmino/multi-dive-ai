@@ -18,9 +18,17 @@ interface AppInfo {
   baseUrl: string;
   screenModel: string;
   apiKeyPresent: boolean;
+  apiKeySource: string;
+  globalHotkey: string;
   previewOnly: boolean;
   executionMode: string;
   features: FeatureView[];
+}
+
+interface SecretStatus {
+  apiKeyPresent: boolean;
+  apiKeySource: string;
+  detail: string;
 }
 
 type ExecutionMode = "preview" | "guide" | "background" | "drive";
@@ -203,6 +211,10 @@ const sidebarPill = byId<HTMLDivElement>("sidebar-mode-pill");
 const modelTag = byId<HTMLSpanElement>("model-tag");
 const keyState = byId<HTMLSpanElement>("key-state");
 const providerNote = byId<HTMLParagraphElement>("provider-note");
+const secretKeyInput = byId<HTMLInputElement>("secret-key-input");
+const secretSaveBtn = byId<HTMLButtonElement>("secret-save-btn");
+const secretClearBtn = byId<HTMLButtonElement>("secret-clear-btn");
+const secretOutput = byId<HTMLPreElement>("secret-output");
 const ocmTag = byId<HTMLSpanElement>("ocm-tag");
 const ocmDot = byId<HTMLSpanElement>("ocm-dot");
 const ocmDetail = byId<HTMLSpanElement>("ocm-detail");
@@ -222,6 +234,7 @@ const liveState = byId<HTMLSpanElement>("live-state");
 const liveStatusText = byId<HTMLSpanElement>("live-status-text");
 const planBtn = byId<HTMLButtonElement>("plan-btn");
 const planCancelBtn = byId<HTMLButtonElement>("plan-cancel-btn");
+const planCycleBtn = byId<HTMLButtonElement>("plan-cycle-btn");
 const overlayHideBtn = byId<HTMLButtonElement>("overlay-hide-btn");
 const planShotSwitch = byId<HTMLInputElement>("plan-shot-switch");
 const planState = byId<HTMLSpanElement>("plan-state");
@@ -248,6 +261,8 @@ let currentPlan: CurrentPlan | null = null;
 let execArmTimer: number | undefined;
 let armedExecButton: HTMLButtonElement | null = null;
 let executionMode: ExecutionMode = "preview";
+let planCycleAvailable = false;
+let lastPlanGoal = "";
 
 type HTMLStrongElement = HTMLElement;
 
@@ -266,6 +281,8 @@ function mockAppInfo(): AppInfo {
     baseUrl: "https://api.deepseek.com",
     screenModel: "deepseek-flash",
     apiKeyPresent: false,
+    apiKeySource: "missing",
+    globalHotkey: "Ctrl+Alt+Q",
     previewOnly: true,
     executionMode: "preview",
     features: [
@@ -400,6 +417,107 @@ function applyExecutionMode(mode: ExecutionMode): void {
   refreshExecUi();
 }
 
+function renderSecretState(): void {
+  const present = appInfo?.apiKeyPresent ?? false;
+  const source = appInfo?.apiKeySource ?? "missing";
+  keyState.textContent = present
+    ? source === "env"
+      ? "Ambiente (env)"
+      : "Cofre do Windows"
+    : "Não configurada";
+  keyState.className = `key-state ${present ? "ok" : "warn"}`;
+  modelTag.textContent = present ? "Pronto" : "Falta a chave";
+  modelTag.className = `tag ${present ? "ok" : "amber-tag"}`;
+  providerNote.innerHTML = present
+    ? source === "env"
+      ? "Chave detectada em <code>DEEPSEEK_API_KEY</code> (tem prioridade sobre o cofre). O app nunca exibe o valor; logs e saídas do OCM são redigidos."
+      : "Chave salva no Windows Credential Manager. O app nunca exibe o valor; logs e saídas do OCM são redigidos."
+    : "Defina <code>DEEPSEEK_API_KEY</code> ou salve a chave no cofre do Windows. O app não lê nem grava a chave em arquivos do repositório.";
+  if (secretClearBtn) {
+    secretClearBtn.disabled = source !== "store";
+    secretClearBtn.title =
+      source === "env"
+        ? "DEEPSEEK_API_KEY no ambiente tem prioridade; remova-a do ambiente para usar só o cofre."
+        : "";
+  }
+  if (!present) {
+    planHint.textContent =
+      "Chave DeepSeek ausente - configure o cofre ou DEEPSEEK_API_KEY antes de gerar o plano";
+  } else if (!planRunning && !activePlanToken) {
+    restorePlanHint();
+  }
+}
+
+function applySecretStatus(status: SecretStatus): void {
+  if (appInfo) {
+    appInfo.apiKeyPresent = status.apiKeyPresent;
+    appInfo.apiKeySource = status.apiKeySource;
+  }
+  renderSecretState();
+  secretOutput.hidden = false;
+  secretOutput.classList.remove("error");
+  secretOutput.textContent = status.detail;
+}
+
+async function saveDeepSeekKey(): Promise<void> {
+  const key = secretKeyInput.value;
+  if (!key.trim()) {
+    showToast("Cole a chave DeepSeek antes de salvar.");
+    secretKeyInput.focus();
+    return;
+  }
+  if (!isTauri) {
+    showToast("O cofre do Windows só está disponível no app desktop.");
+    return;
+  }
+  secretSaveBtn.disabled = true;
+  secretKeyInput.disabled = true;
+  secretClearBtn.disabled = true;
+  try {
+    const status = await invoke<SecretStatus>("save_deepseek_api_key", { key });
+    secretKeyInput.value = "";
+    applySecretStatus(status);
+    showToast(
+      status.apiKeySource === "env"
+        ? "Chave salva no cofre, mas DEEPSEEK_API_KEY no ambiente continua tendo prioridade."
+        : "Chave DeepSeek salva no Windows Credential Manager.",
+    );
+  } catch (error) {
+    secretKeyInput.value = "";
+    secretOutput.hidden = false;
+    secretOutput.classList.add("error");
+    secretOutput.textContent = `Falha ao salvar a chave: ${String(error)}`;
+    showToast(`Falha ao salvar a chave: ${String(error)}`);
+  } finally {
+    secretKeyInput.disabled = false;
+    secretSaveBtn.disabled = false;
+    renderSecretState();
+  }
+}
+
+async function clearDeepSeekKey(): Promise<void> {
+  if (!isTauri) return;
+  secretClearBtn.disabled = true;
+  secretSaveBtn.disabled = true;
+  try {
+    const status = await invoke<SecretStatus>("clear_deepseek_api_key");
+    applySecretStatus(status);
+    showToast(
+      status.apiKeyPresent
+        ? "Chave removida do cofre; DEEPSEEK_API_KEY no ambiente continua ativa."
+        : "Chave DeepSeek removida do cofre do Windows.",
+    );
+  } catch (error) {
+    secretOutput.hidden = false;
+    secretOutput.classList.add("error");
+    secretOutput.textContent = `Falha ao remover a chave: ${String(error)}`;
+    showToast(`Falha ao remover a chave: ${String(error)}`);
+  } finally {
+    secretSaveBtn.disabled = false;
+    renderSecretState();
+  }
+}
+
 function renderAppInfo(info: AppInfo): void {
   appInfo = info;
   byId("chip-model").textContent = info.model;
@@ -414,18 +532,17 @@ function renderAppInfo(info: AppInfo): void {
   byId("engine-pill").textContent = info.engine;
   byId("platform-label").textContent =
     info.platform === "windows" ? "Windows first" : info.platform;
+  const hotkeyLabel = byId<HTMLSpanElement>("hotkey-label");
+  const hotkeyActive =
+    info.globalHotkey === "Ctrl+Alt+Q" || info.globalHotkey.trim() === "Ctrl+Alt+Q";
+  hotkeyLabel.textContent = hotkeyActive
+    ? `${info.globalHotkey} · parada global`
+    : "Sem atalho global";
+  hotkeyLabel.title = hotkeyActive
+    ? "Funciona com o app em segundo plano; cancela plano, para percepção e oculta overlay."
+    : info.globalHotkey;
 
-  keyState.textContent = info.apiKeyPresent ? "Configurada" : "Não configurada";
-  keyState.className = `key-state ${info.apiKeyPresent ? "ok" : "warn"}`;
-  modelTag.textContent = info.apiKeyPresent ? "Pronto" : "Falta a chave";
-  modelTag.className = `tag ${info.apiKeyPresent ? "ok" : "amber-tag"}`;
-  providerNote.innerHTML = info.apiKeyPresent
-    ? "Chave detectada no ambiente ou cofre do Windows. O app nunca exibe o valor; logs e saídas do OCM são redigidos."
-    : "Defina <code>DEEPSEEK_API_KEY</code> ou salve a chave no Windows Credential Manager/DPAPI. O app não lê nem grava a chave em arquivos do repositório.";
-  if (!info.apiKeyPresent) {
-    planHint.textContent =
-      "Chave DeepSeek ausente — defina DEEPSEEK_API_KEY antes de gerar o plano";
-  }
+  renderSecretState();
 
   applyExecutionMode(normalizeExecutionMode(info.executionMode, info.previewOnly));
 
@@ -522,6 +639,7 @@ async function setExecutionMode(mode: ExecutionMode): Promise<void> {
       : mode;
     const parsed = normalizeExecutionMode(applied, applied === "preview");
     applyExecutionMode(parsed);
+    disarmOcmApproval();
     showToast(
       parsed === "preview"
         ? "Preview ativado: nada será executado no desktop."
@@ -572,6 +690,8 @@ async function runOcmCommand(): Promise<void> {
   }
   const args = raw.split(/\s+/).filter(Boolean);
   const approvalToken = ocmApprovalToken;
+  window.clearTimeout(ocmArmTimer);
+  ocmArmTimer = undefined;
   ocmRunBtn.disabled = true;
   ocmArgsInput.disabled = true;
   ocmRunBtn.textContent = approvalToken ? "Confirmando..." : "Executando...";
@@ -821,6 +941,43 @@ function renderPerceptionFrame(frame: PerceptionFrameEvent): void {
     `${stats.framesSkipped} ignorados · tick médio ${stats.avgTickMs.toFixed(1)} ms`;
 }
 
+interface GlobalStopPayload {
+  reason: string;
+  cancelledPlan: boolean;
+  stoppedPerception: boolean;
+}
+
+let globalStopEventsReady = false;
+
+async function setupGlobalStopEvents(): Promise<void> {
+  if (!isTauri || globalStopEventsReady) return;
+  globalStopEventsReady = true;
+  try {
+    await listen<GlobalStopPayload>("app://global-stop", (event) => {
+      const payload = event.payload;
+      document
+        .querySelectorAll(".plan-step.guided")
+        .forEach((item) => item.classList.remove("guided"));
+      if (planRunning) {
+        planHint.textContent = "Parada global recebida — cancelando plano...";
+      }
+      void restorePerception();
+      const detail = [
+        payload.cancelledPlan ? "plano cancelado" : "",
+        payload.stoppedPerception ? "percepção parada" : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      showToast(
+        `Parada global (${payload.reason})${detail ? `: ${detail}` : ""}.`,
+      );
+    });
+  } catch (error) {
+    globalStopEventsReady = false;
+    console.warn("Global stop listener unavailable:", String(error));
+  }
+}
+
 async function setupPerceptionEvents(): Promise<void> {
   if (!isTauri || perceptionEventsReady) return;
   perceptionEventsReady = true;
@@ -1003,6 +1160,19 @@ function isBackgroundCapable(actionKind: string): boolean {
 function refreshExecUi(): void {
   if (planBtn) {
     planBtn.disabled = planRunning || planExecuting || !planEventsAttached;
+  }
+  if (planCycleBtn) {
+    const canContinue =
+      planCycleAvailable &&
+      currentPlan !== null &&
+      !planRunning &&
+      !planExecuting &&
+      executionMode !== "preview";
+    planCycleBtn.hidden = !canContinue;
+    planCycleBtn.disabled = !(appInfo?.apiKeyPresent ?? false);
+    planCycleBtn.title = canContinue
+      ? "Envia um frame novo + passos já executados ao DeepSeek para planejar o próximo ciclo com o mesmo objetivo."
+      : "";
   }
   const mode = executionMode;
   const previewOnly = mode === "preview";
@@ -1231,6 +1401,7 @@ async function executePlanStepClick(
     }
     if (outcome.status === "executed") {
       planExecuting = false;
+      planCycleAvailable = true;
       button.dataset.executed = "true";
       button.classList.remove("arm");
       button.classList.add("executed");
@@ -1306,6 +1477,7 @@ function renderPlanError(message: string): void {
 
 function renderPlanOutcome(outcome: PlanOutcome, clientToken: string): void {
   disarmExecButtons();
+  planCycleAvailable = false;
   currentPlan =
     outcome.ok && !outcome.cancelled && outcome.steps.length > 0
       ? {
@@ -1405,7 +1577,7 @@ async function setupPlanEvents(): Promise<void> {
   }
 }
 
-async function runPlan(): Promise<void> {
+async function runPlan(continueCycle = false): Promise<void> {
   if (planRunning) return;
   if (planExecuting) {
     showToast("Aguarde a execução da ação aprovada terminar antes de gerar um novo plano.");
@@ -1421,13 +1593,31 @@ async function runPlan(): Promise<void> {
     promptInput.focus();
     return;
   }
+  if (continueCycle) {
+    if (planCycleAvailable && lastPlanGoal && goal !== lastPlanGoal) {
+      showToast("Continue o ciclo com o mesmo objetivo do último plano ou gere um novo plano.");
+      promptInput.focus();
+      return;
+    }
+    if (!planShotSwitch.checked) {
+      showToast(
+        "Ative 'Anexar frame da tela (opt-in)' para continuar o ciclo com um frame novo.",
+      );
+      planShotSwitch.focus();
+      return;
+    }
+  }
   const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   activePlanToken = token;
+  if (!continueCycle) {
+    lastPlanGoal = goal;
+  }
   setPlanRunningUi(true);
   try {
     const outcome = await invoke<PlanOutcome>("run_dry_run_plan", {
       goal,
       includeScreenshot: planShotSwitch.checked,
+      continueCycle,
       clientToken: token,
     });
     activePlanToken = null;
@@ -1576,6 +1766,7 @@ async function bootstrap(): Promise<void> {
     showToast(`Não foi possível ler o estado do app: ${String(error)}`);
   }
   void checkOcm();
+  void setupGlobalStopEvents();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
     refreshExecUi();
@@ -1585,6 +1776,14 @@ async function bootstrap(): Promise<void> {
 sendBtn.addEventListener("click", () => void runDryRun());
 previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
+secretSaveBtn.addEventListener("click", () => void saveDeepSeekKey());
+secretClearBtn.addEventListener("click", () => void clearDeepSeekKey());
+secretKeyInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void saveDeepSeekKey();
+  }
+});
 ocmRunBtn.addEventListener("click", () => void runOcmCommand());
 ocmArgsInput.addEventListener("input", () => {
   if (ocmApprovalToken) {
@@ -1596,6 +1795,7 @@ captureBtn.addEventListener("click", () => void captureScreen());
 liveBtn.addEventListener("click", () => void togglePerception());
 planBtn.addEventListener("click", () => void runPlan());
 planCancelBtn.addEventListener("click", () => void cancelPlan());
+planCycleBtn.addEventListener("click", () => void runPlan(true));
 overlayHideBtn.addEventListener("click", () => void hideGuideOverlay());
 uiaBtn.addEventListener("click", () => void inspectUia());
 

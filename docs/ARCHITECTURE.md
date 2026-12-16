@@ -161,6 +161,16 @@ Traits para:
     types/padrões, escolha do menor elemento contendo o ponto e rejeição de alvo/ação
     antes do COM; ações Background reais ainda precisam de
     verificação manual em apps reais.
+- `secret.rs`: `WindowsSecretStore` implementa `mda-platform::SecretStore` sobre o Windows
+  Credential Manager (alvo `MultiDiveAI/DeepSeekApiKey`). `validate_api_key` apara e limita
+  a chave (8–512 chars, sem espaços/controle); valores nunca são logados nem devolvidos ao
+  frontend.
+- `hotkey.rs`: registra `Ctrl+Alt+Q` via `RegisterHotKey` numa thread própria com message
+  loop (`GetMessageW`); o handle desregistra ao ser solto. Falha de registro (atalho em uso
+  ou fora do Windows) é retornada ao chamador e não derruba o app. O app Tauri usa esse
+  callback, o ícone de bandeja (Mostrar/Parar plano-percepção/Sair) e o fechamento da janela
+  principal para ocultar na bandeja; `trigger_global_stop` cancela o dry-run ativo, para a
+  percepção, limpa o overlay e emite `app://global-stop` (sem injetar input).
 
 ## Fluxo da sessão
 
@@ -185,7 +195,8 @@ Traits para:
    nunca há reaproveitamento de frame antigo.
 3. Prompt + histórico + objetivo (+ JPEG) seguem para `POST /chat/completions` com
    streaming SSE pelo `DeepSeekAsyncClient` (`thinking` desligado, deadline de 60 s,
-   limites de 2 MiB/1 MiB, erros sanitizados). A chave vem apenas de `DEEPSEEK_API_KEY`.
+   limites de 2 MiB/1 MiB, erros sanitizados). A chave vem de `DEEPSEEK_API_KEY` (prioridade)
+   ou, se ausente, do Windows Credential Manager via `resolve_deepseek_config`.
    Cancelamentos são checados antes da captura, durante/após a captura e antes do envio;
    cancelar antes do envio retorna um `PlanOutcome` cancelado sem upload.
 4. A tarefa de rede roda no runtime async e envia os chunks por um canal `mpsc` para o
@@ -202,6 +213,11 @@ Traits para:
    sessão termina) e `cancel_dry_run` interrompe o plano ativo.
 6. Nenhum input é injetado no desktop durante o plano e frames não são logados nem
    persistidos (não há cache de frames).
+7. **Ciclo de replanejamento:** `run_dry_run_plan(..., continueCycle=true)` exige o mesmo
+   objetivo do plano armazenado, screenshot opt-in novo e ao menos um passo já executado;
+   o histórico (até 24 passos executados, resumidos/truncados) é inserido antes do pedido
+   atual para o modelo continuar sem repetir ações. O plano anterior ainda é validado e
+   substituído; cada novo passo continua exigindo aprovação explícita.
 
 ### Fluxo de execução aprovada (fase 2, parcial)
 
@@ -249,6 +265,10 @@ Traits para:
 
 ## Segurança e privacidade
 
+- OCM mutante exige confirmação humana em duas etapas na UI principal (nonce de uso único
+  10s vinculado aos argumentos; `run_ocm_command` só aceita chamadas da janela `main`; a
+  confirmação é uma barreira de UX/consentimento, não um sandbox de OS contra código local
+  malicioso), saída sempre redigida, `secrets reveal`/`--value` sempre negados.
 - Modelo nunca pode aprovar a si mesmo; confirmação vem do usuário/UI.
 - Bloqueio de `type` em campos de senha e comandos destrutivos; modos `Preview` e `Guide`
   não executam nada; `Background` usa apenas padrões UIA sem injeção de input (rejeitando
@@ -263,8 +283,11 @@ Traits para:
   processo e não ativa a janela. Snapshots UIA nunca leem valores nem nome/id de senhas.
   Bloqueados nunca rodam; o próprio app e a shell nunca são alvo.
 - Chaves apenas em env ou cofre do SO; saída de CLI redigida; logs de auditoria sem segredos.
-  Hoje o plano dry-run lê somente `DEEPSEEK_API_KEY`; a UI do Credential Manager/DPAPI
-  permanece como passo futuro.
+  O cartão Modelo & Provider salva/remove a chave do DeepSeek no Windows Credential Manager
+  (`save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`), nunca devolve o
+  valor à UI e mantém `DEEPSEEK_API_KEY` com prioridade quando definido.
+- Controles globais: `Ctrl+Alt+Q` e a bandeja apenas cancelam plano, param a percepção e
+  limpam o overlay; nenhum deles injeta input no desktop.
 - Sem gravação de tela/áudio por padrão; retenção opcional de transcrição/resumo
   apenas para diagnóstico local. O plano dry-run usa screenshot opt-in (padrão
   desligado, captura nova com a janela oculta), não mantém cache de frames e
@@ -300,8 +323,12 @@ Traits para:
   `cargo run -p mda-win --example uia_probe` faz apenas leitura de um snapshot real; ações
   UIA ao vivo ainda precisam de verificação manual em apps reais.
 - Tauri: testes de aprovação/execução (nonce de duas etapas, alvo, fases, plano alterado),
-  modos Preview/Guide/Background/Drive, seleção de monitor/anotação do Guide, e de
-  `set_preview_mode`.
+  modos Preview/Guide/Background/Drive, seleção de monitor/anotação do Guide, histórico do
+  ciclo (`continueCycle` exige objetivo igual, frame novo e passo executado; limite de 24),
+  OCM com aprovação, e de `set_preview_mode`.
+- `mda-win::secret`/`hotkey`: validação da chave (tamanho/caracteres), alvo apenas para
+  DeepSeek, rótulo do atalho global; testes não gravam credenciais nem registram atalhos
+  reais no SO. `mda-provider` testa o fallback de chave do cofre vs `DEEPSEEK_API_KEY`.
 - Integração: provedor fake + desktop fake; fixture de janela Windows para captura/UIA/SendInput.
 - Windows CI: type-check + testes de plataforma em desktop real quando habilitado.
 - Frontend: `tsc --noEmit` + build Vite; smoke visual/manual.

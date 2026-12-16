@@ -69,6 +69,7 @@
           <div class="build-meta">
             <span>v0.1.0 · fundação</span>
             <span id="platform-label">Windows first</span>
+            <span id="hotkey-label">Ctrl+Alt+Q · parada global</span>
           </div>
         </div>
       </aside>
@@ -190,6 +191,7 @@
               <span>Anexar frame da tela (opt-in)</span>
             </label>
             <span class="plan-hint" id="plan-hint">Usa o pedido escrito no campo acima</span>
+            <button class="ghost-btn plan-cycle-btn" id="plan-cycle-btn" type="button" hidden>Continuar ciclo</button>
             <button class="ghost-btn plan-overlay-hide" id="overlay-hide-btn" type="button" hidden>Ocultar overlay</button>
             <button class="ghost-btn plan-cancel-btn" id="plan-cancel-btn" type="button" disabled>Cancelar</button>
           </div>
@@ -300,6 +302,15 @@
               <div class="kv"><span>API key</span><span class="key-state" id="key-state">Verificando...</span></div>
             </div>
             <p class="card-note" id="provider-note">A chave fica no Windows Credential Manager/DPAPI ou em <code>DEEPSEEK_API_KEY</code>; nunca no repositório.</p>
+            <div class="secret-manager">
+              <label class="secret-label" for="secret-key-input">Salvar chave no cofre do Windows</label>
+              <div class="secret-row">
+                <input class="secret-input" id="secret-key-input" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-..." aria-label="Chave da API DeepSeek" />
+                <button class="ghost-btn secret-save-btn" id="secret-save-btn" type="button">Salvar chave</button>
+                <button class="ghost-btn secret-clear-btn" id="secret-clear-btn" type="button">Remover do cofre</button>
+              </div>
+              <pre class="secret-output" id="secret-output" hidden></pre>
+            </div>
           </article>
 
           <article class="card" id="safety">
@@ -350,7 +361,7 @@
                 Verificar OCM
               </button>
               <div class="ocm-runner">
-                <label class="ocm-runner-label" for="ocm-args">Comando allow-list (execução direta, sem shell)</label>
+                <label class="ocm-runner-label" for="ocm-args">Comando allow-list (leitura direta; mutantes pedem confirmação)</label>
                 <div class="ocm-runner-row">
                   <input class="ocm-input" id="ocm-args" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: list --json" />
                   <button class="ghost-btn ocm-run-btn" id="ocm-run-btn" type="button">Executar OCM</button>

@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use mda_core::{Action, ActionKind, NormalizedPoint};
 use mda_ocm::{classify_args, redact_sensitive, OcmAccess, OcmBridge, OcmError, OcmOutput};
-use mda_platform::{CaptureConfig, MonitorInfo};
+use mda_platform::{CaptureConfig, MonitorInfo, SecretKind, SecretStore};
 use mda_provider::{
     ChatMessage, DeepSeekAsyncClient, DeepSeekConfig, ProviderError, StreamAction, StreamChunk,
     DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
@@ -11,8 +11,10 @@ use mda_session::{
     build_dry_run_messages, run_dry_run_messages, DryRunOptions, DryRunStep, PlannerTransport,
     SessionError, StreamFlow, MAX_GOAL_CHARS,
 };
+use mda_win::hotkey::{register_global_stop_hotkey, GlobalStopHotkey, STOP_HOTKEY_LABEL};
 use mda_win::input::{execute_action, external_foreground_target, ExternalTarget, InputError};
 use mda_win::pipeline::EmitReason;
+use mda_win::secret::{validate_api_key, WindowsSecretStore};
 use mda_win::uia::{execute_action_background, snapshot_target, AccessibilitySnapshot};
 use mda_win::{
     run_capture_stream, CaptureBackend, StreamControl, StreamOptions, StreamStats, StreamSummary,
@@ -20,9 +22,11 @@ use mda_win::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +77,9 @@ struct AppState {
     dry_run: Arc<DryRunShared>,
     execution: Arc<ExecutionState>,
     ocm: Arc<OcmState>,
+    global_hotkey: Mutex<Option<GlobalStopHotkey>>,
+    hotkey_ready: Mutex<bool>,
+    hotkey_error: Mutex<Option<String>>,
 }
 
 impl Default for AppState {
@@ -85,8 +92,110 @@ impl Default for AppState {
             dry_run: Arc::new(DryRunShared::default()),
             execution: Arc::new(ExecutionState::default()),
             ocm: Arc::new(OcmState::default()),
+            global_hotkey: Mutex::new(None),
+            hotkey_ready: Mutex::new(false),
+            hotkey_error: Mutex::new(None),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalStopPayload {
+    reason: String,
+    cancelled_plan: bool,
+    stopped_perception: bool,
+}
+
+/// Cancel any active dry-run, stop continuous perception and clear the
+/// overlay. Called from the global stop hotkey and the tray menu.
+fn trigger_global_stop(app: &AppHandle, reason: &str) {
+    let state = app.state::<AppState>();
+    let cancelled_plan = state
+        .dry_run
+        .active
+        .lock()
+        .ok()
+        .and_then(|active| {
+            active.as_ref().map(|active| {
+                active.cancel.store(true, Ordering::Relaxed);
+                true
+            })
+        })
+        .unwrap_or(false);
+    let had_capture = state
+        .capture_thread
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false);
+    if had_capture {
+        let _ = stop_capture_thread(&state);
+        let shared = state.perception.clone();
+        if let Ok(mut latest) = shared.latest.lock() {
+            *latest = None;
+        }
+        if let Ok(mut status) = shared.status.lock() {
+            status.running = false;
+            status.last_reason = Some("global_stop".to_string());
+        };
+    }
+    clear_overlay_state(&state, app);
+    let _ = app.emit(
+        "app://global-stop",
+        GlobalStopPayload {
+            reason: reason.to_string(),
+            cancelled_plan,
+            stopped_perception: had_capture,
+        },
+    );
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Mostrar MultiDive AI", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(app, "stop", "Parar plano / percepção", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &stop_item,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+    let mut tray = TrayIconBuilder::with_id("multidive-tray")
+        .menu(&menu)
+        .tooltip(format!("MultiDive AI · {STOP_HOTKEY_LABEL} para parar"))
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => show_main_window(app),
+            "stop" => trigger_global_stop(app, "bandeja"),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray = tray.icon(icon);
+    }
+    tray.build(app)?;
+    Ok(())
 }
 
 /// Single-flight guard and pending two-step confirmation for mutating OCM
@@ -128,6 +237,8 @@ struct ExecutionState {
 struct StoredPlan {
     plan_id: u64,
     client_token: String,
+    /// Original goal of this plan cycle (used to continue the cycle safely).
+    goal: String,
     steps: Vec<StoredStep>,
     /// Target window identity snapshotted when the plan completed; execution
     /// is only allowed while the current external foreground target is the
@@ -419,6 +530,12 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Monotonic millisecond clock for approval TTLs (immune to wall-clock changes).
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 fn backend_label(backend: CaptureBackend) -> String {
     match backend {
         CaptureBackend::Wgc => "wgc".to_string(),
@@ -447,6 +564,8 @@ struct AppInfo {
     base_url: String,
     screen_model: &'static str,
     api_key_present: bool,
+    api_key_source: &'static str,
+    global_hotkey: String,
     preview_only: bool,
     execution_mode: &'static str,
     features: Vec<FeatureView>,
@@ -461,9 +580,94 @@ struct FeatureView {
     detail: &'static str,
 }
 
+fn stored_deepseek_key() -> Option<String> {
+    WindowsSecretStore
+        .get(SecretKind::DeepSeekApiKey)
+        .ok()
+        .flatten()
+}
+
+/// Resolve DeepSeek config from `DEEPSEEK_API_KEY` (env wins) or the OS
+/// credential store, returning the config and the key source label.
+fn resolve_deepseek_config() -> (DeepSeekConfig, &'static str) {
+    let env_present = std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty());
+    let stored = if env_present {
+        None
+    } else {
+        stored_deepseek_key()
+    };
+    let config = DeepSeekConfig::from_env_with_stored_key(stored);
+    let present = config
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty());
+    let source = if !present {
+        "missing"
+    } else if env_present {
+        "env"
+    } else {
+        "store"
+    };
+    (config, source)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecretStatus {
+    api_key_present: bool,
+    api_key_source: &'static str,
+    detail: String,
+}
+
+fn secret_status() -> SecretStatus {
+    let (config, source) = resolve_deepseek_config();
+    let present = config
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty());
+    let detail = match source {
+        "env" => "Chave detectada em DEEPSEEK_API_KEY (o ambiente tem prioridade sobre o cofre)."
+            .to_string(),
+        "store" => "Chave salva no Windows Credential Manager.".to_string(),
+        _ => "Nenhuma chave configurada. Salve no cofre do Windows ou defina DEEPSEEK_API_KEY."
+            .to_string(),
+    };
+    SecretStatus {
+        api_key_present: present,
+        api_key_source: source,
+        detail,
+    }
+}
+
+/// Store the DeepSeek API key in Windows Credential Manager. The key is
+/// validated, never logged, and never returned to the frontend.
+#[tauri::command]
+fn save_deepseek_api_key(key: String) -> Result<SecretStatus, String> {
+    let normalized = validate_api_key(&key)?;
+    WindowsSecretStore
+        .set(SecretKind::DeepSeekApiKey, &normalized)
+        .map_err(|err| format!("Falha ao salvar a chave no cofre do Windows: {err}"))?;
+    Ok(secret_status())
+}
+
+#[tauri::command]
+fn clear_deepseek_api_key() -> Result<SecretStatus, String> {
+    WindowsSecretStore
+        .delete(SecretKind::DeepSeekApiKey)
+        .map_err(|err| format!("Falha ao remover a chave do cofre do Windows: {err}"))?;
+    Ok(secret_status())
+}
+
+#[tauri::command]
+fn get_secret_status() -> SecretStatus {
+    secret_status()
+}
+
 #[tauri::command]
 fn get_app_info(state: State<AppState>) -> AppInfo {
-    let config = DeepSeekConfig::from_env();
+    let (config, api_key_source) = resolve_deepseek_config();
     let api_key_present = config
         .api_key
         .as_deref()
@@ -483,6 +687,20 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let preview_only = !execution_mode.can_execute();
+    let hotkey_ready = *state
+        .hotkey_ready
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hotkey_error = state
+        .hotkey_error
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let global_hotkey = if hotkey_ready {
+        STOP_HOTKEY_LABEL.to_string()
+    } else {
+        hotkey_error.unwrap_or_else(|| "indisponível".to_string())
+    };
 
     AppInfo {
         name: "MultiDive AI",
@@ -494,6 +712,8 @@ fn get_app_info(state: State<AppState>) -> AppInfo {
         base_url,
         screen_model: DEFAULT_DEEPSEEK_MODEL,
         api_key_present,
+        api_key_source,
+        global_hotkey,
         preview_only,
         execution_mode: execution_mode.as_str(),
         features: vec![
@@ -627,6 +847,15 @@ fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<Executi
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if execution.phase.load(Ordering::Acquire) == PHASE_EXECUTING {
         return Err("Aguarde a ação aprovada terminar antes de trocar o modo.".to_string());
+    }
+    // A mode change invalidates any pending OCM mutation approval too.
+    {
+        let mut pending = state
+            .ocm
+            .pending
+            .lock()
+            .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
+        *pending = None;
     }
     // Any pending two-step confirmation belongs to the previous mode/gate
     // snapshot and must not survive a mode transition (Drive -> Guide ->
@@ -1022,6 +1251,29 @@ fn ocm_outcome_from_output(
 /// short TTL; a second call with that token executes only then. Denied
 /// commands (`secrets reveal`, literal value flags, unknown commands) never
 /// run even with a token. The runner closure is injectable for tests.
+fn execute_ocm_command_at<C, F>(
+    args: Vec<String>,
+    approval_token: Option<String>,
+    ocm: &OcmState,
+    clock: C,
+    runner: F,
+) -> Result<OcmCommandOutcome, String>
+where
+    C: FnOnce() -> u64,
+    F: FnOnce(&[String], bool) -> Result<OcmOutput, OcmError>,
+{
+    let args = validate_ocm_args(&args)?;
+    let _guard = ocm
+        .lock
+        .lock()
+        .map_err(|_| "Estado de execução OCM indisponível.".to_string())?;
+    // Sample the TTL clock only after the single-flight lock is held so a
+    // queued request cannot issue or validate a token against a stale time.
+    let now = clock();
+    execute_ocm_command_locked(args, approval_token, ocm, now, runner)
+}
+
+#[cfg(test)]
 fn execute_ocm_command<F>(
     args: Vec<String>,
     approval_token: Option<String>,
@@ -1032,21 +1284,35 @@ fn execute_ocm_command<F>(
 where
     F: FnOnce(&[String], bool) -> Result<OcmOutput, OcmError>,
 {
-    let args = validate_ocm_args(&args)?;
-    let _guard = ocm
-        .lock
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    execute_ocm_command_at(args, approval_token, ocm, || now, runner)
+}
+
+fn execute_ocm_command_locked<F>(
+    args: Vec<String>,
+    approval_token: Option<String>,
+    ocm: &OcmState,
+    now: u64,
+    runner: F,
+) -> Result<OcmCommandOutcome, String>
+where
+    F: FnOnce(&[String], bool) -> Result<OcmOutput, OcmError>,
+{
     let access = classify_args(&args);
     match access {
         OcmAccess::Denied(reason) => {
-            if let Ok(mut pending) = ocm.pending.lock() {
-                *pending = None;
-            }
+            let mut pending = ocm
+                .pending
+                .lock()
+                .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
+            *pending = None;
             Err(format!("Comando OCM negado pela política: {reason}"))
         }
         OcmAccess::Allow => {
-            if let Ok(mut pending) = ocm.pending.lock() {
+            {
+                let mut pending = ocm
+                    .pending
+                    .lock()
+                    .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
                 *pending = None;
             }
             let output =
@@ -1063,7 +1329,7 @@ where
                     let mut pending = ocm
                         .pending
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
                     match pending.take() {
                         Some(entry) => {
                             !entry.nonce.is_empty()
@@ -1088,7 +1354,11 @@ where
             getrandom::fill(&mut random)
                 .map_err(|err| format!("Falha ao gerar confirmação OCM: {err}"))?;
             let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-            if let Ok(mut pending) = ocm.pending.lock() {
+            {
+                let mut pending = ocm
+                    .pending
+                    .lock()
+                    .map_err(|_| "Estado de confirmação OCM indisponível.".to_string())?;
                 *pending = Some(PendingOcmApproval {
                     args: args.clone(),
                     nonce: nonce.clone(),
@@ -1120,15 +1390,24 @@ where
 async fn run_ocm_command(
     args: Vec<String>,
     approval_token: Option<String>,
+    webview: tauri::Webview,
     state: State<'_, AppState>,
 ) -> Result<OcmCommandOutcome, String> {
+    if webview.label() != "main" {
+        return Err(
+            "Comandos OCM só podem ser iniciados pela janela principal do MultiDive.".to_string(),
+        );
+    }
     let ocm = state.ocm.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let bridge = OcmBridge::from_env();
-        let now = now_ms();
-        execute_ocm_command(args, approval_token, &ocm, now, |args, approved| {
-            bridge.run_with_approval(args, approved)
-        })
+        execute_ocm_command_at(
+            args,
+            approval_token,
+            &ocm,
+            monotonic_ms,
+            |args, approved| bridge.run_with_approval(args, approved),
+        )
     })
     .await
     .map_err(|err| format!("Tarefa OCM falhou: {err}"))?
@@ -1605,6 +1884,103 @@ fn include_plan_screenshot(include: Option<bool>) -> bool {
     include.unwrap_or(false)
 }
 
+const MAX_CYCLE_HISTORY_STEPS: usize = 24;
+
+fn action_history_summary(action: &Action) -> String {
+    let point = action
+        .point
+        .map(|p| format!(" at ({},{})", p.x, p.y))
+        .unwrap_or_default();
+    let detail = match action.kind {
+        ActionKind::Click
+        | ActionKind::DoubleClick
+        | ActionKind::RightClick
+        | ActionKind::Move
+        | ActionKind::Scroll => action.kind.as_str().to_string(),
+        ActionKind::Type => format!(
+            "type \"{}\"",
+            truncate_chars(action.text.as_deref().unwrap_or(""), 80)
+        ),
+        ActionKind::Key => format!(
+            "key \"{}\"",
+            truncate_chars(action.key.as_deref().unwrap_or(""), 40)
+        ),
+        ActionKind::Hotkey => format!(
+            "hotkey \"{}\"",
+            truncate_chars(action.key.as_deref().unwrap_or(""), 40)
+        ),
+        ActionKind::Wait => format!("wait {} ms", action.amount.unwrap_or(100).clamp(0, 5000)),
+        ActionKind::Done => "done".to_string(),
+        ActionKind::Ask => "ask".to_string(),
+    };
+    truncate_chars(&format!("{detail}{point}"), 160)
+}
+
+/// Build the bounded conversation history for a replanning cycle: only
+/// already-executed steps are listed so the model continues instead of
+/// repeating approved actions.
+fn plan_cycle_history(plan: &StoredPlan) -> Vec<ChatMessage> {
+    let executed: Vec<String> = plan
+        .steps
+        .iter()
+        .filter(|step| step.executed)
+        .take(MAX_CYCLE_HISTORY_STEPS)
+        .map(|step| {
+            format!(
+                "#{} {}",
+                step.sequence,
+                action_history_summary(&step.action)
+            )
+        })
+        .collect();
+    if executed.is_empty() {
+        return Vec::new();
+    }
+    vec![
+        ChatMessage::user_text(format!(
+            "Previous cycle for this same goal already executed these approved steps:\n{}\nDo not repeat them. The next screenshot is fresh; plan the next 1-4 steps needed to continue the goal, or emit done/ask.",
+            executed.join("\n")
+        )),
+        ChatMessage::assistant_text(
+            "Understood. I will inspect the fresh screen and continue from the executed steps without repeating them.",
+        ),
+    ]
+}
+
+/// Validate a `continue_cycle` request before clearing the previous plan.
+fn continue_cycle_history(
+    plan: Option<&StoredPlan>,
+    goal: &str,
+    include_screenshot: bool,
+) -> Result<Vec<ChatMessage>, String> {
+    let Some(plan) = plan else {
+        return Err(
+            "Nenhum plano concluído disponível para continuar o ciclo. Gere um plano primeiro."
+                .to_string(),
+        );
+    };
+    if plan.goal.trim() != goal.trim() {
+        return Err(
+            "O objetivo mudou desde o último plano. Gere um novo plano para o novo objetivo."
+                .to_string(),
+        );
+    }
+    if !include_screenshot {
+        return Err(
+            "Para continuar o ciclo é necessário anexar um frame novo da tela: ative 'Anexar frame da tela (opt-in)' e tente novamente."
+                .to_string(),
+        );
+    }
+    let history = plan_cycle_history(plan);
+    if history.is_empty() {
+        return Err(
+            "Nenhum passo foi executado no último plano ainda. Execute ao menos um passo aprovado antes de continuar o ciclo."
+                .to_string(),
+        );
+    }
+    Ok(history)
+}
+
 /// Capture a fresh frame only when the caller explicitly opts in. Frames from
 /// perception are never reused across requests or kept for later uploads.
 fn acquire_plan_screenshot(include: bool) -> Option<Vec<u8>> {
@@ -1781,6 +2157,7 @@ fn prepare_step_for_execution(
 async fn run_dry_run_plan(
     goal: String,
     include_screenshot: Option<bool>,
+    continue_cycle: Option<bool>,
     client_token: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1788,8 +2165,21 @@ async fn run_dry_run_plan(
     let started = Instant::now();
     let goal = validate_plan_goal(&goal)?;
     let execution = state.execution.clone();
-    let config = DeepSeekConfig::from_env();
+    let (config, _) = resolve_deepseek_config();
     config.validate().map_err(map_provider_config_error)?;
+    let history = if continue_cycle.unwrap_or(false) {
+        let last_plan = execution
+            .last_plan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        continue_cycle_history(
+            last_plan.as_ref(),
+            &goal,
+            include_plan_screenshot(include_screenshot),
+        )?
+    } else {
+        Vec::new()
+    };
     let classification_policy = {
         let gate = state
             .safety
@@ -1880,8 +2270,8 @@ async fn run_dry_run_plan(
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
 
-    let messages =
-        build_dry_run_messages(&goal, screenshot.as_deref(), &[]).map_err(map_session_error)?;
+    let messages = build_dry_run_messages(&goal, screenshot.as_deref(), &history)
+        .map_err(map_session_error)?;
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
@@ -1971,6 +2361,7 @@ async fn run_dry_run_plan(
                 let stored = StoredPlan {
                     plan_id,
                     client_token: client_token.clone(),
+                    goal: goal.clone(),
                     steps: report
                         .steps
                         .iter()
@@ -2604,10 +2995,43 @@ pub fn run() {
                         hide_overlay_window(&app_handle);
                     }
                 });
+            let hotkey_app = app.handle().clone();
+            match register_global_stop_hotkey(move || {
+                trigger_global_stop(&hotkey_app, STOP_HOTKEY_LABEL);
+            }) {
+                Ok(guard) => {
+                    let state = app.state::<AppState>();
+                    if let Ok(mut slot) = state.global_hotkey.lock() {
+                        *slot = Some(guard);
+                    };
+                    if let Ok(mut ready) = state.hotkey_ready.lock() {
+                        *ready = true;
+                    };
+                }
+                Err(err) => {
+                    let state = app.state::<AppState>();
+                    if let Ok(mut slot) = state.hotkey_error.lock() {
+                        *slot = Some(err);
+                    };
+                }
+            }
+            setup_tray(app)?;
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    // Keep the agent available in the tray; Quit lives in the tray menu.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            get_secret_status,
+            save_deepseek_api_key,
+            clear_deepseek_api_key,
             dry_run_intent,
             set_preview_mode,
             set_execution_mode,
@@ -2709,6 +3133,50 @@ mod tests {
             scale_factor: 1.0,
             primary,
         }
+    }
+
+    #[test]
+    fn continue_cycle_requires_goal_match_screenshot_and_executed_steps() {
+        let mut plan = stored_plan(vec![
+            stored_step(1, click_action(), RiskLevel::Safe),
+            stored_step(2, Action::type_text("ola"), RiskLevel::Safe),
+        ]);
+        assert!(continue_cycle_history(None, "test goal", true)
+            .unwrap_err()
+            .contains("Nenhum plano"));
+        assert!(continue_cycle_history(Some(&plan), "other goal", true)
+            .unwrap_err()
+            .contains("objetivo mudou"));
+        assert!(continue_cycle_history(Some(&plan), "test goal", false)
+            .unwrap_err()
+            .contains("frame"));
+        assert!(continue_cycle_history(Some(&plan), "test goal", true)
+            .unwrap_err()
+            .contains("Nenhum passo"));
+
+        plan.steps[0].executed = true;
+        let history = continue_cycle_history(Some(&plan), "test goal", true).unwrap();
+        assert_eq!(history.len(), 2);
+        let serialized = format!("{history:?}");
+        assert!(serialized.contains("#1 click at (500,500)"));
+        assert!(!serialized.contains("#2 type"));
+        assert!(serialized.contains("Do not repeat"));
+
+        for index in 0..(MAX_CYCLE_HISTORY_STEPS + 5) {
+            plan.steps.push(stored_step(
+                100 + index as u64,
+                click_action(),
+                RiskLevel::Safe,
+            ));
+            let last = plan.steps.last_mut().unwrap();
+            last.executed = true;
+        }
+        let capped = plan_cycle_history(&plan);
+        let first_text = match &capped[0].content {
+            mda_provider::MessageContent::Text(text) => text,
+            _ => panic!("expected text history message"),
+        };
+        assert!(first_text.matches("\n#").count() <= MAX_CYCLE_HISTORY_STEPS);
     }
 
     #[test]
@@ -2989,6 +3457,7 @@ mod tests {
         StoredPlan {
             plan_id: 7,
             client_token: "token-abc".to_string(),
+            goal: "test goal".to_string(),
             steps,
             target: None,
             pending_confirmation: None,
@@ -3321,6 +3790,28 @@ mod tests {
         })
         .unwrap_err();
         assert!(replay.contains("inválida"));
+    }
+
+    #[test]
+    fn mode_change_invalidates_pending_ocm_approval() {
+        let state = AppState::default();
+        let args = ocm_args(&["rules", "add", "common"]);
+        let now = monotonic_ms();
+        let issued = execute_ocm_command(args.clone(), None, &state.ocm, now, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap();
+        let token = issued.approval_token.expect("token emitido");
+        assert!(state.ocm.pending.lock().unwrap().is_some());
+
+        apply_execution_mode(ExecutionMode::Drive, &state).unwrap();
+        assert!(state.ocm.pending.lock().unwrap().is_none());
+
+        let rejected = execute_ocm_command(args, Some(token), &state.ocm, now, |_, _| {
+            Err(OcmError::Spawn("não deveria rodar".to_string()))
+        })
+        .unwrap_err();
+        assert!(rejected.contains("inválida"));
     }
 
     #[test]

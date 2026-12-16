@@ -2097,6 +2097,80 @@ textarea::placeholder {
   margin-top: 5px;
 }
 
+.secret-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.secret-label {
+  font-size: 0.7rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted, #8ea2bd);
+}
+
+.secret-row {
+  display: flex;
+  gap: 8px;
+  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.secret-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(148, 180, 220, 0.18);
+  background: rgba(8, 14, 26, 0.65);
+  color: inherit;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 0.76rem;
+}
+
+.secret-input:focus-visible {
+  outline: 2px solid rgba(92, 157, 255, 0.55);
+  outline-offset: 1px;
+}
+
+.secret-save-btn,
+.secret-clear-btn {
+  width: auto;
+  flex: none;
+  white-space: nowrap;
+}
+
+.secret-clear-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.secret-output {
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(99, 230, 168, 0.2);
+  background: rgba(99, 230, 168, 0.05);
+  color: #d8ffe9;
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 0.7rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.secret-output[hidden] {
+  display: none;
+}
+
+.secret-output.error {
+  border-color: rgba(255, 120, 120, 0.3);
+  background: rgba(255, 120, 120, 0.06);
+  color: #ffd6d6;
+}
+
 .ocm-runner {
   display: flex;
   flex-direction: column;

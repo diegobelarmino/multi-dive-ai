@@ -159,6 +159,16 @@ Traits for:
     as scroll candidates). Pure tests cover limits, control-type/pattern mapping,
     smallest-containing-element selection and invalid target/action rejection before COM;
     real Background actions still need manual verification against real apps.
+- `secret.rs`: `WindowsSecretStore` implements `mda-platform::SecretStore` over Windows
+  Credential Manager (target `MultiDiveAI/DeepSeekApiKey`). `validate_api_key` trims and
+  bounds the key (8–512 chars, no whitespace/control); values are never logged or returned
+  to the frontend.
+- `hotkey.rs`: registers `Ctrl+Alt+Q` via `RegisterHotKey` on a dedicated message-loop
+  thread (`GetMessageW`); dropping the handle unregisters it. Registration failure (taken
+  shortcut or non-Windows) is returned to the caller and never crashes the app. The Tauri
+  app wires this callback, the tray icon (Show / Stop plan-perception / Quit) and
+  close-to-tray for the main window; `trigger_global_stop` cancels the active dry-run,
+  stops perception, clears the overlay and emits `app://global-stop` (never injects input).
 
 ## Session flow
 
@@ -182,7 +192,8 @@ Traits for:
    is never reused.
 3. Prompt + history + goal (+ JPEG) go to `POST /chat/completions` as an SSE stream
    through `DeepSeekAsyncClient` (`thinking` disabled, 60 s deadline, 2 MiB/1 MiB caps,
-   sanitized errors). The key comes from `DEEPSEEK_API_KEY` only. Cancellation is checked
+   sanitized errors). The key comes from `DEEPSEEK_API_KEY` (precedence) or, when absent,
+   from Windows Credential Manager via `resolve_deepseek_config`. Cancellation is checked
    before capture, during/after capture, and before sending; cancelling before send
    returns a cancelled `PlanOutcome` with no upload.
 4. The network task runs on the async runtime and sends chunks over an `mpsc` channel to
@@ -199,6 +210,11 @@ Traits for:
    when the session worker finishes) and `cancel_dry_run` stops the active plan.
 6. No input is injected into the desktop during planning and frames are never logged or
    persisted (there is no frame cache).
+7. **Replanning cycle:** `run_dry_run_plan(..., continueCycle=true)` requires the same goal
+   as the stored plan, a fresh opt-in screenshot and at least one already-executed step;
+   the history (up to 24 executed steps, summarized/truncated) is inserted before the
+   current request so the model continues without repeating actions. The previous plan is
+   still validated and replaced; every new step still requires explicit approval.
 
 ### Approved execution flow (Phase 2, partial)
 
@@ -246,6 +262,10 @@ Traits for:
 
 ## Security and privacy
 
+- Mutating OCM commands require human two-step confirmation in the main UI (single-use
+  10 s nonce bound to args; `run_ocm_command` only accepts calls from the `main` window;
+  confirmation is a UX/consent barrier, not an OS sandbox against malicious local code),
+  output is always redacted, `secrets reveal`/`--value` stay denied.
 - The model can never approve itself; confirmation comes from the user/UI.
 - Password fields and destructive shell text are blocked; `Preview` and `Guide` execute
   nothing; `Background` uses UIA patterns only with no input injection (rejecting
@@ -260,8 +280,11 @@ Traits for:
   not activate the window. UIA snapshots never read values or password names/ids. Blocked
   never runs; the app itself and the shell are never targets.
 - Keys only in env or OS store; CLI output redacted; audit logs contain no secrets.
-  Today the dry-run plan reads `DEEPSEEK_API_KEY` only; the Credential Manager/DPAPI UI
-  remains a future step.
+  The Model & Provider card saves/removes the DeepSeek key in Windows Credential Manager
+  (`save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`), never returns
+  the value to the UI and keeps `DEEPSEEK_API_KEY` with precedence when set.
+- Global controls: `Ctrl+Alt+Q` and the tray only cancel the plan, stop perception and
+  clear the overlay; neither injects desktop input.
 - Screen/audio not recorded by default; optional transcript/summary retention for local
   diagnostics only. The dry-run plan uses an opt-in screenshot (off by default, fresh
   capture with the window hidden), has no frame cache, and sanitizes/truncates provider
@@ -297,8 +320,12 @@ Traits for:
   `cargo run -p mda-win --example uia_probe` example only reads a real snapshot; live UIA
   actions still need manual verification against real apps.
 - Tauri: approval/execution tests (two-step nonce, target, phases, changed plan),
-  Preview/Guide/Background/Drive modes, Guide monitor/annotation mapping, and
-  `set_preview_mode`.
+  Preview/Guide/Background/Drive modes, Guide monitor/annotation mapping, cycle history
+  (`continueCycle` requires same goal, fresh frame and an executed step; capped at 24),
+  OCM approval, and `set_preview_mode`.
+- `mda-win::secret`/`hotkey`: key validation (length/characters), DeepSeek-only target,
+  global hotkey label; tests never write real credentials or register real OS hotkeys.
+  `mda-provider` tests the stored-key fallback vs `DEEPSEEK_API_KEY`.
 - Integration: fake provider + fake desktop; Windows window fixture for capture/UIA/SendInput.
 - Windows CI: type-check + platform tests on a real desktop when enabled.
 - Frontend: `tsc --noEmit` + Vite build; manual visual smoke.

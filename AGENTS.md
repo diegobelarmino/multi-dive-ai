@@ -26,11 +26,15 @@ code comments, commit messages, and technical docs are in English unless noted.
   The async `stream_chat` takes `user_cancel` and `session_stop` (`AtomicBool`) and must
   keep polling both at least every 25 ms while waiting for headers, chunks or an error
   body, dropping the in-flight response promptly. `StreamAction::{Continue,Stop}` and
-  `StreamChunk` callbacks are shared. `DEEPSEEK_API_KEY` is env-only for now (Credential
-  Manager UI is a future step). Enforce HTTPS for remote hosts and plain HTTP only for
-  loopback (`127.0.0.1`/`localhost`/`[::1]`); keep redirects disabled; keep response/SSE
-  bounds (2 MiB / 1 MiB) and the wall-clock deadline (60 s in Tauri); sanitize and
-  truncate errors so keys, `Bearer` tokens and `sk-...` never leak.
+  `StreamChunk` callbacks are shared. `DEEPSEEK_API_KEY` (env) wins; when absent, the Tauri
+  app falls back to `WindowsSecretStore` (Windows Credential Manager target
+  `MultiDiveAI/DeepSeekApiKey`, `mda-win/src/secret.rs`) via
+  `from_env_with_stored_key`. `save_deepseek_api_key`/`clear_deepseek_api_key`/
+  `get_secret_status` never return or log the key value; keys are trimmed, bounded
+  (8–512 chars) and rejected for empty/whitespace/control input. Enforce HTTPS for remote
+  hosts and plain HTTP only for loopback (`127.0.0.1`/`localhost`/`[::1]`); keep redirects
+  disabled; keep response/SSE bounds (2 MiB / 1 MiB) and the wall-clock deadline (60 s in
+  Tauri); sanitize and truncate errors so keys, `Bearer` tokens and `sk-...` never leak.
 - **Dry-run planner (`mda-session` + Tauri):** `run_dry_run`/`run_dry_run_messages` stream
   into `ActionStreamParser` and classify each action with `SafetyGate` only — dry-run must
   never inject input or execute actions. In Tauri, the async network task feeds chunks over
@@ -45,8 +49,12 @@ code comments, commit messages, and technical docs are in English unless noted.
   RAII reveal guard (always restores show+focus). There is no frame cache — perception keeps
   only the latest event for the UI (cleared on stop) — and frames stay in memory (never
   logged, cached or persisted). Keep the 24-step / 48k stream-char / 4000 goal-char bounds
-  and `cancel_dry_run` working. Tests use local TCP mock servers / fake transports, not the
-  real API.
+  and `cancel_dry_run` working. Replanning cycles (`run_dry_run_plan` with
+  `continue_cycle=true`) require the same trimmed goal as the stored plan, an opt-in fresh
+  screenshot and at least one executed step; only executed steps are summarized (bounded to
+  24, truncated) in the history messages, and the previous plan is still cleared/validated
+  as before. Cycles never bypass per-step approval or execute anything. Tests use local TCP
+  mock servers / fake transports, not the real API.
 - **Approved execution (`mda-win/src/input.rs`, `uia.rs` + Tauri):** `run_dry_run_plan`
   itself never injects input; execution is the separate `execute_plan_step` command and
   only works in executable modes (`ExecutionMode::{Preview,Guide,Background,Drive}`;
@@ -76,11 +84,19 @@ code comments, commit messages, and technical docs are in English unless noted.
   new plan or `hide_overlay`; the overlay window must stay click-through
   (`set_ignore_cursor_events`), non-activating, and carry no frames/persistence. A new
   plan invalidates the old plan and clears UIA/overlay caches; mode changes must be refused
-  during execution and preserve custom sensitive terms. Tests must remain pure (point
+  during execution and preserve custom sensitive terms. **Global controls:** `Ctrl+Alt+Q`
+  is registered through `RegisterHotKey` in `mda-win/src/hotkey.rs`; the tray menu
+  (Mostrar / Parar plano-percepção / Sair) and the hotkey call `trigger_global_stop`, which
+  cancels the active dry-run, stops continuous perception, clears the overlay and emits
+  `app://global-stop` (it never injects input); closing the main window hides it to the
+  tray instead of quitting. Hotkey registration failure is non-fatal and surfaced as
+  `global_hotkey` in `AppInfo`. Tests must remain pure (point
   mapping, key/hotkey parsing, snapshot limits/mapping, guide monitor selection/annotation
-  mapping, invalid target/action rejection before injection/COM, foreground observation
-  never own process); do not add automated tests that inject real SendInput or drive real
-  UIA actions; actual Windows injection is validated manually only.
+  mapping, secret-key validation, cycle-history bounds/gating, invalid target/action
+  rejection before injection/COM, foreground observation never own process); do not add
+  automated tests that inject real SendInput, register real global hotkeys, write real OS
+  credentials or drive real UIA actions; actual Windows injection is validated manually
+  only.
 
 ## Layout
 
@@ -108,7 +124,9 @@ code comments, commit messages, and technical docs are in English unless noted.
   `execute_action` (target activation, foreground/point guards, double-Esc + takeover
   abort; pure validation/mapping tests only); `uia.rs` provides bounded UI Automation
   snapshots (`snapshot_target`, `examples/uia_probe.rs`) and the Background-mode executor
-  `execute_action_background` (control patterns only, no input injection)
+  `execute_action_background` (control patterns only, no input injection); `secret.rs`
+  implements `WindowsSecretStore` over Windows Credential Manager; `hotkey.rs` registers
+  the global stop hotkey via `RegisterHotKey` with a dedicated message-loop thread
 - `docs/` — architecture, clean-room record and roadmap (PT + EN where applicable)
 
 ## opencode-master usage

@@ -6,8 +6,10 @@
 //! backends returning `Unsupported`, keeping the workspace portable.
 
 pub mod capture;
+pub mod hotkey;
 pub mod input;
 pub mod pipeline;
+pub mod secret;
 pub mod uia;
 
 #[cfg(windows)]
@@ -17,7 +19,9 @@ pub use capture::{
     run_capture_stream, CaptureBackend, CaptureError, CapturedFrame, StreamControl, StreamOptions,
     StreamStats, StreamSummary, StreamUpdate, WindowsCapture,
 };
+pub use hotkey::{register_global_stop_hotkey, GlobalStopHotkey, STOP_HOTKEY_LABEL};
 pub use input::{
     execute_action, external_foreground_target, map_point_to_screen, ExecutionReport,
     ExternalTarget, InputError,
 };
+pub use secret::{validate_api_key, WindowsSecretStore};

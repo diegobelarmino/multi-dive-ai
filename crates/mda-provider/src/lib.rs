@@ -89,6 +89,23 @@ impl DeepSeekConfig {
         }
     }
 
+    /// Like [`Self::from_env`], but falls back to a key loaded from the OS
+    /// credential store when `DEEPSEEK_API_KEY` is unset or blank. The
+    /// environment variable always wins.
+    pub fn from_env_with_stored_key(stored_key: Option<String>) -> Self {
+        let mut config = Self::from_env();
+        if config
+            .api_key
+            .as_deref()
+            .is_none_or(|key| key.trim().is_empty())
+        {
+            config.api_key = stored_key
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty());
+        }
+        config
+    }
+
     pub fn validate(&self) -> Result<(), ProviderError> {
         let base = self.base_url.trim();
         if !is_allowed_base_url(base) {
@@ -364,6 +381,30 @@ fn base64_encode(input: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stored_key_is_used_only_when_env_key_is_missing() {
+        let with_fallback =
+            DeepSeekConfig::from_env_with_stored_key(Some("  sk-stored-123456  ".to_string()));
+        if std::env::var("DEEPSEEK_API_KEY")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            assert_eq!(
+                with_fallback.api_key,
+                std::env::var("DEEPSEEK_API_KEY").ok()
+            );
+        } else {
+            assert_eq!(with_fallback.api_key.as_deref(), Some("sk-stored-123456"));
+        }
+        let none = DeepSeekConfig::from_env_with_stored_key(Some("   ".to_string()));
+        if std::env::var("DEEPSEEK_API_KEY")
+            .ok()
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            assert_eq!(none.api_key, None);
+        }
+    }
 
     #[test]
     fn debug_redacts_api_key() {
