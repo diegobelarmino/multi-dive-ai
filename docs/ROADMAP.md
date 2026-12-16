@@ -14,8 +14,10 @@ overlay without executing anything, and approved steps of the last plan can be e
 in **Background** (UI Automation patterns, no mouse/keyboard injection) or **Drive**
 (SendInput on the foreground target) with per-step approval and backend-enforced
 confirmation. First-run onboarding, observe-only low-level hooks, the local MCP server
-(`mda-mcp`) and OCM automation/preset helpers are implemented; automated tests remain pure
-and real desktop/UIA/SendInput/hook behavior requires manual validation.
+(`mda-mcp`) and OCM automation/preset helpers are implemented. The main window visual
+redesign (collapsible sidebar) and the floating minimized HUD are implemented; automated
+tests remain pure and real desktop/UIA/SendInput/hook behavior and real HUD visibility/
+click-through/transparency/Drive interaction require manual validation.
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -38,7 +40,7 @@ and real desktop/UIA/SendInput/hook behavior requires manual validation.
 - [x] Dry-run loop with DeepSeek `deepseek-flash` streaming over SSE (real HTTP/SSE transport)
 - [x] `mda-provider` streaming clients: blocking `DeepSeekClient` (`ureq` 2 + rustls) and cancellable async `DeepSeekAsyncClient` (`reqwest` 0.12 rustls + tokio, abort flags polled at least every 25 ms, stalled-mock cancel tests <450 ms); shared HTTPS remote / loopback-only HTTP policy, no redirects, wall-clock deadline (60 s in Tauri), 2 MiB response and 1 MiB SSE buffer caps, sanitized/truncated errors, local TCP mock tests
 - [x] `mda-session`: strict planner prompt + `build_dry_run_messages`, `PlannerTransport` (with `flush_trailing` so interrupted streams never synthesize trailing actions), `run_dry_run`/`run_dry_run_messages` (incremental `ActionStreamParser` + `SafetyGate` classification, 24 steps / 48k stream chars / 4000 goal chars bounds, never injects input)
-- [x] Tauri plan commands (`run_dry_run_plan`/`cancel_dry_run`, single-flight registration kept alive by the session worker, session worker ↔ async network task over `mpsc`, `plan://step` events correlated by `planId`/`clientToken`, early cancel without upload, `PlanOutcome`) and UI "Plano DeepSeek" card with token-filtered/deduplicated streaming steps, safety verdicts, cancel and opt-in screenshot (off by default: fresh capture with the app window hidden, no frame cache, memory-only)
+- [x] Tauri plan commands (`run_dry_run_plan`/`cancel_dry_run`, single-flight registration kept alive by the session worker, session worker ↔ async network task over `mpsc`, `plan://step` events correlated by `planId`/`clientToken`, early cancel without upload, `PlanOutcome`) and UI "Plano DeepSeek" card with token-filtered/deduplicated streaming steps, safety verdicts, cancel and opt-in screenshot (off by default: fresh capture with the main window and floating HUD hidden, no frame cache, memory-only)
 - [x] Plan approval + approved execution path: completed plan stored in memory, per-step "Executar" button, Preview/Guide/Background/Drive modes, backend-enforced two-step confirmation, target-bound execution (see Phase 2)
 - [x] Human-in-the-loop replanning cycle: **Continuar ciclo** sends the same goal + fresh opt-in frame + up to 24 executed steps to DeepSeek for the next plan without repeating actions; persisted **Replanejar ao executar (contínuo)** toggle generates the next plan automatically after each explicitly approved execution; every step still requires approval (autonomous no-click loop remains intentionally unimplemented)
 - [x] Multi-monitor plan contract: target-monitor selection (center → overlap → primary), target-monitor screenshot, stored `PlanMonitor` geometry validated by Guide/preview/execution (new plan required if monitor moves/resizes)
@@ -56,6 +58,9 @@ and real desktop/UIA/SendInput/hook behavior requires manual validation.
 - [x] Target preview before execution (`preview_plan_step` shows the approved step on the click-through overlay from any mode, bound to planId/clientToken/target, without executing)
 - [x] App exclusion by process name + private-window mode (blocks plan/capture/perception/UIA/overlay/execution, stops perception, clears target/caches/plan; excluded apps never become targets)
 - [x] Guided first-run onboarding checklist + runtime status (execution mode, DeepSeek key presence/source, global hotkey, hooks status, privacy/exclusions link; completion persisted as `onboardingCompleted` in settings, session-only dismiss; Windows needs no OS capture/accessibility prompt in this build)
+- [x] Main window UI redesign: dark premium palette, 220px sidebar with active nav, responsive two-column content grid (1280×720–1920×1080/DPI), standardized cards/controls, restyled onboarding and updated overlay palette; all 110 original IDs/handlers/IPC preserved plus `prompt-count` (0/2000) and `plan-empty-cta`; compact roadmap feature detail hidden but kept in the DOM
+- [x] Collapsible sidebar (`#sidebar-collapse-btn`, 68px icon-only `.shell.sidebar-collapsed`, `aria-expanded`/`aria-label`, UI-only `localStorage["multidive.sidebarCollapsed"]`, hidden ≤900px)
+- [x] Floating minimized HUD: new `hud` Tauri window (`hud.html`/`src/hud.ts`/`src/hud.css`, Vite multi-entry; 480×88 transparent, non-focusable, always-on-top, skipTaskbar, hidden on idle, top-right of primary monitor with 24px margin), derived `HudState`/`hud://state` with no second engine or polling, label-checked `get_hud_state`/`hud_stop`/`hud_show_main`, redacted/truncated text without nonces/clientTokens/secrets, executable-only progress, disabled Pause, click-through during `executing`, hidden in private mode and during opt-in plan capture (`WindowRevealGuard` + leaf `hud_window_sync` mutex), `hud` in `default` capability with `core:default` only; pure HUD tests added; real HUD visibility/click-through/transparency/Drive interaction still requires manual Windows validation (non-focusable = mouse-only controls; terminal states stay until next plan/stop/private mode)
 
 ## Phase 3 — Voice & realtime
 - [ ] WASAPI capture + VAD + partial transcripts
@@ -71,7 +76,7 @@ and real desktop/UIA/SendInput/hook behavior requires manual validation.
 - [x] OCM preset to connect to MultiDive MCP (main-window-only `get_ocm_mcp_preset` returns config JSON for server `multidive` with `Authorization: Bearer <token>` plus structurally redacted version; UI shows the full token only after an explicit click with a warning; strict loopback URL/token validation)
 
 ## Phase 5 — Packaging & hardening
-- [x] Tauri Windows bundle NSIS/MSI + generated app icons
+- [x] Tauri Windows bundle NSIS/MSI + generated app icons (release build on 2026-12-16: `multidive.exe` + NSIS 3.59 MiB / MSI 5.24 MiB; release smoke opened main window with HUD/overlay hidden at idle)
 - [ ] Authenticode signing + signed updater
 - [x] `cargo deny`/`cargo audit` verified locally on 2026-12-16 (cargo-deny 0.22.3: advisories, bans, licenses and sources ok; cargo-audit 0.23.0: 0 vulnerabilities across 426 crate dependencies) and wired into `.github/workflows/ci.yml`
 - [ ] Threat model and secret-handling review (`deny.toml` and `docs/THREAT-MODEL.md` added; final review/approval pending)

@@ -37,6 +37,21 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "shadow": false
+      },
+      {
+        "label": "hud",
+        "title": "MultiDive HUD",
+        "url": "hud.html",
+        "width": 480,
+        "height": 88,
+        "resizable": false,
+        "visible": false,
+        "focus": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false
       }
     ],
     "security": {

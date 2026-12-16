@@ -17,6 +17,7 @@ export default defineConfig({
       input: {
         main: resolve(root, "index.html"),
         overlay: resolve(root, "overlay.html"),
+        hud: resolve(root, "hud.html"),
       },
     },
   },

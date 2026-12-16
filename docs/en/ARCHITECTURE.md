@@ -29,7 +29,7 @@ architectural, safety, and UX ideas.
 ```text
 ┌──────────────────────────────────────────────────────────────┐
 │  src/ (Vite + TypeScript)                                    │
-│  Main window + transparent overlay + settings                │
+│  Main window + floating HUD + transparent overlay            │
 ├──────────────────────────────────────────────────────────────┤
 │  src-tauri/ (Tauri 2 + WebView2)                             │
 │  IPC commands, tray, hotkeys, windows, session state         │
@@ -275,8 +275,9 @@ Traits for:
 
 1. The user types a goal and clicks **Plano DeepSeek** — nothing is sent automatically.
 2. Screenshot is **opt-in** (switch off by default). When enabled, the app hides its own
-   main window during a fresh capture (an RAII guard restores show+focus on success,
-   error, cancel or drop) and uses that JPEG in memory only. There is no frame cache:
+   main window and the floating HUD during a fresh capture (an RAII guard restores
+   show+focus and resyncs the HUD without focusing it on success, error, cancel or drop)
+   and uses that JPEG in memory only. There is no frame cache:
    perception keeps only the latest event for the UI (cleared on stop), and an old frame
    is never reused.
 3. Prompt + history + goal (+ JPEG) go to `POST /chat/completions` as an SSE stream
@@ -357,6 +358,68 @@ Traits for:
    capturing the screen; nothing is injected or executed. `hide_overlay`, mode change (which
    also clears pending confirmations), new plan, target change/closure or stop clear the
    overlay.
+
+### UI, collapsible sidebar and floating HUD
+
+1. **Redesigned main window:** dark premium palette (background `#080E1B`, sidebar
+   `#0B1424`, surface `#111C30`, border `#243651`, primary `#0878F9`, cyan `#34D9E8`,
+   success `#16C784`, warning `#F5B942`, danger `#F05D67`, text `#F1F5FC`, muted
+   `#91A1B8`), 220px sidebar with active navigation, two-column content grid responsive
+   from 1280×720 to 1920×1080/DPI, standardized cards/controls, restyled onboarding modal
+   and aligned overlay palette. All 110 original IDs/handlers and IPC commands are
+   preserved; `prompt-count` (0/2000 counter) and `plan-empty-cta` ("Gerar plano agora",
+   wired to the same plan flow with toasts for private mode/running/empty goal) are
+   additive. Feature detail `<p>` stays in the DOM but is hidden by CSS in the compact
+   roadmap strip. `#sidebar-collapse-btn` toggles `.shell.sidebar-collapsed` (68px
+   icon-only sidebar; labels, build-meta and preview pill content hidden), updates
+   `aria-expanded`/`aria-label`, and persists only in
+   `localStorage["multidive.sidebarCollapsed"]` (UI preference, not security state); the
+   button is hidden at ≤900px where the sidebar becomes horizontal.
+2. **`hud` window:** `hud.html` + `src/hud.ts` + `src/hud.css` (Vite multi-entry,
+   producing `dist/hud.html`), configured in `src-tauri/tauri.conf.json` as 480×88,
+   transparent, `decorations=false`, always-on-top, `skipTaskbar`, `visible=false` and
+   `focus=false`. It is hidden while idle and non-focusable (`set_focusable(false)`, never
+   `set_focus`); the backend positions it top-right of the primary monitor with a 24px
+   margin (`hud_top_right_position`/`sync_hud_window`). The `default` capability includes
+   `hud` with `core:default` only; CSP is unchanged.
+3. **Derived state, no second engine:** `current_hud_state`/`derive_hud_state` compute the
+   camelCase `HudState` (`status`, `title`, `detail`, `goal`, `planId`, `totalSteps`,
+   `completedSteps`, `currentStep`, `progressPercent`, `pauseSupported`, `mode`,
+   `privateMode`, `updatedAtMs`) from `AppState`/`last_plan`/phase and transient
+   overrides; there is no polling and no new capture. `emit_hud_state` emits
+   `hud://state` via `emit_to("hud", ...)` (global `emit` fallback) on real transitions
+   (`planning`, `executing`, `awaiting_approval`, `completed`, `error`, `stopped`,
+   `idle`, private mode, mode changes, global stop, cancel). `get_hud_state` is read-only;
+   `hud_stop` and `hud_show_main` accept only `hud`/`main` webviews
+   (`ensure_hud_or_main_webview`): the former reuses `trigger_global_stop` (which already
+   emits the updated state), the latter shows/focuses the main window
+   (`show_main_window`).
+4. **HUD security/UX rules:** the HUD never confirms sensitive/destructive actions (every
+   step still requires explicit UI approval) and carries no nonces, `clientToken` or
+   secrets; text passes through `redact_sensitive` and is truncated (≤140 detail / ≤120
+   goal). Progress uses executable steps only (`completed_executable`/`total_executable`,
+   excluding `Blocked`/`Done`/`Ask`: `Some(100)` when all are done, `None` when there are
+   none) while `totalSteps`/`completedSteps` stay real plan counts. `pauseSupported` is
+   always `false` (Pause is disabled, no pause backend); Stop uses global stop and Expand
+   shows main. During `executing` the HUD is click-through
+   (`set_ignore_cursor_events(true)`) so Drive clicks pass to the target, becoming
+   interactive again in `planning`/`awaiting_approval`/`completed`/`error`/`stopped`;
+   stop alternatives remain `Ctrl+Alt+Q`, tray and main window. In private mode the HUD is
+   hidden (state becomes `idle` with `privateMode=true`, no goal or plan) and overrides
+   are discarded; changing mode clears the pending-confirmation override; global stop
+   while idle does not pop the HUD. The `hud.ts` frontend uses `textContent` only,
+   discards out-of-order states by `updatedAtMs`, and shows the demo preview only outside
+   Tauri.
+5. **Opt-in capture without HUD:** `WindowRevealGuard::hide` hides `main` and `hud`, sets
+   `hud_capture_suppressed`, and serializes suppression/visibility with the leaf
+   `hud_window_sync` mutex (never holding locks across emits or window getters that block
+   on the main thread); `reveal`/`Drop` restore the main window and resync the HUD without
+   focusing it, so the HUD never appears in frames sent to DeepSeek. Known LOW
+   limitations: the non-focusable HUD leaves its buttons mouse-only (keyboard users use
+   the main window/tray/hotkey); terminal HUD states stay visible until the next
+   plan/stop/private mode; not all legacy custom commands are webview-label-gated
+   (pre-existing); real visibility, click-through, transparency and Drive interaction
+   require manual Windows desktop validation.
 
 ### Onboarding, OCM automation and MCP (Phase 2/4)
 
@@ -461,6 +524,13 @@ Traits for:
 - Preview: `preview_plan_step` uses the same click-through overlay and plan/token/target
   binding as Guide, from any mode; it never executes or injects input and respects private
   mode/blocked/executed steps.
+- Floating HUD and sidebar: the HUD only projects sanitized state (no nonces, `clientToken`
+  or secrets), confirms nothing, is hidden in private mode and during opt-in plan
+  screenshots, is non-focusable and becomes click-through during `executing`;
+  `hud_stop`/`hud_show_main` enforce the `hud`/`main` webview label, the `default`
+  capability includes `hud` with `core:default` only, and CSP is unchanged. The collapsed
+  sidebar preference lives only in `localStorage["multidive.sidebarCollapsed"]` (UI) and
+  never grants permissions or execution.
 - Screen/audio not recorded by default; optional transcript/summary retention for local
   diagnostics only. The dry-run plan uses an opt-in screenshot (off by default, fresh
   capture with the window hidden), has no frame cache, and sanitizes/truncates provider
@@ -504,7 +574,11 @@ Traits for:
   process) and MCP server (idempotent start, token-free status, `act` never self-confirms
   and refuses `PlanOrigin::Mcp` plans, dry-run `run_goal`, pending match by
   plan/sequence/nonce, redacted `Debug` for nonce-bearing outcomes, fail-closed client
-  token, redacted preset).
+  token, redacted preset) and HUD (pure derivation of
+  idle/planning/executing/awaiting/completed/error/stopped states, privacy, override
+  clearing on mode/private mode, idle global stop, executable-only progress,
+  redaction/text bounds, camelCase serialization, 24px positioning and
+  visibility/click-through predicates).
 - `mda-win::secret`/`hotkey`/`hooks`: key validation (length/characters), DeepSeek-only
   target, global hotkey label, pure `DoubleEscapeTracker`/takeover flag and stale-owner/
   thread-liveness semantics; tests never write
@@ -522,14 +596,18 @@ Traits for:
   loopback MCP URL, header-safe token and JSON preset with structural redaction/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` with synthetic BGRA frames covers the change
   gate, JPEG, frame ring and latency (no real screen capture).
-- Verification run in this cycle: `cargo test --workspace` (243 passed, 0 failed, 1 ignored
+- Verification run in this cycle: `cargo test --workspace` (258 passed, 0 failed, 1 ignored
   — pre-existing `tests::capture_command_works_on_a_real_desktop` real-desktop capture test
   requiring an interactive Windows desktop),
   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
-  `npm run build` (tsc + Vite) passed. `cargo deny check` (cargo-deny 0.22.3) and
-  `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilities across 426 dependencies) were
-  verified locally (all checks ok) and are wired into CI; installer signing and
-  manual real-desktop validation (WGC/GDI/UIA/SendInput/hooks) have not been run.
+  `npm run build` (tsc + Vite, emitting `dist/hud.html`) passed; `npm run tauri build`
+  produced release `multidive.exe` + NSIS (3.59 MiB) and MSI (5.24 MiB), and a release
+  executable smoke opened the main window with HUD and overlay hidden at idle. `cargo deny
+  check` (cargo-deny 0.22.3) and `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilities
+  across 426 dependencies) were verified earlier (all checks ok) and remain unchanged (no
+  `Cargo.lock`/dependency changes); they stay wired into CI. Installer signing and manual
+  real-desktop validation (WGC/GDI/UIA/SendInput/hooks and the real floating HUD:
+  visibility/click-through/transparency/Drive interaction) have not been run.
 - Privacy: process-exclusion normalization/dedup (no path, limits), matching with/without
   `.exe` and rejection of excluded targets; `ExternalTarget` exposes `process_name` (pure
   test).
@@ -556,5 +634,10 @@ Traits for:
   new plan. Real UIA actions are not covered by automated tests.
 - Porting macOS/Linux is not just recompiling: capture, permissions, accessibility and input
   injection need native per-OS backends (see `docs/ROADMAP.md`).
+- Floating HUD: the window is non-focusable, so its buttons are mouse-only (keyboard users
+  use the main window, tray or `Ctrl+Alt+Q`); terminal states stay visible until the next
+  plan/stop/private mode; not all legacy custom commands are webview-label-gated
+  (pre-existing). Real visibility, transparency, click-through and Drive interaction on the
+  primary monitor require manual Windows desktop validation.
 
 Portuguese version: [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md).

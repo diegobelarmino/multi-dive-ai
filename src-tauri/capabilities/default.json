@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capability for the MultiDive main and overlay windows",
-  "windows": ["main", "overlay"],
+  "description": "Default capability for the MultiDive main, overlay and HUD windows",
+  "windows": ["main", "overlay", "hud"],
   "permissions": ["core:default"]
 }

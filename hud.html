@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>MultiDive AI · HUD</title>
+    <link rel="stylesheet" href="/src/hud.css" />
+  </head>
+  <body>
+    <div class="hud-root" id="hud-root">
+      <div
+        class="hud-pill"
+        id="hud-pill"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-status="idle"
+        data-preview="false"
+        title="Abrir janela principal do MultiDive AI"
+      >
+        <svg id="hud-logo" class="hud-logo" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="hudLogoGrad" x1="6" y1="34" x2="34" y2="6" gradientUnits="userSpaceOnUse">
+              <stop stop-color="#2E9BFF" />
+              <stop offset="1" stop-color="#34D9E8" />
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="38" height="38" rx="12" fill="#0D1D38" stroke="url(#hudLogoGrad)" stroke-opacity="0.45" stroke-width="1.5" />
+          <path d="M11.5 28.5V14.2L20 23.3l8.5-9.1v14.3" stroke="url(#hudLogoGrad)" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+
+        <div class="hud-info">
+          <div class="hud-headline">
+            <span class="hud-dot" id="hud-state-dot" aria-hidden="true"></span>
+            <strong class="hud-title" id="hud-title">Aguardando</strong>
+          </div>
+          <span class="hud-detail" id="hud-detail"></span>
+          <div
+            class="hud-progress"
+            id="hud-progress"
+            role="progressbar"
+            aria-label="Progresso do plano"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            hidden
+          >
+            <div class="hud-progress-fill" id="hud-progress-fill"></div>
+          </div>
+        </div>
+
+        <div class="hud-actions">
+          <button
+            class="hud-btn hud-btn-pause"
+            id="hud-pause-btn"
+            type="button"
+            aria-label="Pausar execução"
+            aria-disabled="true"
+            title="Pausar não é suportado neste modo — use Parar para interromper"
+            disabled
+          >
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="7" y="5.5" width="3.6" height="13" rx="1.2" fill="currentColor" />
+              <rect x="13.4" y="5.5" width="3.6" height="13" rx="1.2" fill="currentColor" />
+            </svg>
+          </button>
+          <button
+            class="hud-btn hud-btn-stop"
+            id="hud-stop-btn"
+            type="button"
+            aria-label="Parar tudo (parada global)"
+            title="Parar tudo (Ctrl+Alt+Q)"
+          >
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" />
+            </svg>
+          </button>
+          <button
+            class="hud-btn hud-btn-expand"
+            id="hud-expand-btn"
+            type="button"
+            aria-label="Abrir janela principal do MultiDive AI"
+            title="Abrir janela principal"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 15 6-6 6 6" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/hud.ts"></script>
+  </body>
+</html>

@@ -439,11 +439,19 @@ fn get_privacy_status(state: State<AppState>) -> PrivacyStatus {
     privacy_status_of(&state)
 }
 
-#[tauri::command]
-fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> PrivacyStatus {
+/// Apply the private-mode flag and drop any stored HUD override on both
+/// transitions so a terminal or transition override can never resurface after
+/// private mode is disabled.
+fn apply_private_mode_flag(state: &AppState, enabled: bool) {
     if let Ok(mut mode) = state.privacy.private_mode.lock() {
         *mode = enabled;
     }
+    clear_hud_override(&state.execution);
+}
+
+#[tauri::command]
+fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> PrivacyStatus {
+    apply_private_mode_flag(&state, enabled);
     if enabled {
         if let Ok(active) = state.dry_run.active.lock() {
             if let Some(active) = active.as_ref() {
@@ -466,7 +474,9 @@ fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> Pr
         };
         clear_pending_profile(&state.ocm);
     }
-    privacy_status_of(&state)
+    let status = privacy_status_of(&state);
+    emit_hud_state(&app, &state);
+    status
 }
 
 #[tauri::command]
@@ -494,8 +504,10 @@ fn set_excluded_apps(
         .and_then(|guard| guard.clone())
         .is_some_and(|target| target_is_excluded(&target, &excluded));
     if current_excluded {
+        clear_hud_override(&state.execution);
         clear_target_and_caches(&state);
         clear_overlay_state(&state, &app);
+        emit_hud_state(&app, &state);
     }
     Ok(privacy_status_of(&state))
 }
@@ -512,6 +524,8 @@ struct GlobalStopPayload {
 /// overlay. Called from the global stop hotkey and the tray menu.
 fn trigger_global_stop(app: &AppHandle, reason: &str) {
     let state = app.state::<AppState>();
+    let hud_status_before = current_hud_state(&state).status;
+    let phase_before = state.execution.phase.load(Ordering::Acquire);
     let cancelled_plan = state
         .dry_run
         .active
@@ -551,6 +565,20 @@ fn trigger_global_stop(app: &AppHandle, reason: &str) {
             stopped_perception: had_capture,
         },
     );
+    clear_hud_override(&state.execution);
+    if hud_global_stop_is_terminal(
+        cancelled_plan,
+        had_capture,
+        phase_before,
+        &hud_status_before,
+    ) {
+        let stopped_detail = format!("Parada global acionada ({reason})");
+        set_hud_override_for(
+            &state,
+            hud_terminal_override("stopped", "Parado", &stopped_detail, None, None),
+        );
+    }
+    emit_hud_state(app, &state);
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -559,6 +587,680 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
+}
+
+const HUD_MAX_DETAIL_CHARS: usize = 140;
+const HUD_MAX_GOAL_CHARS: usize = 120;
+const HUD_MARGIN_PX: i32 = 24;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HudState {
+    status: String,
+    title: String,
+    detail: String,
+    goal: Option<String>,
+    plan_id: Option<u64>,
+    total_steps: u32,
+    completed_steps: u32,
+    current_step: Option<u64>,
+    progress_percent: Option<u32>,
+    pause_supported: bool,
+    mode: String,
+    private_mode: bool,
+    updated_at_ms: u64,
+}
+
+/// Transient transition overlay for the HUD. Terminal overrides stay
+/// authoritative until a new plan starts, private mode activates or another
+/// transition replaces them; non-terminal overrides only apply while the
+/// matching execution phase is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HudOverride {
+    status: &'static str,
+    title: &'static str,
+    detail: String,
+    goal: Option<String>,
+    current_step: Option<u64>,
+    terminal: bool,
+    /// True for the terminal "Passo N aguarda confirmação" override, which must
+    /// be dropped when pending confirmations are cleared (mode change, stop).
+    confirmation: bool,
+}
+
+/// Owned snapshot of the stored plan used by the pure HUD state derivation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HudPlanSnapshot {
+    plan_id: u64,
+    goal: String,
+    total_steps: u32,
+    completed_steps: u32,
+    total_executable: u32,
+    completed_executable: u32,
+    executable_remaining: u32,
+}
+
+fn truncate_hud_text(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    truncate_chars(input, max_chars - 1)
+}
+
+fn hud_safe_text(input: &str, max_chars: usize) -> String {
+    truncate_hud_text(&redact_sensitive(input), max_chars)
+}
+
+fn hud_step_is_executable_work(step: &StoredStep) -> bool {
+    step.risk != RiskLevel::Blocked
+        && !matches!(step.action.kind, ActionKind::Done | ActionKind::Ask)
+}
+
+fn hud_step_is_executable(step: &StoredStep) -> bool {
+    !step.executed && hud_step_is_executable_work(step)
+}
+
+fn hud_plan_snapshot(plan: &StoredPlan) -> HudPlanSnapshot {
+    let total_steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);
+    let completed_steps =
+        u32::try_from(plan.steps.iter().filter(|step| step.executed).count()).unwrap_or(u32::MAX);
+    let total_executable = u32::try_from(
+        plan.steps
+            .iter()
+            .filter(|step| hud_step_is_executable_work(step))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let completed_executable = u32::try_from(
+        plan.steps
+            .iter()
+            .filter(|step| step.executed && hud_step_is_executable_work(step))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    HudPlanSnapshot {
+        plan_id: plan.plan_id,
+        goal: plan.goal.clone(),
+        total_steps,
+        completed_steps,
+        total_executable,
+        completed_executable,
+        executable_remaining: u32::try_from(
+            plan.steps
+                .iter()
+                .filter(|step| hud_step_is_executable(step))
+                .count(),
+        )
+        .unwrap_or(u32::MAX),
+    }
+}
+
+fn hud_progress_percent(completed: u32, total: u32) -> Option<u32> {
+    if total == 0 {
+        return None;
+    }
+    let completed = completed.min(total);
+    let percent = (u64::from(completed) * 100 + u64::from(total) / 2) / u64::from(total);
+    Some(percent.min(100) as u32)
+}
+
+/// Progress is based on executable work only so Blocked/Done/Ask steps never
+/// leave a completed plan stuck at a partial percentage.
+fn hud_plan_progress_percent(plan: Option<&HudPlanSnapshot>) -> Option<u32> {
+    plan.and_then(|snapshot| {
+        hud_progress_percent(snapshot.completed_executable, snapshot.total_executable)
+    })
+}
+
+fn hud_plan_fields(plan: Option<&HudPlanSnapshot>) -> (Option<u64>, u32, u32, Option<&str>) {
+    match plan {
+        Some(snapshot) => (
+            Some(snapshot.plan_id),
+            snapshot.total_steps,
+            snapshot.completed_steps,
+            Some(snapshot.goal.as_str()),
+        ),
+        None => (None, 0, 0, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hud_state(
+    status: &str,
+    title: &str,
+    detail: &str,
+    goal: Option<&str>,
+    plan_id: Option<u64>,
+    total_steps: u32,
+    completed_steps: u32,
+    progress_percent: Option<u32>,
+    current_step: Option<u64>,
+    mode: ExecutionMode,
+    private_mode: bool,
+) -> HudState {
+    let goal = goal.and_then(|raw| {
+        let safe = hud_safe_text(raw.trim(), HUD_MAX_GOAL_CHARS);
+        if safe.is_empty() {
+            None
+        } else {
+            Some(safe)
+        }
+    });
+    HudState {
+        status: status.to_string(),
+        title: title.to_string(),
+        detail: hud_safe_text(detail, HUD_MAX_DETAIL_CHARS),
+        goal,
+        plan_id,
+        total_steps,
+        completed_steps,
+        current_step,
+        progress_percent,
+        pause_supported: false,
+        mode: mode.as_str().to_string(),
+        private_mode,
+        updated_at_ms: now_ms(),
+    }
+}
+
+/// Pure derivation of the HUD state from real backend state snapshots.
+fn derive_hud_state(
+    private_mode: bool,
+    mode: ExecutionMode,
+    phase: u8,
+    plan: Option<&HudPlanSnapshot>,
+    override_state: Option<&HudOverride>,
+) -> HudState {
+    if private_mode {
+        return build_hud_state(
+            "idle",
+            "Ocioso",
+            "Modo privado ativo",
+            None,
+            None,
+            0,
+            0,
+            None,
+            None,
+            mode,
+            true,
+        );
+    }
+    let active_override = override_state.filter(|over| over.terminal || phase != PHASE_IDLE);
+    if let Some(over) = active_override {
+        let (plan_id, total_steps, completed_steps, goal_from_plan) = if over.status == "planning" {
+            (None, 0, 0, None)
+        } else {
+            hud_plan_fields(plan)
+        };
+        let progress_percent = if over.status == "planning" {
+            None
+        } else {
+            hud_plan_progress_percent(plan)
+        };
+        let goal = over.goal.as_deref().or(goal_from_plan);
+        return build_hud_state(
+            over.status,
+            over.title,
+            &over.detail,
+            goal,
+            plan_id,
+            total_steps,
+            completed_steps,
+            progress_percent,
+            over.current_step,
+            mode,
+            false,
+        );
+    }
+    match phase {
+        PHASE_PLANNING => build_hud_state(
+            "planning",
+            "Planejando",
+            "Gerando plano com deepseek-flash...",
+            None,
+            None,
+            0,
+            0,
+            None,
+            None,
+            mode,
+            false,
+        ),
+        PHASE_EXECUTING => {
+            let (plan_id, total_steps, completed_steps, goal_from_plan) = hud_plan_fields(plan);
+            build_hud_state(
+                "executing",
+                "Executando",
+                "Executando ação aprovada...",
+                goal_from_plan,
+                plan_id,
+                total_steps,
+                completed_steps,
+                hud_plan_progress_percent(plan),
+                None,
+                mode,
+                false,
+            )
+        }
+        _ => {
+            let Some(snapshot) = plan else {
+                return build_hud_state(
+                    "idle",
+                    "Ocioso",
+                    "Sem atividade no momento",
+                    None,
+                    None,
+                    0,
+                    0,
+                    None,
+                    None,
+                    mode,
+                    false,
+                );
+            };
+            if snapshot.executable_remaining == 0 {
+                let detail = if snapshot.completed_steps == 0 {
+                    "Nenhuma etapa executável no plano"
+                } else {
+                    "Todas as etapas executáveis foram concluídas"
+                };
+                build_hud_state(
+                    "completed",
+                    "Concluído",
+                    detail,
+                    Some(snapshot.goal.as_str()),
+                    Some(snapshot.plan_id),
+                    snapshot.total_steps,
+                    snapshot.completed_steps,
+                    hud_plan_progress_percent(plan),
+                    None,
+                    mode,
+                    false,
+                )
+            } else {
+                let detail = if snapshot.completed_steps == 0 {
+                    format!(
+                        "Plano pronto · {} etapa(s) para revisar",
+                        snapshot.total_steps
+                    )
+                } else {
+                    format!(
+                        "{} de {} etapas concluídas",
+                        snapshot.completed_steps, snapshot.total_steps
+                    )
+                };
+                build_hud_state(
+                    "awaiting_approval",
+                    "Aguardando aprovação",
+                    &detail,
+                    Some(snapshot.goal.as_str()),
+                    Some(snapshot.plan_id),
+                    snapshot.total_steps,
+                    snapshot.completed_steps,
+                    hud_plan_progress_percent(plan),
+                    None,
+                    mode,
+                    false,
+                )
+            }
+        }
+    }
+}
+
+fn set_hud_override(execution: &ExecutionState, value: HudOverride) {
+    *execution
+        .hud_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(value);
+}
+
+/// Store an override unless private mode is active. While private mode is on,
+/// any override is discarded so leaving private mode cannot surface stale HUD
+/// state.
+fn set_hud_override_for(state: &AppState, value: HudOverride) {
+    if is_private_mode(state) {
+        clear_hud_override(&state.execution);
+        return;
+    }
+    set_hud_override(&state.execution, value);
+}
+
+fn clear_hud_override(execution: &ExecutionState) {
+    *execution
+        .hud_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+fn hud_planning_override(goal: &str) -> HudOverride {
+    HudOverride {
+        status: "planning",
+        title: "Planejando",
+        detail: "Gerando plano com deepseek-flash...".to_string(),
+        goal: Some(hud_safe_text(goal.trim(), HUD_MAX_GOAL_CHARS)),
+        current_step: None,
+        terminal: false,
+        confirmation: false,
+    }
+}
+
+fn hud_confirmation_override(detail: &str) -> HudOverride {
+    HudOverride {
+        status: "awaiting_approval",
+        title: "Aguardando aprovação",
+        detail: hud_safe_text(detail, HUD_MAX_DETAIL_CHARS),
+        goal: None,
+        current_step: None,
+        terminal: true,
+        confirmation: true,
+    }
+}
+
+fn hud_terminal_override(
+    status: &'static str,
+    title: &'static str,
+    detail: &str,
+    goal: Option<String>,
+    current_step: Option<u64>,
+) -> HudOverride {
+    HudOverride {
+        status,
+        title,
+        detail: hud_safe_text(detail, HUD_MAX_DETAIL_CHARS),
+        goal: goal.and_then(|value| {
+            let safe = hud_safe_text(value.trim(), HUD_MAX_GOAL_CHARS);
+            if safe.is_empty() {
+                None
+            } else {
+                Some(safe)
+            }
+        }),
+        current_step,
+        terminal: true,
+        confirmation: false,
+    }
+}
+
+fn hud_executing_detail(sequence: u64, total: u32, action: &Action) -> String {
+    let kind = action.kind.as_str();
+    let base = if total > 0 {
+        format!("Executando passo {sequence} de {total}: {kind}")
+    } else {
+        format!("Executando passo {sequence}: {kind}")
+    };
+    let reason = action
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(|reason| hud_safe_text(reason, 60))
+        .filter(|reason| !reason.is_empty());
+    let detail = match reason {
+        Some(reason) => format!("{base} — {reason}"),
+        None => base,
+    };
+    hud_safe_text(&detail, HUD_MAX_DETAIL_CHARS)
+}
+
+fn hud_executing_override(sequence: u64, total: u32, action: &Action) -> HudOverride {
+    HudOverride {
+        status: "executing",
+        title: "Executando",
+        detail: hud_executing_detail(sequence, total, action),
+        goal: None,
+        current_step: Some(sequence),
+        terminal: false,
+        confirmation: false,
+    }
+}
+
+/// Whether a global stop should leave a terminal "Parado" HUD state. Stopping
+/// while idle (no active plan/perception/execution and no active HUD status)
+/// must not pop a permanent stopped overlay.
+fn hud_global_stop_is_terminal(
+    cancelled_plan: bool,
+    stopped_perception: bool,
+    phase: u8,
+    status_before: &str,
+) -> bool {
+    if cancelled_plan || stopped_perception || phase != PHASE_IDLE {
+        return true;
+    }
+    matches!(
+        status_before,
+        "planning" | "executing" | "awaiting_approval"
+    )
+}
+
+fn hud_should_show(status: &str, private_mode: bool, capture_active: bool) -> bool {
+    !private_mode && status != "idle" && !capture_active
+}
+
+/// During approved execution the HUD is click-through so Drive clicks pass to
+/// the target window; the stop control stays available via Ctrl+Alt+Q, tray
+/// and main window, and the HUD becomes interactive again between steps.
+fn hud_click_through(status: &str) -> bool {
+    status == "executing"
+}
+
+fn current_hud_state(state: &AppState) -> HudState {
+    let private_mode = is_private_mode(state);
+    let mode = *state
+        .execution_mode
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let phase = state.execution.phase.load(Ordering::Acquire);
+    let plan = state
+        .execution
+        .last_plan
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(hud_plan_snapshot);
+    let override_state = state
+        .execution
+        .hud_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    derive_hud_state(
+        private_mode,
+        mode,
+        phase,
+        plan.as_ref(),
+        override_state.as_ref(),
+    )
+}
+
+fn emit_hud_state(app: &AppHandle, state: &AppState) {
+    let hud = current_hud_state(state);
+    // Only the HUD window listens for `hud://state`; keep the main window out
+    // of the broadcast and fall back to a global emit if targeting fails.
+    if app.emit_to("hud", "hud://state", &hud).is_err() {
+        let _ = app.emit("hud://state", &hud);
+    }
+    // Precompute the target position before taking `hud_window_sync`: the
+    // monitor/size getters block on the main thread, and the main thread may
+    // itself be waiting for this lock while emitting a HUD state.
+    let position = hud_sync_position(app, &hud);
+    let _sync_guard = state
+        .execution
+        .hud_window_sync
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let capture_active = state
+        .execution
+        .hud_capture_suppressed
+        .load(Ordering::Acquire);
+    // Visibility decision + show/hide stay under the same lock as the reveal
+    // guard's suppression flip, so an emission that read `false` cannot show
+    // the HUD after the guard has hidden it for the screenshot capture.
+    sync_hud_window(app, &hud, capture_active, position);
+}
+
+fn hud_top_right_position(
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_width: u32,
+    window_width: u32,
+) -> (i32, i32) {
+    let margin = i64::from(HUD_MARGIN_PX);
+    let raw_x = i64::from(monitor_x) + i64::from(monitor_width) - i64::from(window_width) - margin;
+    let raw_y = i64::from(monitor_y) + margin;
+    let x = raw_x.max(i64::from(monitor_x));
+    let clamp = |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (clamp(x), clamp(raw_y))
+}
+
+/// Computes the top-right position for the HUD window on its current monitor.
+/// The monitor/size queries can block on the main thread, so callers must run
+/// this outside `ExecutionState::hud_window_sync`.
+fn hud_target_position(app: &AppHandle) -> Option<(i32, i32)> {
+    let window = app.get_webview_window("hud")?;
+    let monitor = window.primary_monitor().ok().flatten().or_else(|| {
+        window
+            .available_monitors()
+            .ok()
+            .and_then(|monitors| monitors.into_iter().next())
+    })?;
+    let size = window
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new(480, 88));
+    Some(hud_top_right_position(
+        monitor.position().x,
+        monitor.position().y,
+        monitor.size().width,
+        size.width,
+    ))
+}
+
+/// Position to apply when syncing the HUD window, skipped when the state could
+/// never be shown anyway (so idle emissions do not query monitors).
+fn hud_sync_position(app: &AppHandle, hud: &HudState) -> Option<(i32, i32)> {
+    if hud_should_show(&hud.status, hud.private_mode, false) {
+        hud_target_position(app)
+    } else {
+        None
+    }
+}
+
+fn sync_hud_window(
+    app: &AppHandle,
+    hud: &HudState,
+    capture_active: bool,
+    position: Option<(i32, i32)>,
+) {
+    let Some(window) = app.get_webview_window("hud") else {
+        return;
+    };
+    if !hud_should_show(&hud.status, hud.private_mode, capture_active) {
+        let _ = window.set_ignore_cursor_events(false);
+        let _ = window.hide();
+        return;
+    }
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_focusable(false);
+    // Click-through while executing so Drive clicks in the top-right region
+    // reach the target window instead of the HUD pill; other visible states
+    // keep the HUD interactive.
+    let _ = window.set_ignore_cursor_events(hud_click_through(&hud.status));
+    if let Some((x, y)) = position {
+        let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            x, y,
+        )));
+    }
+    let _ = window.show();
+}
+
+fn ensure_hud_or_main_webview(webview: &tauri::Webview) -> Result<(), String> {
+    match webview.label() {
+        "hud" | "main" => Ok(()),
+        _ => Err(
+            "Este comando só pode ser iniciado pela janela principal ou pelo HUD do MultiDive."
+                .to_string(),
+        ),
+    }
+}
+
+#[tauri::command]
+fn get_hud_state(state: State<AppState>) -> HudState {
+    current_hud_state(&state)
+}
+
+#[tauri::command]
+fn hud_stop(app: AppHandle, webview: tauri::Webview) -> Result<bool, String> {
+    ensure_hud_or_main_webview(&webview)?;
+    // trigger_global_stop already emits the updated HUD state.
+    trigger_global_stop(&app, "hud");
+    Ok(true)
+}
+
+#[tauri::command]
+fn hud_show_main(app: AppHandle, webview: tauri::Webview) -> Result<bool, String> {
+    ensure_hud_or_main_webview(&webview)?;
+    show_main_window(&app);
+    Ok(true)
+}
+
+fn emit_hud_error(app: &AppHandle, state: &AppState, detail: &str, goal: Option<String>) {
+    set_hud_override_for(
+        state,
+        hud_terminal_override("error", "Erro", detail, goal, None),
+    );
+    emit_hud_state(app, state);
+}
+
+fn emit_hud_plan_stopped(app: &AppHandle, state: &AppState, goal: &str) {
+    set_hud_override_for(
+        state,
+        hud_terminal_override(
+            "stopped",
+            "Parado",
+            "Plano cancelado",
+            Some(goal.to_string()),
+            None,
+        ),
+    );
+    emit_hud_state(app, state);
+}
+
+fn emit_hud_plan_result(
+    app: &AppHandle,
+    state: &AppState,
+    snapshot: Option<&HudPlanSnapshot>,
+    goal: &str,
+    cancelled: bool,
+) {
+    let goal_override = Some(goal.to_string());
+    let outcome = if cancelled {
+        hud_terminal_override("stopped", "Parado", "Plano cancelado", goal_override, None)
+    } else {
+        match snapshot {
+            Some(snapshot) if snapshot.executable_remaining > 0 => {
+                let detail = format!(
+                    "Plano pronto · {} etapa(s) para revisar",
+                    snapshot.total_steps
+                );
+                hud_terminal_override(
+                    "awaiting_approval",
+                    "Aguardando aprovação",
+                    &detail,
+                    goal_override,
+                    None,
+                )
+            }
+            _ => hud_terminal_override(
+                "completed",
+                "Concluído",
+                "Nenhuma etapa executável no plano",
+                goal_override,
+                None,
+            ),
+        }
+    };
+    set_hud_override_for(state, outcome);
+    emit_hud_state(app, state);
 }
 
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
@@ -645,6 +1347,13 @@ fn clear_pending_plan_confirmation(execution: &ExecutionState) {
             plan.pending_confirmation = None;
         }
     }
+    let mut guard = execution
+        .hud_override
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.as_ref().is_some_and(|over| over.confirmation) {
+        *guard = None;
+    }
 }
 
 const PHASE_IDLE: u8 = 0;
@@ -663,6 +1372,14 @@ struct ExecutionState {
     mode_lock: Mutex<()>,
     last_uia_snapshot: Mutex<Option<(ExternalTarget, AccessibilitySnapshot)>>,
     last_overlay_payload: Mutex<Option<OverlayPayload>>,
+    /// Transient HUD transition override layered over the derived plan state.
+    hud_override: Mutex<Option<HudOverride>>,
+    /// True while an opt-in plan screenshot is being captured; keeps the HUD
+    /// hidden even if a state emission races with the capture.
+    hud_capture_suppressed: AtomicBool,
+    /// Serializes the HUD capture suppression flip with the HUD show/hide
+    /// decision. Leaf lock: never acquire another state mutex while holding it.
+    hud_window_sync: Mutex<()>,
 }
 
 /// Monitor geometry that the planner's normalized coordinates were bound to
@@ -1764,6 +2481,7 @@ fn set_execution_mode(
     if applied != ExecutionMode::Guide {
         clear_overlay_state(&state, &app);
     }
+    emit_hud_state(&app, &state);
     Ok(applied.as_str().to_string())
 }
 
@@ -1777,6 +2495,7 @@ fn set_preview_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> Re
     };
     apply_execution_mode(mode, &state)?;
     clear_overlay_state(&state, &app);
+    emit_hud_state(&app, &state);
     Ok(enabled)
 }
 
@@ -2774,20 +3493,71 @@ fn cancelled_plan_outcome(plan_id: u64, model: &str, started: Instant) -> PlanOu
     }
 }
 
-struct WindowRevealGuard(Option<tauri::WebviewWindow>);
+/// Hides the main window and the HUD for the duration of an opt-in plan
+/// screenshot capture. `reveal` (and `Drop`) restores the main window with
+/// focus and clears the HUD capture suppression so the HUD can be synced
+/// without stealing focus.
+struct WindowRevealGuard {
+    main: Option<tauri::WebviewWindow>,
+    app: AppHandle,
+    execution: Arc<ExecutionState>,
+    hud_suppressed: bool,
+}
 
 impl WindowRevealGuard {
-    fn hide(window: Option<tauri::WebviewWindow>) -> Self {
-        if let Some(window) = &window {
-            let _ = window.hide();
+    fn hide(
+        main: Option<tauri::WebviewWindow>,
+        app: &AppHandle,
+        execution: Arc<ExecutionState>,
+    ) -> Self {
+        {
+            let _sync_guard = execution
+                .hud_window_sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            execution
+                .hud_capture_suppressed
+                .store(true, Ordering::Release);
+            if let Some(hud) = app.get_webview_window("hud") {
+                let _ = hud.set_ignore_cursor_events(false);
+                let _ = hud.hide();
+            }
+            if let Some(main) = &main {
+                let _ = main.hide();
+            }
         }
-        Self(window)
+        Self {
+            main,
+            app: app.clone(),
+            execution,
+            hud_suppressed: true,
+        }
     }
 
     fn reveal(&mut self) {
-        if let Some(window) = self.0.take() {
-            let _ = window.show();
-            let _ = window.set_focus();
+        if let Some(main) = self.main.take() {
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+        if self.hud_suppressed {
+            self.hud_suppressed = false;
+            // Snapshot the HUD state and target position before taking the
+            // window-sync lock: both can touch other state mutexes or block on
+            // the main thread, and `hud_window_sync` is always a leaf lock.
+            let hud = {
+                let state = self.app.state::<AppState>();
+                current_hud_state(&state)
+            };
+            let position = hud_sync_position(&self.app, &hud);
+            let _sync_guard = self
+                .execution
+                .hud_window_sync
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.execution
+                .hud_capture_suppressed
+                .store(false, Ordering::Release);
+            sync_hud_window(&self.app, &hud, false, position);
         }
     }
 }
@@ -2990,9 +3760,12 @@ async fn run_dry_run_plan_inner(
         *last_plan = None;
     }
     clear_overlay_state(state, app);
+    set_hud_override_for(state, hud_planning_override(&goal));
+    emit_hud_state(app, state);
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
+        emit_hud_plan_stopped(app, state, &goal);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
 
@@ -3014,7 +3787,11 @@ async fn run_dry_run_plan_inner(
     };
     let include = include_plan_screenshot(include_screenshot);
     let mut reveal_guard = if include {
-        Some(WindowRevealGuard::hide(app.get_webview_window("main")))
+        Some(WindowRevealGuard::hide(
+            app.get_webview_window("main"),
+            app,
+            execution.clone(),
+        ))
     } else {
         None
     };
@@ -3022,86 +3799,93 @@ async fn run_dry_run_plan_inner(
     let execution_capture = execution.clone();
     let privacy_capture = state.privacy.clone();
     let fallback_target = target_at_plan_start.clone();
-    let (screenshot, observed_target, plan_monitor) =
-        tauri::async_runtime::spawn_blocking(move || {
-            let is_private = || {
-                *privacy_capture
-                    .private_mode
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-            };
-            let excluded_snapshot = || {
-                privacy_capture
-                    .excluded_processes
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .clone()
-            };
-            if cancel_capture.load(Ordering::Relaxed) || is_private() {
-                return Ok((None, None, None));
-            }
-            let mut observed_target: Option<ExternalTarget> = None;
-            if include {
-                // Hide our window while capturing so the attached screenshot shows
-                // the previous external target instead of the MultiDive UI. Also
-                // capture the revealed target as the approved execution target.
-                for _ in 0..12 {
+    let capture_result = tauri::async_runtime::spawn_blocking(move || {
+        let is_private = || {
+            *privacy_capture
+                .private_mode
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let excluded_snapshot = || {
+            privacy_capture
+                .excluded_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if cancel_capture.load(Ordering::Relaxed) || is_private() {
+            return Ok((None, None, None));
+        }
+        let mut observed_target: Option<ExternalTarget> = None;
+        if include {
+            // Hide our window while capturing so the attached screenshot shows
+            // the previous external target instead of the MultiDive UI. Also
+            // capture the revealed target as the approved execution target.
+            for _ in 0..12 {
+                if cancel_capture.load(Ordering::Relaxed) || is_private() {
+                    return Ok((None, None, None));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                if let Some(target) = mda_win::input::external_foreground_target() {
+                    // Re-check private mode/cancel/exclusions right before
+                    // storing or capturing anything about this target.
                     if cancel_capture.load(Ordering::Relaxed) || is_private() {
                         return Ok((None, None, None));
                     }
-                    std::thread::sleep(Duration::from_millis(20));
-                    if let Some(target) = mda_win::input::external_foreground_target() {
-                        // Re-check private mode/cancel/exclusions right before
-                        // storing or capturing anything about this target.
-                        if cancel_capture.load(Ordering::Relaxed) || is_private() {
-                            return Ok((None, None, None));
-                        }
-                        if target_is_excluded(&target, &excluded_snapshot()) {
-                            return Err(EXCLUDED_CAPTURE_ERROR.to_string());
-                        }
-                        if let Ok(mut slot) = execution_capture.last_target.lock() {
-                            *slot = Some(target.clone());
-                        }
-                        observed_target = Some(target);
-                        std::thread::sleep(Duration::from_millis(40));
-                        break;
+                    if target_is_excluded(&target, &excluded_snapshot()) {
+                        return Err(EXCLUDED_CAPTURE_ERROR.to_string());
                     }
+                    if let Ok(mut slot) = execution_capture.last_target.lock() {
+                        *slot = Some(target.clone());
+                    }
+                    observed_target = Some(target);
+                    std::thread::sleep(Duration::from_millis(40));
+                    break;
                 }
             }
-            let fallback_target = fallback_target.filter(|target| {
-                !should_suppress_target(
-                    is_private(),
-                    target_is_excluded(target, &excluded_snapshot()),
-                )
-            });
-            let monitor_target = observed_target.clone().or(fallback_target);
-            let target_bounds = monitor_target.as_ref().map(|target| target.bounds());
-            let monitors = WindowsCapture::new().list_monitors().unwrap_or_default();
-            let plan_monitor =
-                select_monitor_for_target(&monitors, target_bounds).map(PlanMonitor::from_info);
-            if cancel_capture.load(Ordering::Relaxed) || is_private() {
-                return Ok((None, None, None));
+        }
+        let fallback_target = fallback_target.filter(|target| {
+            !should_suppress_target(
+                is_private(),
+                target_is_excluded(target, &excluded_snapshot()),
+            )
+        });
+        let monitor_target = observed_target.clone().or(fallback_target);
+        let target_bounds = monitor_target.as_ref().map(|target| target.bounds());
+        let monitors = WindowsCapture::new().list_monitors().unwrap_or_default();
+        let plan_monitor =
+            select_monitor_for_target(&monitors, target_bounds).map(PlanMonitor::from_info);
+        if cancel_capture.load(Ordering::Relaxed) || is_private() {
+            return Ok((None, None, None));
+        }
+        if let Some(target) = monitor_target.as_ref() {
+            if target_is_excluded(target, &excluded_snapshot()) {
+                return Err(EXCLUDED_CAPTURE_ERROR.to_string());
             }
-            if let Some(target) = monitor_target.as_ref() {
-                if target_is_excluded(target, &excluded_snapshot()) {
-                    return Err(EXCLUDED_CAPTURE_ERROR.to_string());
-                }
-            }
-            let shot =
-                acquire_plan_screenshot(include, plan_monitor.as_ref().map(|m| m.id.as_str()));
-            if cancel_capture.load(Ordering::Relaxed) || is_private() {
-                Ok((None, None, None))
-            } else {
-                Ok((shot, observed_target, plan_monitor))
-            }
-        })
-        .await
-        .map_err(|err| format!("plan capture task failed: {err}"))??;
+        }
+        let shot = acquire_plan_screenshot(include, plan_monitor.as_ref().map(|m| m.id.as_str()));
+        if cancel_capture.load(Ordering::Relaxed) || is_private() {
+            Ok((None, None, None))
+        } else {
+            Ok((shot, observed_target, plan_monitor))
+        }
+    })
+    .await
+    .map_err(|err| format!("plan capture task failed: {err}"))
+    .and_then(|result| result);
     if let Some(guard) = reveal_guard.as_mut() {
         guard.reveal();
     }
+    let (screenshot, observed_target, plan_monitor) = match capture_result {
+        Ok(value) => value,
+        Err(err) => {
+            emit_hud_error(app, state, &err, Some(goal.clone()));
+            return Err(err);
+        }
+    };
     if cancel.load(Ordering::Relaxed) || capture_blocked_by_private(state) {
         drop(registration);
+        emit_hud_plan_stopped(app, state, &goal);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
     let excluded_now = state
@@ -3116,15 +3900,29 @@ async fn run_dry_run_plan_inner(
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
+        emit_hud_plan_stopped(app, state, &goal);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
-    let plan_monitor =
-        plan_monitor.ok_or_else(|| "Nenhum monitor disponível para gerar o plano.".to_string())?;
+    let plan_monitor = match plan_monitor {
+        Some(monitor) => monitor,
+        None => {
+            let err = "Nenhum monitor disponível para gerar o plano.".to_string();
+            emit_hud_error(app, state, &err, Some(goal.clone()));
+            return Err(err);
+        }
+    };
 
-    let messages = build_dry_run_messages(&goal, screenshot.as_deref(), &history)
-        .map_err(map_session_error)?;
+    let messages = match build_dry_run_messages(&goal, screenshot.as_deref(), &history) {
+        Ok(messages) => messages,
+        Err(err) => {
+            let message = map_session_error(err);
+            emit_hud_error(app, state, &message, Some(goal.clone()));
+            return Err(message);
+        }
+    };
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
+        emit_hud_plan_stopped(app, state, &goal);
         return Ok(cancelled_plan_outcome(plan_id, &config.model, started));
     }
 
@@ -3196,9 +3994,14 @@ async fn run_dry_run_plan_inner(
     }
     drop(tx);
 
-    let (session_result, _registration_guard, _phase_guard) = session_task
-        .await
-        .map_err(|err| format!("dry-run session task failed: {err}"))?;
+    let (session_result, _registration_guard, _phase_guard) = match session_task.await {
+        Ok(value) => value,
+        Err(err) => {
+            let message = format!("dry-run session task failed: {err}");
+            emit_hud_error(app, state, &message, Some(goal.clone()));
+            return Err(message);
+        }
+    };
     let duration_ms = started.elapsed().as_millis() as u64;
     let cancelled = cancel.load(Ordering::Relaxed);
     match session_result {
@@ -3208,6 +4011,7 @@ async fn run_dry_run_plan_inner(
             let target_title = target_snapshot
                 .as_ref()
                 .map(|target| target.title().to_string());
+            let mut stored_snapshot = None;
             if !cancelled && !report.steps.is_empty() {
                 let stored = StoredPlan {
                     plan_id,
@@ -3229,6 +4033,7 @@ async fn run_dry_run_plan_inner(
                     monitor: plan_monitor,
                     pending_confirmation: None,
                 };
+                stored_snapshot = Some(hud_plan_snapshot(&stored));
                 if let Ok(mut slot) = execution.last_plan.lock() {
                     *slot = Some(stored);
                 }
@@ -3236,6 +4041,7 @@ async fn run_dry_run_plan_inner(
                     *cache = None;
                 }
             }
+            emit_hud_plan_result(app, state, stored_snapshot.as_ref(), &goal, cancelled);
             let steps: Vec<PlanStepEvent> = report
                 .steps
                 .iter()
@@ -3273,23 +4079,31 @@ async fn run_dry_run_plan_inner(
                 target_title,
             })
         }
-        Err(err) => Err(map_session_error(err)),
+        Err(err) => {
+            let message = map_session_error(err);
+            emit_hud_error(app, state, &message, Some(goal.clone()));
+            Err(message)
+        }
     }
 }
 
 #[tauri::command]
-fn cancel_dry_run(state: State<AppState>) -> bool {
-    let active = state
-        .dry_run
-        .active
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(active) = active.as_ref() {
-        active.cancel.store(true, Ordering::Relaxed);
-        true
-    } else {
-        false
-    }
+fn cancel_dry_run(app: AppHandle, state: State<AppState>) -> bool {
+    let cancelled = {
+        let active = state
+            .dry_run
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active) = active.as_ref() {
+            active.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    emit_hud_state(&app, &state);
+    cancelled
 }
 
 #[tauri::command]
@@ -3611,9 +4425,11 @@ async fn execute_plan_step(
     client_token: Option<String>,
     confirm_risk: Option<bool>,
     confirmation_token: Option<String>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ExecuteOutcome, String> {
     execute_plan_step_inner(
+        &app,
         &state,
         plan_id,
         sequence,
@@ -3626,6 +4442,7 @@ async fn execute_plan_step(
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_plan_step_inner(
+    app: &AppHandle,
     state: &AppState,
     plan_id: u64,
     sequence: u64,
@@ -3674,7 +4491,7 @@ async fn execute_plan_step_inner(
         return Err("Token de correlação do plano ausente. Gere um novo plano.".to_string());
     };
 
-    let (decision, approved_target, plan_monitor) = {
+    let (decision, approved_target, plan_monitor, plan_snapshot) = {
         let mut last_plan = execution
             .last_plan
             .lock()
@@ -3696,7 +4513,8 @@ async fn execute_plan_step_inner(
             confirmation_token.as_deref(),
             &gate,
         )?;
-        (decision, approved_target, plan_monitor)
+        let plan_snapshot = hud_plan_snapshot(plan);
+        (decision, approved_target, plan_monitor, plan_snapshot)
     };
 
     let approved_target = approved_target.ok_or_else(|| {
@@ -3726,6 +4544,9 @@ async fn execute_plan_step_inner(
             reason,
             confirmation_token,
         } => {
+            let detail = format!("Passo {sequence} aguarda confirmação na janela principal");
+            set_hud_override_for(state, hud_confirmation_override(&detail));
+            emit_hud_state(app, state);
             return Ok(ExecuteOutcome {
                 plan_id,
                 sequence,
@@ -3738,17 +4559,33 @@ async fn execute_plan_step_inner(
             });
         }
     };
+    set_hud_override_for(
+        state,
+        hud_executing_override(sequence, plan_snapshot.total_steps, &action),
+    );
+    emit_hud_state(app, state);
 
     let capture = WindowsCapture::new();
-    let monitors = capture
-        .list_monitors()
-        .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
+    let monitors = match capture.list_monitors() {
+        Ok(monitors) => monitors,
+        Err(err) => {
+            let message = format!("Falha ao listar monitores: {err}");
+            emit_hud_error(app, state, &message, None);
+            return Err(message);
+        }
+    };
     // Same monitor coordinate space that was stored with the dry-run plan.
-    let monitor = resolve_plan_monitor(&monitors, &plan_monitor)?;
+    let monitor = match resolve_plan_monitor(&monitors, &plan_monitor) {
+        Ok(monitor) => monitor,
+        Err(err) => {
+            emit_hud_error(app, state, &err, None);
+            return Err(err);
+        }
+    };
 
     let action_worker = action.clone();
     let target_worker = target.clone();
-    let (result, _phase_guard) = tauri::async_runtime::spawn_blocking(move || {
+    let join_result = tauri::async_runtime::spawn_blocking(move || {
         // The phase guard travels with the worker so dropping the command
         // future cannot free the execution slot while input is still injected.
         let result = match mode {
@@ -3762,13 +4599,21 @@ async fn execute_plan_step_inner(
         };
         (result, phase_guard)
     })
-    .await
-    .map_err(|err| format!("Tarefa de execução falhou: {err}"))?;
+    .await;
     let duration_ms = started.elapsed().as_millis() as u64;
+    let (result, _phase_guard) = match join_result {
+        Ok(value) => value,
+        Err(err) => {
+            let message = format!("Tarefa de execução falhou: {err}");
+            emit_hud_error(app, state, &message, None);
+            return Err(message);
+        }
+    };
 
     match result {
         Ok(report) => {
             let mut marked = false;
+            let mut snapshot_after = None;
             if let Ok(mut last_plan) = execution.last_plan.lock() {
                 if let Some(plan) = last_plan.as_mut() {
                     if plan.plan_id == plan_id {
@@ -3778,17 +4623,48 @@ async fn execute_plan_step_inner(
                             if step.action == action {
                                 step.executed = true;
                                 marked = true;
+                                snapshot_after = Some(hud_plan_snapshot(plan));
                             }
                         }
                     }
                 }
             }
             if !marked {
-                return Err(
-                    "Execução concluída, mas o plano foi alterado antes do registro; gere um novo plano."
-                        .to_string(),
-                );
+                let message = "Execução concluída, mas o plano foi alterado antes do registro; gere um novo plano.".to_string();
+                emit_hud_error(app, state, &message, None);
+                return Err(message);
             }
+            clear_hud_override(execution.as_ref());
+            if let Some(snapshot) = snapshot_after {
+                if snapshot.executable_remaining > 0 {
+                    let detail = format!(
+                        "Passo {sequence} concluído · {} de {} etapas",
+                        snapshot.completed_steps, snapshot.total_steps
+                    );
+                    set_hud_override_for(
+                        state,
+                        hud_terminal_override(
+                            "awaiting_approval",
+                            "Aguardando aprovação",
+                            &detail,
+                            None,
+                            None,
+                        ),
+                    );
+                } else {
+                    set_hud_override_for(
+                        state,
+                        hud_terminal_override(
+                            "completed",
+                            "Concluído",
+                            "Todas as etapas executáveis foram concluídas",
+                            None,
+                            None,
+                        ),
+                    );
+                }
+            }
+            emit_hud_state(app, state);
             let mode_label = match mode {
                 ExecutionMode::Background => "em Background (UI Automation)",
                 ExecutionMode::Drive => "em Drive (SendInput)",
@@ -3809,7 +4685,11 @@ async fn execute_plan_step_inner(
                 confirmation_token: None,
             })
         }
-        Err(err) => Err(map_input_error(err)),
+        Err(err) => {
+            let message = map_input_error(err);
+            emit_hud_error(app, state, &message, None);
+            Err(message)
+        }
     }
 }
 
@@ -4131,6 +5011,7 @@ impl TauriMcpBackend {
             ensure_mcp_act_allowed(last_plan.as_ref(), request.plan_id)?;
         }
         let outcome = tauri::async_runtime::block_on(execute_plan_step_inner(
+            &self.app,
             &state,
             request.plan_id,
             request.sequence,
@@ -4875,6 +5756,14 @@ pub fn run() {
                     };
                 }
             }
+            if let Some(hud) = app.get_webview_window("hud") {
+                let _ = hud.set_focusable(false);
+                let _ = hud.hide();
+            }
+            {
+                let initial_state = app.state::<AppState>();
+                emit_hud_state(app.handle(), &initial_state);
+            }
             setup_tray(app)?;
             Ok(())
         })
@@ -4910,6 +5799,9 @@ pub fn run() {
             launch_ocm_project,
             hide_overlay,
             get_overlay_payload,
+            get_hud_state,
+            hud_stop,
+            hud_show_main,
             get_uia_snapshot,
             show_guide_step,
             preview_plan_step,
@@ -6658,5 +7550,508 @@ mod tests {
         assert!(!debug.contains("token-secret-abc"));
         assert!(debug.contains("<redacted>"));
         assert!(debug.contains("plan_id: 7"));
+    }
+
+    #[test]
+    fn hud_state_idle_and_private_mode_derivation() {
+        let idle = derive_hud_state(false, ExecutionMode::Preview, PHASE_IDLE, None, None);
+        assert_eq!(idle.status, "idle");
+        assert_eq!(idle.title, "Ocioso");
+        assert_eq!(idle.mode, "preview");
+        assert!(!idle.private_mode);
+        assert!(!idle.pause_supported);
+        assert_eq!(idle.total_steps, 0);
+        assert_eq!(idle.completed_steps, 0);
+        assert_eq!(idle.progress_percent, None);
+        assert!(idle.plan_id.is_none());
+        assert!(idle.goal.is_none());
+        assert!(idle.current_step.is_none());
+        assert!(idle.updated_at_ms > 0);
+        assert!(idle.detail.chars().count() <= HUD_MAX_DETAIL_CHARS);
+
+        let snapshot = hud_plan_snapshot(&stored_plan(vec![
+            stored_step(1, click_action(), RiskLevel::Safe),
+            stored_step(2, click_action(), RiskLevel::Safe),
+        ]));
+        let over = hud_planning_override("objetivo privado");
+        let private = derive_hud_state(
+            true,
+            ExecutionMode::Drive,
+            PHASE_EXECUTING,
+            Some(&snapshot),
+            Some(&over),
+        );
+        assert_eq!(private.status, "idle");
+        assert_eq!(private.title, "Ocioso");
+        assert!(private.private_mode);
+        assert_eq!(private.mode, "drive");
+        assert!(private.goal.is_none());
+        assert!(private.plan_id.is_none());
+        assert_eq!(private.total_steps, 0);
+        assert_eq!(private.progress_percent, None);
+    }
+
+    #[test]
+    fn hud_state_planning_and_zero_total_progress() {
+        let long_goal = "a".repeat(HUD_MAX_GOAL_CHARS + 30);
+        let over = hud_planning_override(&long_goal);
+        let planning = derive_hud_state(
+            false,
+            ExecutionMode::Preview,
+            PHASE_PLANNING,
+            None,
+            Some(&over),
+        );
+        assert_eq!(planning.status, "planning");
+        assert_eq!(planning.title, "Planejando");
+        assert_eq!(planning.detail, "Gerando plano com deepseek-flash...");
+        assert_eq!(planning.mode, "preview");
+        assert_eq!(planning.total_steps, 0);
+        assert_eq!(planning.completed_steps, 0);
+        assert_eq!(planning.progress_percent, None);
+        assert!(planning.plan_id.is_none());
+        let goal = planning.goal.as_deref().unwrap();
+        assert!(goal.chars().count() <= HUD_MAX_GOAL_CHARS);
+
+        let fallback = derive_hud_state(false, ExecutionMode::Guide, PHASE_PLANNING, None, None);
+        assert_eq!(fallback.status, "planning");
+        assert_eq!(fallback.title, "Planejando");
+        assert_eq!(fallback.mode, "guide");
+
+        let zero_plan = HudPlanSnapshot {
+            plan_id: 9,
+            goal: "nada".to_string(),
+            total_steps: 0,
+            completed_steps: 0,
+            total_executable: 0,
+            completed_executable: 0,
+            executable_remaining: 0,
+        };
+        let zero = derive_hud_state(
+            false,
+            ExecutionMode::Drive,
+            PHASE_IDLE,
+            Some(&zero_plan),
+            None,
+        );
+        assert_eq!(zero.status, "completed");
+        assert_eq!(zero.title, "Concluído");
+        assert_eq!(zero.detail, "Nenhuma etapa executável no plano");
+        assert_eq!(zero.total_steps, 0);
+        assert_eq!(zero.progress_percent, None);
+        assert_eq!(zero.plan_id, Some(9));
+    }
+
+    #[test]
+    fn hud_state_executing_uses_real_plan_progress() {
+        let mut steps = Vec::new();
+        for seq in 1..=5 {
+            let mut step = stored_step(seq, click_action(), RiskLevel::Safe);
+            step.executed = seq <= 2;
+            steps.push(step);
+        }
+        let snapshot = hud_plan_snapshot(&stored_plan(steps));
+        assert_eq!(snapshot.total_steps, 5);
+        assert_eq!(snapshot.completed_steps, 2);
+        assert_eq!(snapshot.executable_remaining, 3);
+        let over = hud_executing_override(3, snapshot.total_steps, &click_action());
+        let executing = derive_hud_state(
+            false,
+            ExecutionMode::Drive,
+            PHASE_EXECUTING,
+            Some(&snapshot),
+            Some(&over),
+        );
+        assert_eq!(executing.status, "executing");
+        assert_eq!(executing.title, "Executando");
+        assert_eq!(executing.mode, "drive");
+        assert_eq!(executing.current_step, Some(3));
+        assert_eq!(executing.total_steps, 5);
+        assert_eq!(executing.completed_steps, 2);
+        assert_eq!(executing.progress_percent, Some(40));
+        assert_eq!(executing.plan_id, Some(7));
+        assert_eq!(executing.goal.as_deref(), Some("test goal"));
+        assert!(executing.detail.contains("Executando passo 3 de 5"));
+        assert_eq!(hud_progress_percent(1, 3), Some(33));
+        assert_eq!(hud_progress_percent(2, 3), Some(67));
+        assert_eq!(hud_progress_percent(0, 0), None);
+    }
+
+    #[test]
+    fn hud_state_awaiting_and_completed_derivation() {
+        let ready_plan = hud_plan_snapshot(&stored_plan(vec![
+            stored_step(1, click_action(), RiskLevel::Safe),
+            stored_step(2, click_action(), RiskLevel::Safe),
+            stored_step(3, Action::type_text("x"), RiskLevel::Blocked),
+            stored_step(4, Action::done("fim"), RiskLevel::Safe),
+        ]));
+        assert_eq!(ready_plan.total_steps, 4);
+        assert_eq!(ready_plan.completed_steps, 0);
+        assert_eq!(ready_plan.executable_remaining, 2);
+        let awaiting = derive_hud_state(
+            false,
+            ExecutionMode::Preview,
+            PHASE_IDLE,
+            Some(&ready_plan),
+            None,
+        );
+        assert_eq!(awaiting.status, "awaiting_approval");
+        assert_eq!(awaiting.title, "Aguardando aprovação");
+        assert_eq!(awaiting.detail, "Plano pronto · 4 etapa(s) para revisar");
+        assert_eq!(awaiting.total_steps, 4);
+        assert_eq!(awaiting.completed_steps, 0);
+        assert_eq!(awaiting.progress_percent, Some(0));
+        assert_eq!(awaiting.plan_id, Some(7));
+
+        let completed_plan = HudPlanSnapshot {
+            plan_id: 8,
+            goal: "finalizado".to_string(),
+            total_steps: 2,
+            completed_steps: 2,
+            total_executable: 2,
+            completed_executable: 2,
+            executable_remaining: 0,
+        };
+        let completed = derive_hud_state(
+            false,
+            ExecutionMode::Background,
+            PHASE_IDLE,
+            Some(&completed_plan),
+            None,
+        );
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.title, "Concluído");
+        assert_eq!(
+            completed.detail,
+            "Todas as etapas executáveis foram concluídas"
+        );
+        assert_eq!(completed.total_steps, 2);
+        assert_eq!(completed.completed_steps, 2);
+        assert_eq!(completed.progress_percent, Some(100));
+        assert_eq!(completed.mode, "background");
+    }
+
+    #[test]
+    fn hud_state_error_stopped_and_detail_safety() {
+        let snapshot = hud_plan_snapshot(&stored_plan(vec![stored_step(
+            1,
+            click_action(),
+            RiskLevel::Safe,
+        )]));
+        let detail = format!(
+            "Falha com DEEPSEEK_API_KEY=sk-1234567890abcdef {}",
+            "b".repeat(300)
+        );
+        let error_over = hud_terminal_override(
+            "error",
+            "Erro",
+            &detail,
+            Some(format!("objetivo {}", "g".repeat(200))),
+            None,
+        );
+        let error = derive_hud_state(
+            false,
+            ExecutionMode::Drive,
+            PHASE_IDLE,
+            Some(&snapshot),
+            Some(&error_over),
+        );
+        assert_eq!(error.status, "error");
+        assert_eq!(error.title, "Erro");
+        assert!(!error.detail.contains("sk-1234567890abcdef"));
+        assert!(error.detail.chars().count() <= HUD_MAX_DETAIL_CHARS);
+        let goal = error.goal.as_deref().unwrap();
+        assert!(goal.chars().count() <= HUD_MAX_GOAL_CHARS);
+        assert!(error.plan_id.is_some());
+        assert_eq!(error.progress_percent, Some(0));
+
+        let stopped_over = hud_terminal_override(
+            "stopped",
+            "Parado",
+            "Parada global acionada (bandeja)",
+            None,
+            None,
+        );
+        let stopped = derive_hud_state(
+            false,
+            ExecutionMode::Preview,
+            PHASE_IDLE,
+            None,
+            Some(&stopped_over),
+        );
+        assert_eq!(stopped.status, "stopped");
+        assert_eq!(stopped.title, "Parado");
+        assert!(stopped.detail.contains("Parada global acionada"));
+        assert_eq!(stopped.progress_percent, None);
+        assert!(stopped.plan_id.is_none());
+    }
+
+    #[test]
+    fn hud_executing_detail_redacts_reason_and_respects_limit() {
+        let mut action = click_action();
+        action.reason = Some(format!("Bearer abcdefghijklmnop {}", "z".repeat(200)));
+        let detail = hud_executing_detail(2, 5, &action);
+        assert!(detail.starts_with("Executando passo 2 de 5: click"));
+        assert!(!detail.contains("abcdefghijklmnop"));
+        assert!(detail.chars().count() <= HUD_MAX_DETAIL_CHARS);
+    }
+
+    #[test]
+    fn hud_plan_snapshot_counts_only_executable_remaining() {
+        let mut executed = stored_step(2, click_action(), RiskLevel::Safe);
+        executed.executed = true;
+        let plan = stored_plan(vec![
+            stored_step(1, click_action(), RiskLevel::Safe),
+            executed,
+            stored_step(3, Action::type_text("rm -rf /"), RiskLevel::Blocked),
+            stored_step(4, Action::done("fim"), RiskLevel::Safe),
+        ]);
+        let snapshot = hud_plan_snapshot(&plan);
+        assert_eq!(snapshot.plan_id, 7);
+        assert_eq!(snapshot.goal, "test goal");
+        assert_eq!(snapshot.total_steps, 4);
+        assert_eq!(snapshot.completed_steps, 1);
+        assert_eq!(snapshot.total_executable, 2);
+        assert_eq!(snapshot.completed_executable, 1);
+        assert_eq!(snapshot.executable_remaining, 1);
+    }
+
+    #[test]
+    fn hud_progress_uses_executable_work_only() {
+        let mut click = stored_step(1, click_action(), RiskLevel::Safe);
+        click.executed = true;
+        let plan = stored_plan(vec![
+            click,
+            stored_step(2, Action::type_text("rm -rf /"), RiskLevel::Blocked),
+            stored_step(3, Action::done("fim"), RiskLevel::Safe),
+        ]);
+        let snapshot = hud_plan_snapshot(&plan);
+        assert_eq!(snapshot.total_steps, 3);
+        assert_eq!(snapshot.completed_steps, 1);
+        assert_eq!(snapshot.total_executable, 1);
+        assert_eq!(snapshot.completed_executable, 1);
+        assert_eq!(snapshot.executable_remaining, 0);
+        let completed = derive_hud_state(
+            false,
+            ExecutionMode::Drive,
+            PHASE_IDLE,
+            Some(&snapshot),
+            None,
+        );
+        assert_eq!(completed.status, "completed");
+        assert_eq!(completed.total_steps, 3);
+        assert_eq!(completed.completed_steps, 1);
+        assert_eq!(completed.progress_percent, Some(100));
+
+        // Partial progress denominator excludes blocked/done steps too.
+        let mut click_done = stored_step(1, click_action(), RiskLevel::Safe);
+        click_done.executed = true;
+        let partial = hud_plan_snapshot(&stored_plan(vec![
+            click_done,
+            stored_step(2, click_action(), RiskLevel::Safe),
+            stored_step(3, Action::type_text("rm -rf /"), RiskLevel::Blocked),
+            stored_step(4, Action::done("fim"), RiskLevel::Safe),
+        ]));
+        assert_eq!(partial.total_steps, 4);
+        assert_eq!(partial.completed_steps, 1);
+        assert_eq!(partial.total_executable, 2);
+        assert_eq!(partial.completed_executable, 1);
+        let awaiting = derive_hud_state(
+            false,
+            ExecutionMode::Drive,
+            PHASE_IDLE,
+            Some(&partial),
+            None,
+        );
+        assert_eq!(awaiting.status, "awaiting_approval");
+        assert_eq!(awaiting.progress_percent, Some(50));
+    }
+
+    #[test]
+    fn hud_window_visibility_and_click_through_predicates() {
+        assert!(!hud_should_show("idle", false, false));
+        assert!(!hud_should_show("planning", true, false));
+        assert!(!hud_should_show("planning", false, true));
+        assert!(!hud_should_show("executing", false, true));
+        assert!(hud_should_show("planning", false, false));
+        assert!(hud_should_show("executing", false, false));
+        assert!(hud_should_show("awaiting_approval", false, false));
+        assert!(hud_click_through("executing"));
+        assert!(!hud_click_through("planning"));
+        assert!(!hud_click_through("awaiting_approval"));
+        assert!(!hud_click_through("idle"));
+    }
+
+    #[test]
+    fn hud_global_stop_when_idle_does_not_store_terminal_override() {
+        assert!(!hud_global_stop_is_terminal(
+            false, false, PHASE_IDLE, "idle"
+        ));
+        assert!(!hud_global_stop_is_terminal(
+            false,
+            false,
+            PHASE_IDLE,
+            "completed"
+        ));
+        assert!(!hud_global_stop_is_terminal(
+            false, false, PHASE_IDLE, "error"
+        ));
+        assert!(!hud_global_stop_is_terminal(
+            false, false, PHASE_IDLE, "stopped"
+        ));
+        assert!(hud_global_stop_is_terminal(
+            true,
+            false,
+            PHASE_PLANNING,
+            "planning"
+        ));
+        assert!(hud_global_stop_is_terminal(
+            false,
+            false,
+            PHASE_PLANNING,
+            "planning"
+        ));
+        assert!(hud_global_stop_is_terminal(
+            false,
+            false,
+            PHASE_EXECUTING,
+            "idle"
+        ));
+        assert!(hud_global_stop_is_terminal(false, true, PHASE_IDLE, "idle"));
+        assert!(hud_global_stop_is_terminal(
+            false,
+            false,
+            PHASE_IDLE,
+            "awaiting_approval"
+        ));
+    }
+
+    #[test]
+    fn hud_override_private_mode_toggle_does_not_resurrect() {
+        let state = AppState::default();
+        set_hud_override_for(
+            &state,
+            hud_terminal_override(
+                "stopped",
+                "Parado",
+                "Parada global acionada (bandeja)",
+                Some("objetivo antigo".to_string()),
+                None,
+            ),
+        );
+        assert_eq!(current_hud_state(&state).status, "stopped");
+        apply_private_mode_flag(&state, true);
+        assert!(state.execution.hud_override.lock().unwrap().is_none());
+        assert_eq!(current_hud_state(&state).status, "idle");
+        apply_private_mode_flag(&state, false);
+        assert!(state.execution.hud_override.lock().unwrap().is_none());
+        assert_eq!(current_hud_state(&state).status, "idle");
+
+        // Overrides attempted while private mode is active are discarded.
+        apply_private_mode_flag(&state, true);
+        set_hud_override_for(
+            &state,
+            hud_terminal_override("error", "Erro", "falha", Some("g".to_string()), None),
+        );
+        assert!(state.execution.hud_override.lock().unwrap().is_none());
+        apply_private_mode_flag(&state, false);
+        assert_eq!(current_hud_state(&state).status, "idle");
+    }
+
+    #[test]
+    fn hud_mode_change_clears_confirmation_override() {
+        let state = AppState::default();
+        let mut plan = stored_plan(vec![stored_step(1, click_action(), RiskLevel::Safe)]);
+        plan.pending_confirmation = Some(PendingConfirmation {
+            sequence: 1,
+            nonce: "armed-nonce".to_string(),
+            expires_at_ms: u64::MAX,
+        });
+        *state.execution.last_plan.lock().unwrap() = Some(plan);
+        set_hud_override_for(
+            &state,
+            hud_confirmation_override("Passo 1 aguarda confirmação na janela principal"),
+        );
+        let before = current_hud_state(&state);
+        assert_eq!(before.status, "awaiting_approval");
+        assert!(before.detail.contains("aguarda confirmação"));
+
+        apply_execution_mode(ExecutionMode::Drive, &state).unwrap();
+
+        assert!(state.execution.hud_override.lock().unwrap().is_none());
+        assert!(state
+            .execution
+            .last_plan
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .pending_confirmation
+            .is_none());
+        let after = current_hud_state(&state);
+        assert_eq!(after.status, "awaiting_approval");
+        assert!(!after.detail.contains("aguarda confirmação"));
+        assert_eq!(after.detail, "Plano pronto · 1 etapa(s) para revisar");
+    }
+
+    #[test]
+    fn hud_non_terminal_override_is_ignored_when_phase_is_idle() {
+        let over = hud_executing_override(1, 2, &click_action());
+        let idle = derive_hud_state(false, ExecutionMode::Drive, PHASE_IDLE, None, Some(&over));
+        assert_eq!(idle.status, "idle");
+        assert_eq!(idle.title, "Ocioso");
+        let executing = derive_hud_state(
+            false,
+            ExecutionMode::Drive,
+            PHASE_EXECUTING,
+            None,
+            Some(&over),
+        );
+        assert_eq!(executing.status, "executing");
+    }
+
+    #[test]
+    fn hud_state_serializes_camel_case_contract() {
+        let over = hud_terminal_override("stopped", "Parado", "Plano cancelado", None, Some(2));
+        let hud = derive_hud_state(false, ExecutionMode::Drive, PHASE_IDLE, None, Some(&over));
+        let value = serde_json::to_value(&hud).unwrap();
+        for key in [
+            "status",
+            "title",
+            "detail",
+            "goal",
+            "planId",
+            "totalSteps",
+            "completedSteps",
+            "currentStep",
+            "progressPercent",
+            "pauseSupported",
+            "mode",
+            "privateMode",
+            "updatedAtMs",
+        ] {
+            assert!(value.get(key).is_some(), "missing camelCase key {key}");
+        }
+        assert!(value.get("plan_id").is_none());
+        assert!(value.get("updated_at_ms").is_none());
+        assert_eq!(value["status"], "stopped");
+        assert_eq!(value["title"], "Parado");
+        assert_eq!(value["currentStep"], 2);
+        assert_eq!(value["pauseSupported"], false);
+        assert_eq!(value["privateMode"], false);
+        assert_eq!(value["mode"], "drive");
+        assert!(value.get("confirmationToken").is_none());
+        assert!(value.get("clientToken").is_none());
+        assert!(value.get("nonce").is_none());
+    }
+
+    #[test]
+    fn hud_top_right_position_uses_24px_margin() {
+        assert_eq!(hud_top_right_position(0, 0, 1920, 480), (1416, 24));
+        assert_eq!(
+            hud_top_right_position(1920, -1080, 2560, 480),
+            (3976, -1056)
+        );
+        assert_eq!(hud_top_right_position(0, 0, 320, 480), (0, 24));
     }
 }

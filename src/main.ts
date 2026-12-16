@@ -254,6 +254,7 @@ function byId<T extends HTMLElement>(id: string): T {
 }
 
 const promptInput = byId<HTMLTextAreaElement>("prompt-input");
+const promptCount = byId<HTMLSpanElement>("prompt-count");
 const sendBtn = byId<HTMLButtonElement>("send-btn");
 const resultPanel = byId<HTMLDivElement>("result-panel");
 const resultIcon = byId<HTMLSpanElement>("result-icon");
@@ -328,6 +329,7 @@ const planState = byId<HTMLSpanElement>("plan-state");
 const planHint = byId<HTMLSpanElement>("plan-hint");
 const planSteps = byId<HTMLOListElement>("plan-steps");
 const planEmpty = byId<HTMLDivElement>("plan-empty");
+const planEmptyCta = byId<HTMLButtonElement>("plan-empty-cta");
 const planResult = byId<HTMLDivElement>("plan-result");
 const planNarrative = byId<HTMLParagraphElement>("plan-narrative");
 const planSummary = byId<HTMLDivElement>("plan-summary");
@@ -527,6 +529,10 @@ function showToast(message: string): void {
   toast.classList.add("show");
   window.clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => toast.classList.remove("show"), 2600);
+}
+
+function updatePromptCount(): void {
+  promptCount.textContent = `${promptInput.value.length} / 2000`;
 }
 
 function riskClass(risk: string): string {
@@ -941,6 +947,7 @@ async function runDryRun(textOverride?: string): Promise<void> {
   }
   if (textOverride !== undefined) {
     promptInput.value = textOverride;
+    updatePromptCount();
   }
   busy = true;
   sendBtn.disabled = true;
@@ -2053,6 +2060,7 @@ function refreshExecUi(): void {
     planBtn.title = privateMode
       ? "Modo privado ativo: desative o modo privado para gerar planos."
       : "";
+    planEmptyCta.disabled = planBtn.disabled;
   }
   if (planCycleBtn) {
     const canContinue =
@@ -2386,6 +2394,7 @@ async function executePlanStepClick(
 function setPlanRunningUi(running: boolean): void {
   planRunning = running;
   planBtn.disabled = running;
+  planEmptyCta.disabled = running;
   planCancelBtn.disabled = !running;
   planShotSwitch.disabled = running;
   const label = planBtn.querySelector("span");
@@ -2411,6 +2420,7 @@ function setPlanRunningUi(running: boolean): void {
 function finishPlanUi(status: "done" | "error", hint: string): void {
   planRunning = false;
   planBtn.disabled = false;
+  planEmptyCta.disabled = false;
   planCancelBtn.disabled = true;
   planShotSwitch.disabled = false;
   const label = planBtn.querySelector("span");
@@ -2826,10 +2836,31 @@ promptInput.addEventListener("keydown", (event) => {
   }
 });
 
+planEmptyCta.addEventListener("click", () => {
+  if (planBtn.disabled) {
+    showToast(
+      privacyState.privateMode
+        ? "Modo privado ativo: desative o modo privado para gerar planos."
+        : planRunning || planExecuting
+          ? "Aguarde o plano atual terminar."
+          : "Digite um objetivo no compositor acima antes de gerar o plano.",
+    );
+    if (!privacyState.privateMode && !planRunning && !planExecuting) {
+      promptInput.focus();
+    }
+    return;
+  }
+  planBtn.click();
+});
+
+promptInput.addEventListener("input", updatePromptCount);
+updatePromptCount();
+
 document.querySelectorAll<HTMLButtonElement>(".quick-chip").forEach((chip) => {
   chip.addEventListener("click", () => {
     const prompt = chip.dataset.prompt ?? "";
     promptInput.value = prompt;
+    updatePromptCount();
     promptInput.focus();
     void runDryRun(prompt);
   });
@@ -2848,5 +2879,43 @@ document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
   });
 });
 
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "multidive.sidebarCollapsed";
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function persistSidebarCollapsed(collapsed: boolean): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, collapsed ? "1" : "0");
+  } catch {
+    // Armazenamento indisponível: mantém o estado apenas em memória.
+  }
+}
+
+function setupSidebarCollapse(): void {
+  const shell = appShell ?? document.querySelector<HTMLElement>(".shell");
+  const collapseBtn =
+    document.getElementById("sidebar-collapse-btn") as HTMLButtonElement | null;
+  if (!shell || !collapseBtn) return;
+  let collapsed = readSidebarCollapsed();
+  const applySidebarCollapsed = (next: boolean, persist: boolean): void => {
+    collapsed = next;
+    shell.classList.toggle("sidebar-collapsed", collapsed);
+    collapseBtn.setAttribute("aria-expanded", String(!collapsed));
+    const label = collapsed ? "Expandir menu lateral" : "Minimizar menu lateral";
+    collapseBtn.setAttribute("aria-label", label);
+    collapseBtn.title = label;
+    if (persist) persistSidebarCollapsed(collapsed);
+  };
+  applySidebarCollapsed(collapsed, false);
+  collapseBtn.addEventListener("click", () => applySidebarCollapsed(!collapsed, true));
+}
+
+setupSidebarCollapse();
 
 void bootstrap();

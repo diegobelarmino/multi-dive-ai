@@ -45,8 +45,9 @@ code comments, commit messages, and technical docs are in English unless noted.
   `PlanOutcome.steps` by `planId` + per-run `clientToken`, and check cancellation before
   capture, during/after capture and before sending so an early cancel uploads nothing.
   Screenshot attachment is opt-in and off by default (`include_screenshot.unwrap_or(false)`):
-  when enabled it is a fresh capture taken while the app's main window is hidden behind an
-  RAII reveal guard (always restores show+focus). There is no frame cache — perception keeps
+  when enabled it is a fresh capture taken while the app's main window and the floating HUD
+  are hidden behind an RAII reveal guard (always restores show+focus and resyncs the HUD
+  without focusing it). There is no frame cache — perception keeps
   only the latest event for the UI (cleared on stop) — and frames stay in memory (never
   logged, cached or persisted). Keep the 24-step / 48k stream-char / 4000 goal-char bounds
   and `cancel_dry_run` working. Replanning cycles (`run_dry_run_plan` with
@@ -188,6 +189,55 @@ code comments, commit messages, and technical docs are in English unless noted.
   (private mode is never persisted); the first-run dialog can be dismissed for the
   current session only, and this Windows build shows no OS capture/accessibility
   prompt.
+- **Main window UI and collapsible sidebar (`src/`):** keep the dark premium palette
+  (background `#080E1B`, sidebar `#0B1424`, surface `#111C30`, border `#243651`, primary
+  `#0878F9`, cyan `#34D9E8`, success `#16C784`, warning `#F5B942`, danger `#F05D67`,
+  text `#F1F5FC`, muted `#91A1B8`), 220px sidebar with active nav, two-column content
+  grid responsive from 1280×720 to 1920×1080/DPI, and the standardized card/control
+  system; the onboarding modal and overlay palette follow the same theme. All 110
+  original IDs/handlers/IPC stay intact; `prompt-count` (0/2000 counter) and
+  `plan-empty-cta` ("Gerar plano agora", wired to the same plan flow) are additive.
+  Feature detail `<p>` stays in the DOM but is hidden visually in the compact roadmap
+  strip. `#sidebar-collapse-btn` toggles `.shell.sidebar-collapsed` (68px icon-only
+  sidebar; hides labels, build-meta and the compact preview pill), persists the
+  preference only in `localStorage["multidive.sidebarCollapsed"]` (UI-only, never
+  security state), and updates `aria-expanded`/`aria-label`; the toggle is hidden at
+  ≤900px where the sidebar becomes horizontal.
+- **Floating minimized HUD (`hud` window + Tauri):** new `hud` window (`hud.html`,
+  `src/hud.ts`, `src/hud.css`, Vite multi-entry) is 480×88, transparent, decorations
+  off, always-on-top, skipTaskbar, hidden while idle and non-focusable (`focusable=false`,
+  never `set_focus`), positioned top-right of the primary monitor with a 24px margin by
+  the backend (`sync_hud_window`). It is a projection of existing state, never a second
+  engine: no polling and no new capture; state is derived from existing
+  `AppState`/`last_plan`/phase and emitted as `hud://state` via `emit_to("hud", ...)`
+  (global emit fallback) on real transitions (planning/executing/awaiting_approval/
+  completed/error/stopped/idle, private mode, mode changes, global stop, cancel).
+  Commands: `get_hud_state` (read-only camelCase `HudState`: status/title/detail/goal/
+  planId/totalSteps/completedSteps/currentStep/progressPercent/pauseSupported/mode/
+  privateMode/updatedAtMs), `hud_stop` (label-checked hud/main, calls existing
+  `trigger_global_stop`), and `hud_show_main` (label-checked hud/main, shows/focuses
+  main). Never weaken these invariants: every step still requires explicit UI approval
+  (the HUD never confirms sensitive/destructive actions and carries no nonces,
+  clientTokens or secrets); text is redacted and truncated (≤140 detail / ≤120 goal);
+  progress is computed only from executable work (`completed_executable`/
+  `total_executable`, excluding `Blocked`/`Done`/`Ask`; `Some(100)` when all executable
+  steps are done, `None` when there are none) while `totalSteps`/`completedSteps` remain
+  real plan counts; `pauseSupported` is always `false` (Pause stays disabled, no pause
+  backend) and Stop uses global stop while Expand shows main. `hud://state` is hidden in
+  private mode (stale terminal overrides cleared on private-mode toggle and the
+  pending-confirmation override cleared on mode change; global stop while idle must not
+  pop the HUD). `WindowRevealGuard` hides both `main` and
+  `hud`, sets `hud_capture_suppressed` and serializes suppression/visibility with the
+  leaf `hud_window_sync` mutex (never hold locks across emits or blocking window
+  getters) so the HUD never appears in opt-in plan screenshots sent to DeepSeek. During
+  `executing` the HUD is click-through (`set_ignore_cursor_events(true)`) so Drive clicks
+  pass to the target; stop alternatives remain `Ctrl+Alt+Q`/tray/main. The `default`
+  capability includes `hud` with `core:default` only; CSP is unchanged. The HUD frontend
+  writes with `textContent` only, guards freshness by `updatedAtMs`, and shows the demo
+  preview only outside Tauri. Known LOW limitations to keep documented: the HUD is
+  non-focusable so its buttons are mouse-only (keyboard users use main/tray/hotkey),
+  terminal HUD states stay visible until the next plan/stop/private mode, and not all
+  legacy custom commands are webview-label-gated (pre-existing).
 - **OCM automation, preset and launcher (`mda-ocm` + Tauri):** `classify_args` is
   fail-closed: mixed commands (`rules`, `skills`, `mcp`, `worktree`) are `Allow` only
   bare or with a safe read subcommand (`SAFE_READ_SUBCOMMANDS`) whose trailing tokens
@@ -227,8 +277,10 @@ code comments, commit messages, and technical docs are in English unless noted.
 
 ## Layout
 
-- `src/` — Vite + TypeScript frontend (main window; `overlay.ts`/`overlay.css` render
-  Guide annotations from `overlay://annotations` and `get_overlay_payload`)
+- `src/` — Vite + TypeScript frontend (main window, collapsible sidebar, `overlay.ts`/
+  `overlay.css` rendering Guide annotations from `overlay://annotations` and
+  `get_overlay_payload`, and `hud.ts`/`hud.css` for the floating minimized HUD
+  `hud.html`; Vite multi-entry builds `index.html`, `overlay.html` and `hud.html`)
 - `src-tauri/` — Tauri 2 application shell, IPC commands, capabilities, icons
 - `crates/mda-core` — shared actions/responses/types and action parser
 - `crates/mda-safety` — risk policy, Windows-oriented deny/confirm rules, confirmation types
@@ -282,4 +334,13 @@ skills when developing:
 - Rust: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
 - Frontend: `npm run build` (`tsc --noEmit` + Vite build when configured).
 - After UI/Tauri changes: `npm run tauri build` on Windows when the toolchain is available.
+- Current tree verified on 2026-12-16: `cargo test --workspace` 258 passed, 1 ignored
+  (manual real-desktop capture); `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo fmt --all -- --check` and `npm run build` (emits `dist/hud.html`) passed;
+  `npm run tauri build` produced release `multidive.exe` plus NSIS (3.59 MiB) / MSI
+  (5.24 MiB), and a release smoke opened the main window with HUD/overlay hidden at
+  idle. Real HUD visibility/click-through/transparency and Drive interaction still
+  require manual desktop validation. Dependency policy (`cargo deny`/`cargo audit`,
+  0 vulnerabilities) was verified earlier and is unchanged (no lockfile/dependency
+  changes).
 - Never claim a check passed unless you ran it and saw the result.
