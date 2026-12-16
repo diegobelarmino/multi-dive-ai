@@ -859,7 +859,7 @@ impl Drop for PlanRegistration {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PlanStepEvent {
     plan_id: u64,
@@ -874,6 +874,25 @@ struct PlanStepEvent {
     key: Option<String>,
     amount: Option<i32>,
     reason: Option<String>,
+}
+
+impl std::fmt::Debug for PlanStepEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanStepEvent")
+            .field("plan_id", &self.plan_id)
+            .field("client_token", &"<redacted>")
+            .field("sequence", &self.sequence)
+            .field("action_kind", &self.action_kind)
+            .field("risk", &self.risk)
+            .field("verdict", &self.verdict)
+            .field("verdict_reason", &self.verdict_reason)
+            .field("point", &self.point)
+            .field("text", &self.text)
+            .field("key", &self.key)
+            .field("amount", &self.amount)
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6622,5 +6641,22 @@ mod tests {
         assert_eq!(value["running"], false);
         assert_eq!(value["tokenConfigured"], false);
         assert!(value["url"].is_null());
+    }
+
+    #[test]
+    fn plan_step_event_debug_redacts_client_token() {
+        let action = click_action();
+        let event = plan_step_view(
+            7,
+            "token-secret-abc",
+            1,
+            &action,
+            RiskLevel::Safe,
+            &Verdict::Allow,
+        );
+        let debug = format!("{event:?}");
+        assert!(!debug.contains("token-secret-abc"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("plan_id: 7"));
     }
 }

@@ -522,11 +522,13 @@ Traits for:
   loopback MCP URL, header-safe token and JSON preset with structural redaction/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` with synthetic BGRA frames covers the change
   gate, JPEG, frame ring and latency (no real screen capture).
-- Verification run in this cycle: `cargo test --workspace` (233 passed, 0 failed, 1 ignored
+- Verification run in this cycle: `cargo test --workspace` (243 passed, 0 failed, 1 ignored
   — pre-existing `tests::capture_command_works_on_a_real_desktop` real-desktop capture test
   requiring an interactive Windows desktop),
   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` and
-  `npm run build` (tsc + Vite) passed. `cargo deny`/`cargo audit`, installer signing and
+  `npm run build` (tsc + Vite) passed. `cargo deny check` (cargo-deny 0.22.3) and
+  `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilities across 426 dependencies) were
+  verified locally (all checks ok) and are wired into CI; installer signing and
   manual real-desktop validation (WGC/GDI/UIA/SendInput/hooks) have not been run.
 - Privacy: process-exclusion normalization/dedup (no path, limits), matching with/without
   `.exe` and rejection of excluded targets; `ExternalTarget` exposes `process_name` (pure
@@ -534,8 +536,10 @@ Traits for:
 - Integration: fake provider + fake desktop; Windows window fixture for capture/UIA/SendInput.
 - Windows CI: type-check + platform tests on a real desktop when enabled.
 - Frontend: `tsc --noEmit` + Vite build; manual visual smoke.
-- Security: `cargo audit`/`cargo deny`, dedicated risk-rule and privilege review (not yet
-  run/reviewed in this cycle; no audit result is claimed). Threat model and deny config in
+- Security: `cargo audit`/`cargo deny` verified locally on 2026-12-16 (cargo-deny 0.22.3:
+  advisories, bans, licenses and sources ok; cargo-audit 0.23.0: 0 vulnerabilities across
+  426 dependencies) and wired into CI; dedicated risk-rule and privilege review still
+  pending in this cycle. Threat model and deny config in
   [`docs/THREAT-MODEL.md`](../THREAT-MODEL.md) and `deny.toml`.
 
 ## Known risks

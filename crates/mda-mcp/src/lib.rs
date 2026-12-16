@@ -42,12 +42,22 @@ pub struct ScreenshotRequest {
 /// destructive step can only be confirmed by the user in the MultiDive AI UI.
 /// Unknown fields (including `confirm_risk` or `confirmation_token`) are
 /// rejected during deserialization so an MCP client cannot self-confirm.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActRequest {
     pub plan_id: u64,
     pub sequence: u64,
     pub client_token: String,
+}
+
+impl std::fmt::Debug for ActRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActRequest")
+            .field("plan_id", &self.plan_id)
+            .field("sequence", &self.sequence)
+            .field("client_token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Arguments for the `run_goal` tool (dry-run planning only).
@@ -69,4 +79,23 @@ pub trait AgentBackend: Send + Sync {
     fn run_goal(&self, request: RunGoalRequest) -> Result<serde_json::Value, String>;
     fn status(&self) -> Result<serde_json::Value, String>;
     fn stop(&self) -> Result<serde_json::Value, String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn act_request_debug_redacts_client_token() {
+        let request = ActRequest {
+            plan_id: 7,
+            sequence: 2,
+            client_token: "secret-token-123".to_string(),
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("secret-token-123"));
+        assert!(debug.contains("<redacted>"));
+        assert!(debug.contains("plan_id: 7"));
+        assert!(debug.contains("sequence: 2"));
+    }
 }

@@ -3,7 +3,7 @@
 Status: **Phase 0 complete; Phase 1 complete (implementation + deterministic fixtures/latency
 instrumentation); Phase 2 complete (implementation; real hooks and desktop injection still
 need manual Windows validation); Phase 3 (voice) not started; Phase 4 complete; Phase 5
-partial (NSIS/MSI bundle done; signing, audit execution/review, budgets and Windows beta
+partial (NSIS/MSI bundle and dependency policy checks done; signing, review/approval, budgets and Windows beta
 pending)** - real Windows capture and a persistent change-gated loop are
 validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback, 1280×720 JPEG; release
 steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly). The DeepSeek
@@ -73,7 +73,8 @@ and real desktop/UIA/SendInput/hook behavior requires manual validation.
 ## Phase 5 — Packaging & hardening
 - [x] Tauri Windows bundle NSIS/MSI + generated app icons
 - [ ] Authenticode signing + signed updater
-- [ ] `cargo deny`/`cargo audit`, threat model, secret-handling review (config `deny.toml` and `docs/THREAT-MODEL.md` added; `cargo deny`/`cargo audit` execution and review still pending — no audit result claimed)
+- [x] `cargo deny`/`cargo audit` verified locally on 2026-12-16 (cargo-deny 0.22.3: advisories, bans, licenses and sources ok; cargo-audit 0.23.0: 0 vulnerabilities across 426 crate dependencies) and wired into `.github/workflows/ci.yml`
+- [ ] Threat model and secret-handling review (`deny.toml` and `docs/THREAT-MODEL.md` added; final review/approval pending)
 - [ ] Budgets: installer size, idle memory, first-action latency, capture CPU
 - [ ] Beta on Windows 11 + Windows 10
 

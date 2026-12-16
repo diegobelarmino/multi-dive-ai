@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Shared actions, normalized coordinates and streaming action parser for MultiDive AI"
 
 [dependencies]

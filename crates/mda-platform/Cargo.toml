@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Portable OS abstraction traits (capture, input, accessibility, audio, overlay, secrets) for MultiDive AI"
 
 [dependencies]

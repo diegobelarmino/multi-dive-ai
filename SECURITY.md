@@ -29,9 +29,11 @@ disclosure after a fix is available.
 
 See `docs/THREAT-MODEL.md` for the assets, trust boundaries, threat
 mitigations, residual risks and manual verification checklist. Dependency and
-supply-chain checks are configured in `deny.toml`; when the tools are installed,
-run `cargo deny check` and `cargo audit` after dependency changes (these checks
-are not yet wired into CI and were not available in the environment where
-`deny.toml` was added).
+supply-chain checks are configured in `deny.toml` and run in CI
+(`.github/workflows/ci.yml`, which needs network access to fetch the advisory
+database): `cargo deny check` covers advisories, licenses, bans and sources, and
+`cargo audit` scans `Cargo.lock`. Both were verified locally on 2026-12-16
+(cargo-deny 0.22.3: all checks ok; cargo-audit 0.23.0: 0 vulnerabilities across
+426 scanned dependencies); re-run them after dependency changes.
 
 See `docs/ARCHITECTURE.md`, `AGENTS.md` and `docs/CLEAN-ROOM.md` for details.

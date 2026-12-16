@@ -65,18 +65,17 @@ const SAFE_READ_FLAGS: &[&str] = &[
 
 /// Classify `ocm <args...>` before execution.
 pub fn classify_args(args: &[String]) -> OcmAccess {
-    let Some(first) = args.first() else {
+    let lowered: Vec<String> = args.iter().map(|a| a.trim().to_ascii_lowercase()).collect();
+    let Some(command) = lowered.first().map(String::as_str) else {
         return OcmAccess::Denied("empty command".to_string());
     };
-    let command = first.trim();
     if command.is_empty() || command.starts_with('-') {
         return OcmAccess::Denied("missing subcommand".to_string());
     }
-    let lowered: Vec<String> = args.iter().map(|a| a.to_ascii_lowercase()).collect();
 
     if lowered
         .iter()
-        .any(|arg| arg == "reveal" || arg == "--reveal" || arg.starts_with("--value"))
+        .any(|arg| arg == "reveal" || arg.starts_with("--reveal") || arg.starts_with("--value"))
     {
         return OcmAccess::Denied(
             "secret reveal/value flags are not exposed to the app".to_string(),
@@ -84,11 +83,20 @@ pub fn classify_args(args: &[String]) -> OcmAccess {
     }
 
     if command == "secrets" {
-        let Some(sub) = args.get(1).map(|s| s.to_ascii_lowercase()) else {
+        let Some(sub) = lowered.get(1) else {
             return OcmAccess::Denied("secrets requires a subcommand".to_string());
         };
         return match sub.as_str() {
-            "list" | "show" => OcmAccess::Allow,
+            "list" | "show" => {
+                if lowered[2..]
+                    .iter()
+                    .all(|arg| SAFE_READ_FLAGS.contains(&arg.as_str()))
+                {
+                    OcmAccess::Allow
+                } else {
+                    OcmAccess::RequiresApproval
+                }
+            }
             "exec" | "add" | "update" | "remove" => OcmAccess::RequiresApproval,
             _ => OcmAccess::Denied(format!("unsupported secrets subcommand: {sub}")),
         };
@@ -738,6 +746,46 @@ mod tests {
             classify_args(&args(&["secrets", "exec", "deepseek", "--", "tool"])),
             OcmAccess::RequiresApproval
         );
+    }
+
+    #[test]
+    fn trims_normalizes_and_strictly_filters_secret_flags() {
+        assert_eq!(
+            classify_args(&args(&[" Secrets ", " LIST ", " --JSON "])),
+            OcmAccess::Allow
+        );
+        assert_eq!(
+            classify_args(&args(&["secrets", "show", "--json"])),
+            OcmAccess::Allow
+        );
+        assert_eq!(
+            classify_args(&args(&["secrets", "list", "--json"])),
+            OcmAccess::Allow
+        );
+        for items in [
+            vec!["secrets", "show", "anything"],
+            vec!["secrets", "list", "extra"],
+            vec!["secrets", "list", "--unknown"],
+        ] {
+            assert_eq!(
+                classify_args(&args(&items)),
+                OcmAccess::RequiresApproval,
+                "expected approval for {items:?}"
+            );
+        }
+        for items in [
+            vec!["secrets", "list", "--reveal=true"],
+            vec!["secrets", "list", "--reveal=0"],
+            vec!["secrets", "list", "--reveal=x"],
+            vec![" secrets ", " reveal ", "deepseek"],
+            vec!["secrets", "add", "--value=abc"],
+        ] {
+            let access = classify_args(&args(&items));
+            assert!(
+                matches!(access, OcmAccess::Denied(_)),
+                "expected denied for {items:?}, got {access:?}"
+            );
+        }
     }
 
     #[test]

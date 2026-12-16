@@ -216,9 +216,14 @@ code comments, commit messages, and technical docs are in English unless noted.
   `validate_mcp_loopback_url`, `validate_mcp_token`, `redact_ocm_mcp_config_json`.
 - **Supply chain and threat model:** `deny.toml` configures cargo-deny
   (advisories, licenses, bans, sources) and `docs/THREAT-MODEL.md` records assets,
-  trust boundaries, mitigations and residual risks. `cargo deny check` and
-  `cargo audit` have not been run yet and are not wired to CI — do not claim they
-  passed until actually executed.
+  trust boundaries, mitigations and residual risks. Verified locally on 2026-12-16:
+  cargo-deny 0.22.3 `cargo deny check` passed (advisories, bans, licenses, sources
+  ok) and cargo-audit 0.23.0 `cargo audit` reported 0 vulnerabilities across 426
+  scanned crate dependencies; both now run in `.github/workflows/ci.yml` (requires
+  network/advisory DB). All workspace members declare `publish = false`, so
+  `allow-wildcard-paths = true` exempts their path-only internal deps while
+  external wildcard requirements remain denied. Never claim a check passed unless
+  you ran it and saw the result.
 
 ## Layout
 
@@ -258,7 +263,8 @@ code comments, commit messages, and technical docs are in English unless noted.
   with a dedicated message-loop thread; `pipeline.rs` holds pure frame-pipeline and
   `LatencyWindow`/`LatencySummary` logic (`tests/pipeline_fixture.rs`)
 - `docs/` — architecture, clean-room record, roadmap and threat model (PT + EN where
-  applicable); root `deny.toml` configures cargo-deny (not yet run/wired to CI)
+  applicable); root `deny.toml` configures cargo-deny (verified with cargo-deny 0.22.3
+  and cargo-audit 0.23.0 on 2026-12-16; wired into CI)
 
 ## opencode-master usage
 

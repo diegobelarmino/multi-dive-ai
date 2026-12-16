@@ -2532,6 +2532,17 @@ async function setupPlanEvents(): Promise<void> {
   }
 }
 
+function generateUiClientToken(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    cryptoApi.getRandomValues(bytes);
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `ui-${hex}`;
+  }
+  return `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 async function runPlan(continueCycle = false): Promise<void> {
   if (planRunning) return;
   if (planExecuting) {
@@ -2562,7 +2573,7 @@ async function runPlan(continueCycle = false): Promise<void> {
       return;
     }
   }
-  const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const token = generateUiClientToken();
   activePlanToken = token;
   if (!continueCycle) {
     lastPlanGoal = goal;

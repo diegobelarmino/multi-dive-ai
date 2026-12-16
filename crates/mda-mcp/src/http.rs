@@ -163,7 +163,7 @@ impl LoopbackHttpServer {
 
 impl Drop for LoopbackHttpServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             // Only the accept thread is joined. Connection workers are
             // intentionally detached: a backend call that is still in flight

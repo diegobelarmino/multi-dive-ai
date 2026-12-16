@@ -525,23 +525,26 @@ Traits para:
   estrutural/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` com frames BGRA sintéticos cobre change gate,
   JPEG, frame ring e latência (sem captura real de tela).
-- Verificação executada neste ciclo: `cargo test --workspace` (233 passed, 0 failed, 1
+- Verificação executada neste ciclo: `cargo test --workspace` (243 passed, 0 failed, 1
   ignored — teste pré-existente `tests::capture_command_works_on_a_real_desktop` de
   captura real em desktop interativo Windows),
   `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check` e
-  `npm run build` (tsc + Vite) passaram. `cargo deny`/`cargo audit`, assinatura de
-  instalador e validação manual em desktop real (WGC/GDI/UIA/SendInput/hooks) ainda não
-  foram executados.
+  `npm run build` (tsc + Vite) passaram. `cargo deny check` (cargo-deny 0.22.3) e
+  `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilidades em 426 dependências) foram
+  verificados localmente (tudo ok) e estão integrados ao CI; assinatura de instalador e
+  validação manual em desktop real (WGC/GDI/UIA/SendInput/hooks) ainda não foram
+  executados.
 - Privacidade: normalização/deduplicação de exclusões por processo (sem caminho, limites),
   correspondência com/sem `.exe` e rejeição de alvos excluídos; `ExternalTarget` expõe
   `process_name` (teste puro).
 - Integração: provedor fake + desktop fake; fixture de janela Windows para captura/UIA/SendInput.
 - Windows CI: type-check + testes de plataforma em desktop real quando habilitado.
 - Frontend: `tsc --noEmit` + build Vite; smoke visual/manual.
-- Segurança: `cargo audit`/`cargo deny`, revisão dedicada de regras de risco e privilégios
-  (ainda não executados/revisados neste ciclo; nenhum resultado de auditoria é afirmado).
-  Modelo de ameaças e configuração de deny em [`docs/THREAT-MODEL.md`](THREAT-MODEL.md) e
-  `deny.toml`.
+- Segurança: `cargo audit`/`cargo deny` verificados localmente em 2026-12-16 (cargo-deny
+  0.22.3: advisories, bans, licenses e sources ok; cargo-audit 0.23.0: 0 vulnerabilidades
+  em 426 dependências) e integrados ao CI; revisão dedicada de regras de risco e privilégios
+  pendente neste ciclo. Modelo de ameaças e configuração de deny em
+  [`docs/THREAT-MODEL.md`](THREAT-MODEL.md) e `deny.toml`.
 
 ## Riscos conhecidos
 

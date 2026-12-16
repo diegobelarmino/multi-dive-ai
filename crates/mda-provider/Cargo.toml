@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "DeepSeek/OpenAI-compatible request payloads and incremental SSE decoding for MultiDive AI"
 
 [dependencies]

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+publish = false
 description = "Allow-listed and redacted bridge from MultiDive AI to the opencode-master CLI"
 
 [dependencies]

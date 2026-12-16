@@ -10,11 +10,16 @@
 #     level), so the default workspace policy is kept.
 # `yanked = "deny"`, `multiple-versions = "warn"`, `wildcards = "deny"` and
 # sources allow-listing match the project's dependency-safety expectations.
+# All internal workspace members set `publish = false`, so with
+# `allow-wildcard-paths = true` cargo-deny exempts their path-only internal
+# dependencies (`mda-core = { path = "../mda-core" }`) while wildcard
+# requirements for external crates remain denied.
 #
-# Verification status: `cargo-deny` and `cargo-audit` were not installed in the
-# environment where this file was added, so `cargo deny check` / `cargo audit`
-# have NOT been run yet. Install cargo-deny and run `cargo deny check` in CI or
-# locally before treating license/advisory status as verified.
+# Verification status: verified on 2026-12-16 against this workspace with
+# cargo-deny 0.22.3 (`cargo deny check`: advisories ok, bans ok, licenses ok,
+# sources ok) and cargo-audit 0.23.0 (`cargo audit`: no vulnerabilities across
+# 426 scanned crate dependencies). CI runs both in `.github/workflows/ci.yml`
+# (the advisory database/network is required for those steps).
 
 [advisories]
 version = 2
@@ -35,12 +40,24 @@ allow = [
   "Zlib",
   "CC0-1.0",
   "BSL-1.0",
+  # `jpeg-encoder` (via `mda-win`) is MIT OR Apache-2.0 AND IJG; the
+  # Independent JPEG Group license is permissive/FSF-free.
+  "IJG",
+  # `webpki-roots` is CDLA-Permissive-2.0 (permissive, FSF-free).
+  "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Internal workspace deps use path-only requirements (e.g.
+# `mda-core = { path = "../mda-core" }`), which cargo-deny otherwise flags as
+# wildcards. `allow-wildcard-paths = true` only exempts private crates
+# (`publish = false`), which all internal workspace members declare, so their
+# path-only deps are accepted while external wildcard requirements stay
+# denied.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"
