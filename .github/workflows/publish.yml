@@ -1,4 +1,4 @@
-name: Publish npm
+name: Publish to npm
 
 on:
   release:
@@ -9,17 +9,10 @@ permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: npm-publish-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   publish:
     if: github.repository == 'diegobelarmino/multi-dive-ai'
     runs-on: ubuntu-latest
-    environment:
-      name: npm
-      url: https://www.npmjs.com/package/multi-dive-ai
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -33,5 +26,5 @@ jobs:
         run: npm ci
       - name: Build frontend
         run: npm run build
-      - name: Publish package (Trusted Publishing / OIDC)
+      - name: Publish with provenance (Trusted Publishing / OIDC)
         run: npm publish --provenance --access public
