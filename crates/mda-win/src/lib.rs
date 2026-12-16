@@ -11,4 +11,7 @@ pub mod pipeline;
 #[cfg(windows)]
 mod windows_impl;
 
-pub use capture::{CaptureBackend, CaptureError, CapturedFrame, WindowsCapture};
+pub use capture::{
+    run_capture_stream, CaptureBackend, CaptureError, CapturedFrame, StreamControl, StreamOptions,
+    StreamStats, StreamSummary, StreamUpdate, WindowsCapture,
+};

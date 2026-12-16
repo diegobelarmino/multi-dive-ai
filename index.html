@@ -164,21 +164,30 @@
             <span class="eyebrow">Fase 1 · percepção nativa</span>
             <h2>Veja a tela com WGC + D3D11</h2>
             <p>
-              Captura real do monitor principal pelo Windows Graphics Capture, com
-              fallback automático para GDI. O frame vira JPEG redimensionado para até
-              1280 px e fica <strong>apenas em memória</strong> — nada é gravado em disco.
+              Captura real do monitor principal pelo Windows Graphics Capture com sessão
+              persistente, fallback automático para GDI e loop <strong>change-gated (~4 fps)</strong>.
+              Frames JPEG de até 1280 px só saem quando a tela muda ou no heartbeat —
+              e ficam <strong>apenas em memória</strong>.
             </p>
             <div class="capture-actions">
               <button class="send-btn capture-btn" id="capture-btn" type="button">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h2l1.2-1.6h4.6L15.5 6h2A2.5 2.5 0 0 1 20 8.5v8A2.5 2.5 0 0 1 17.5 19h-11A2.5 2.5 0 0 1 4 16.5v-8Z" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="3.2"/></svg>
                 <span>Capturar tela agora</span>
               </button>
-              <span class="capture-hint">1 clique · sem upload automático para nuvem</span>
+              <button class="ghost-btn live-btn" id="live-btn" type="button" aria-pressed="false">
+                <span class="live-dot" id="live-dot" aria-hidden="true"></span>
+                <span id="live-btn-label">Iniciar percepção</span>
+              </button>
+            </div>
+            <div class="live-status" id="live-status">
+              <span class="live-state" id="live-state">Parada</span>
+              <span id="live-status-text">Percepção contínua parada · 4 fps change-gated · heartbeat 2 s</span>
             </div>
             <div class="capture-meta" id="capture-meta" hidden></div>
             <p class="card-note">
-              Próximo passo da Fase 1: loop contínuo change-gated (~4 fps), ring buffer
-              e envio de frames ao <code>deepseek-flash</code> em streaming.
+              O loop mantém a sessão WGC/D3D11 viva entre frames e não grava nem envia
+              imagens para a nuvem. Próximo passo: envio em streaming ao
+              <code>deepseek-flash</code> em modo dry-run.
             </p>
           </div>
           <div class="capture-preview" id="capture-preview">

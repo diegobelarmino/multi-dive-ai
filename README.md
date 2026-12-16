@@ -43,8 +43,8 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 ## Status atual (em construção)
 
 - **Fase 0 concluída:** núcleo Rust, safety gate fail-closed, payload/SSE DeepSeek, ponte OCM com allowlist/redação, UI Tauri elegante, CI e instaladores NSIS (~2,2 MiB) / MSI (~3,3 MiB).
-- **Fase 1 em andamento:** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, JPEG 1280 px em memória e prévia no app validados em desktop 1920×1080; change gate, ring buffer e downscale implementados e testados.
-- **Próximos passos:** sessão WGC persistente (~4 fps change-gated), loop dry-run com `deepseek-flash` em streaming, UI Automation, overlay nativo e voz.
+- **Fase 1 em andamento:** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, **sessão WGC persistente** e **loop change-gated (~4 fps + heartbeat)** validados em desktop 1920×1080; em release, captura estável em ~3 ms + encode ~6 ms por frame emitido (~1 ms de tick médio). UI tem prévia sob demanda e **percepção contínua ao vivo** com telemetria, tudo em memória.
+- **Próximos passos:** loop dry-run com `deepseek-flash` em streaming (transporte HTTP/SSE real), UI Automation, overlay nativo e voz.
 
 ## Estrutura inicial
 

@@ -1,7 +1,8 @@
 # Roadmap — MultiDive AI
 
-Status: **Phase 0 complete; Phase 1 in progress** (real Windows capture validated on a
-1920×1080 desktop: WGC + D3D11 staging with GDI fallback, 1280×720 JPEG at ~200 KB).
+Status: **Phase 0 complete; Phase 1 in progress** — real Windows capture and a persistent
+change-gated loop are validated on a 1920×1080 desktop (WGC + D3D11 with GDI fallback,
+1280×720 JPEG; release steady-state capture 3 ms + encode 6 ms, heartbeat emitting correctly).
 
 ## Phase 0 — Foundation
 - [x] Workspace Rust + Tauri 2 + Vite/TypeScript scaffold
@@ -15,9 +16,10 @@ Status: **Phase 0 complete; Phase 1 in progress** (real Windows capture validate
 
 ## Phase 1 — Windows perception & dry-run
 - [x] `mda-win`: Windows Graphics Capture + D3D11 staging + pure-Rust JPEG (`jpeg-encoder`); automatic GDI `BitBlt` fallback
-- [x] `mda-win`: change gate (sampled-luma diff + heartbeat), latest-frame-wins `FrameRing` and BGRA→RGB downscale (pure logic + tests); live capture loop not wired yet
+- [x] `mda-win`: change gate (sampled-luma diff + heartbeat), latest-frame-wins `FrameRing` and BGRA→RGB downscale (pure logic + tests)
 - [x] UI "Capturar tela agora" preview with backend/resolution/latency chips and in-memory base64 frame
-- [ ] Persistent WGC session for low-latency continuous ~4 fps capture (avoid rebuilding device/session per frame)
+- [x] Persistent WGC/D3D11 session + change-gated loop (~4 fps, latest-frame-wins draining, heartbeat) with GDI fallback; `stream_probe` validated in debug and release
+- [x] Tauri perception controller (`start_perception`/`stop_perception`/status/latest frame, `perception://frame` + `perception://ended` events) and UI "Iniciar percepção" live preview with per-frame telemetry
 - [ ] UI Automation cached snapshots (exclude password/values; map elements)
 - [ ] Native overlay controller (transparent always-on-top window + rings/annotations)
 - [ ] Dry-run loop with DeepSeek `deepseek-flash` streaming over SSE (HTTP + streaming request path)

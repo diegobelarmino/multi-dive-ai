@@ -1,10 +1,12 @@
 //! Public Windows capture facade.
 
-use crate::pipeline::PipelineError;
+use crate::pipeline::{EmitReason, PipelineError};
 use mda_platform::{
     CaptureConfig, Frame, MonitorInfo, PlatformError, PlatformResult, ScreenCapture,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 
@@ -146,6 +148,112 @@ impl From<&CapturedFrame> for CaptureSummary {
 
 /// Default heartbeat used when no capture loop configuration is supplied.
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(2);
+
+/// Configuration for a persistent, change-gated capture loop.
+#[derive(Debug, Clone)]
+pub struct StreamOptions {
+    pub monitor_id: Option<String>,
+    /// Sampling rate budget for the loop (clamped to 1..=15).
+    pub fps: u32,
+    /// Longest output JPEG edge in pixels (clamped to 320..=2560).
+    pub max_edge: u32,
+    pub jpeg_quality: u8,
+    pub change_threshold: u8,
+    pub heartbeat: Duration,
+    /// Set to true from any thread to stop the loop promptly.
+    pub stop: Arc<AtomicBool>,
+}
+
+impl Default for StreamOptions {
+    fn default() -> Self {
+        Self {
+            monitor_id: None,
+            fps: 4,
+            max_edge: 1280,
+            jpeg_quality: 78,
+            change_threshold: 4,
+            heartbeat: DEFAULT_HEARTBEAT,
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// Running totals and latency telemetry for a capture stream.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamStats {
+    pub frames_seen: u64,
+    pub frames_emitted: u64,
+    pub frames_skipped: u64,
+    pub last_diff: u8,
+    pub last_capture_ms: u64,
+    pub last_encode_ms: u64,
+    pub avg_tick_ms: f64,
+    pub avg_emit_interval_ms: f64,
+}
+
+/// One emitted (change-gated or heartbeat) frame from the capture loop.
+#[derive(Debug, Clone)]
+pub struct StreamUpdate {
+    pub seq: u64,
+    pub captured_at: SystemTime,
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub monitor_id: String,
+    pub backend: CaptureBackend,
+    pub reason: EmitReason,
+    pub diff: u8,
+    pub capture_ms: u64,
+    pub encode_ms: u64,
+    pub stats: StreamStats,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamControl {
+    Continue,
+    Stop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamSummary {
+    pub frames_seen: u64,
+    pub frames_emitted: u64,
+    pub frames_skipped: u64,
+    pub stop_requested: bool,
+    pub duration_ms: u64,
+    pub backend: Option<CaptureBackend>,
+    pub stats: StreamStats,
+}
+
+/// Run a persistent capture loop on the calling thread, invoking `on_frame`
+/// only for frames that pass the change gate or the heartbeat interval.
+///
+/// The native session (WGC/D3D11 or GDI fallback) stays alive between frames,
+/// avoiding device/session creation per frame. Return `StreamControl::Stop`
+/// from the callback (or set `options.stop`) to end the loop.
+pub fn run_capture_stream<F>(
+    options: StreamOptions,
+    on_frame: F,
+) -> Result<StreamSummary, CaptureError>
+where
+    F: FnMut(StreamUpdate) -> StreamControl,
+{
+    #[cfg(windows)]
+    {
+        crate::windows_impl::run_capture_stream(options, on_frame)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (options, on_frame);
+        Err(CaptureError::Wgc(
+            "Windows capture is only available on Windows".to_string(),
+        ))
+    }
+}
 
 #[cfg(test)]
 mod tests {

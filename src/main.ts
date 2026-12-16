@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 interface FeatureView {
   id: string;
@@ -60,6 +61,65 @@ interface MonitorView {
   primary: boolean;
 }
 
+interface PerceptionStats {
+  framesSeen: number;
+  framesEmitted: number;
+  framesSkipped: number;
+  lastDiff: number;
+  lastCaptureMs: number;
+  lastEncodeMs: number;
+  avgTickMs: number;
+  avgEmitIntervalMs: number;
+}
+
+interface PerceptionStatus {
+  running: boolean;
+  monitorId: string | null;
+  fps: number;
+  maxEdge: number;
+  jpegQuality: number;
+  changeThreshold: number;
+  heartbeatMs: number;
+  backend: string | null;
+  stats: PerceptionStats | null;
+  lastReason: string | null;
+  lastSeq: number | null;
+  startedAtMs: number | null;
+  lastError: string | null;
+}
+
+interface PerceptionFrameEvent {
+  seq: number;
+  monitorId: string;
+  width: number;
+  height: number;
+  sourceWidth: number;
+  sourceHeight: number;
+  backend: string;
+  captureMs: number;
+  encodeMs: number;
+  jpegBytes: number;
+  reason: string;
+  diff: number;
+  stats: PerceptionStats;
+  capturedAtMs: number;
+  dataUrl: string;
+}
+
+interface PerceptionEnded {
+  ok: boolean;
+  error: string | null;
+  summary: {
+    framesSeen: number;
+    framesEmitted: number;
+    framesSkipped: number;
+    stopRequested: boolean;
+    durationMs: number;
+    backend: string | null;
+    stats: PerceptionStats;
+  } | null;
+}
+
 const isTauri = "__TAURI_INTERNALS__" in window;
 
 function byId<T extends HTMLElement>(id: string): T {
@@ -95,6 +155,13 @@ const captureBtn = byId<HTMLButtonElement>("capture-btn");
 const captureImage = byId<HTMLImageElement>("capture-image");
 const capturePlaceholder = byId<HTMLDivElement>("capture-placeholder");
 const captureMeta = byId<HTMLDivElement>("capture-meta");
+const liveBtn = byId<HTMLButtonElement>("live-btn");
+const liveBtnLabel = byId<HTMLSpanElement>("live-btn-label");
+const liveState = byId<HTMLSpanElement>("live-state");
+const liveStatusText = byId<HTMLSpanElement>("live-status-text");
+
+let perceptionRunning = false;
+let perceptionEventsReady = false;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -118,7 +185,7 @@ function mockAppInfo(): AppInfo {
       { id: "safety", label: "Safety gate fail-closed", status: "ready", detail: "Regras de risco, bloqueio de comandos destrutivos e confirmação humana." },
       { id: "provider", label: "DeepSeek vision payload + SSE", status: "ready", detail: "Payload multimodal, thinking desligado e decoder SSE incremental testados." },
       { id: "ocm", label: "Ponte opencode-master", status: "ready", detail: "Allowlist, execução sem shell e redação de segredos no CLI ocm." },
-      { id: "capture", label: "Captura Windows WGC + D3D11/GDI", status: "ready", detail: "Captura JPEG sob demanda validada (1920×1080 → 1280×720, WGC com fallback GDI). Loop contínuo change-gated é o próximo passo." },
+      { id: "capture", label: "Captura WGC/D3D11 + loop change-gated", status: "ready", detail: "Sessão WGC persistente (~4 fps, change gate + heartbeat) e captura sob demanda com fallback GDI; frames JPEG 1280 px apenas em memória." },
       { id: "input", label: "UI Automation + SendInput", status: "next", detail: "Próxima fase: ações em background e Drive com interrupção do usuário." },
       { id: "voice", label: "Voz WASAPI + STT", status: "planned", detail: "Fase 3: captura de áudio, transcrição parcial e barge-in." },
     ],
@@ -418,6 +485,173 @@ async function captureScreen(): Promise<void> {
   }
 }
 
+const REASON_LABELS: Record<string, string> = {
+  first: "primeiro frame",
+  changed: "mudança detectada",
+  heartbeat: "heartbeat",
+  stopped: "parada",
+  error: "erro",
+};
+
+function reasonLabel(reason: string): string {
+  return REASON_LABELS[reason] ?? reason;
+}
+
+function applyPerceptionState(running: boolean, text?: string): void {
+  perceptionRunning = running;
+  liveBtn.classList.toggle("running", running);
+  liveBtn.setAttribute("aria-pressed", String(running));
+  liveBtnLabel.textContent = running ? "Parar percepção" : "Iniciar percepção";
+  liveState.classList.remove("error");
+  liveState.classList.toggle("running", running);
+  liveState.textContent = running ? "Ao vivo" : "Parada";
+  if (text !== undefined) {
+    liveStatusText.textContent = text;
+  } else if (!running) {
+    liveStatusText.textContent =
+      "Percepção contínua parada · 4 fps change-gated · heartbeat 2 s";
+  }
+}
+
+function renderPerceptionFrame(frame: PerceptionFrameEvent): void {
+  captureImage.src = frame.dataUrl;
+  captureImage.hidden = false;
+  capturePlaceholder.hidden = true;
+
+  const backendText = frame.backend === "wgc" ? "WGC · D3D11" : "GDI · fallback";
+  const stats = frame.stats;
+  captureMeta.hidden = false;
+  captureMeta.innerHTML = `
+    <span class="meta-chip ${frame.backend === "wgc" ? "mint" : "amber"}">${backendText}</span>
+    <span class="meta-chip">${escapeHtml(frame.monitorId)}</span>
+    <span class="meta-chip">${frame.sourceWidth}×${frame.sourceHeight} → ${frame.width}×${frame.height}</span>
+    <span class="meta-chip">#${frame.seq} · ${escapeHtml(reasonLabel(frame.reason))}</span>
+    <span class="meta-chip">capture ${frame.captureMs} ms · encode ${frame.encodeMs} ms</span>
+    <span class="meta-chip">${stats.framesEmitted}/${stats.framesSeen} emitidos · ${stats.framesSkipped} ignorados</span>
+    <span class="meta-chip">diff ${frame.diff}</span>
+    <span class="meta-chip">${formatBytes(frame.jpegBytes)} JPEG</span>
+  `;
+
+  liveState.classList.remove("error");
+  liveState.classList.add("running");
+  liveState.textContent = "Ao vivo";
+  liveBtn.classList.add("running");
+  liveBtn.setAttribute("aria-pressed", "true");
+  liveBtnLabel.textContent = "Parar percepção";
+  perceptionRunning = true;
+  liveStatusText.textContent =
+    `#${frame.seq} ${reasonLabel(frame.reason)} · diff ${frame.diff} · ` +
+    `${stats.framesSeen} amostras · ${stats.framesEmitted} frames emitidos · ` +
+    `${stats.framesSkipped} ignorados · tick médio ${stats.avgTickMs.toFixed(1)} ms`;
+}
+
+async function setupPerceptionEvents(): Promise<void> {
+  if (!isTauri || perceptionEventsReady) return;
+  perceptionEventsReady = true;
+  try {
+    await listen<PerceptionFrameEvent>("perception://frame", (event) => {
+      renderPerceptionFrame(event.payload);
+    });
+    await listen<PerceptionEnded>("perception://ended", (event) => {
+      const ended = event.payload;
+      void invoke<PerceptionStatus>("get_perception_status")
+        .then((status) => {
+          // Ignore a late `ended` event if a newer session is already running.
+          if (status.running) return;
+          if (ended.ok) {
+            const summary = ended.summary;
+            applyPerceptionState(
+              false,
+              summary
+                ? `Sessão encerrada · ${summary.framesEmitted}/${summary.framesSeen} frames emitidos em ${(summary.durationMs / 1000).toFixed(1)} s`
+                : "Percepção contínua parada",
+            );
+          } else {
+            applyPerceptionState(false, ended.error ?? "Falha na captura contínua");
+            liveState.classList.add("error");
+            liveState.textContent = "Erro";
+            showToast(`Percepção parada: ${ended.error ?? "erro desconhecido"}`);
+          }
+        })
+        .catch(() => {
+          applyPerceptionState(false);
+        });
+    });
+  } catch (error) {
+    perceptionEventsReady = false;
+    showToast(`Não foi possível assinar eventos de percepção: ${String(error)}`);
+  }
+}
+
+async function restorePerception(): Promise<void> {
+  if (!isTauri) return;
+  try {
+    const status = await invoke<PerceptionStatus>("get_perception_status");
+    if (status.running) {
+      applyPerceptionState(
+        true,
+        `Sessão ativa · ${status.fps} fps · ${status.backend ?? "iniciando"} · change gate ${status.changeThreshold} · heartbeat ${status.heartbeatMs} ms`,
+      );
+      const latest = await invoke<PerceptionFrameEvent | null>("get_latest_frame");
+      if (latest) {
+        renderPerceptionFrame(latest);
+      }
+    } else if (status.lastError) {
+      liveState.classList.add("error");
+      liveState.textContent = "Erro";
+      liveStatusText.textContent = status.lastError;
+    } else if (status.stats) {
+      liveStatusText.textContent =
+        `Última sessão: ${status.stats.framesEmitted}/${status.stats.framesSeen} frames emitidos · tick médio ${status.stats.avgTickMs.toFixed(1)} ms`;
+    }
+  } catch (error) {
+    showToast(`Não foi possível ler o estado da percepção: ${String(error)}`);
+  }
+}
+
+async function togglePerception(): Promise<void> {
+  if (!isTauri) {
+    showToast("A percepção contínua só funciona dentro do app Tauri no Windows.");
+    return;
+  }
+  liveBtn.disabled = true;
+  try {
+    if (perceptionRunning) {
+      const status = await invoke<PerceptionStatus>("stop_perception");
+      applyPerceptionState(
+        false,
+        status.stats
+          ? `Percepção contínua parada · ${status.stats.framesEmitted}/${status.stats.framesSeen} frames emitidos · ${status.stats.framesSkipped} ignorados`
+          : "Percepção contínua parada",
+      );
+      return;
+    }
+    applyPerceptionState(true, "Iniciando sessão WGC/D3D11 e aguardando o primeiro frame...");
+    try {
+      const status = await invoke<PerceptionStatus>("start_perception", {
+        config: {
+          fps: 4,
+          maxEdge: 1280,
+          jpegQuality: 78,
+          changeThreshold: 4,
+          heartbeatMs: 2000,
+        },
+      });
+      applyPerceptionState(
+        status.running,
+        `Sessão ativa · ${status.fps} fps · change gate ${status.changeThreshold} · heartbeat ${status.heartbeatMs} ms`,
+      );
+    } catch (error) {
+      applyPerceptionState(false, `Falha ao iniciar: ${String(error)}`);
+      liveState.classList.add("error");
+      liveState.textContent = "Erro";
+      showToast(`Falha ao iniciar percepção: ${String(error)}`);
+    }
+  } finally {
+    liveBtn.disabled = false;
+  }
+}
+
 async function bootstrap(): Promise<void> {
   try {
     const info = isTauri
@@ -429,12 +663,14 @@ async function bootstrap(): Promise<void> {
     showToast(`Não foi possível ler o estado do app: ${String(error)}`);
   }
   void checkOcm();
+  void setupPerceptionEvents().then(restorePerception);
 }
 
 sendBtn.addEventListener("click", () => void runDryRun());
 previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
 captureBtn.addEventListener("click", () => void captureScreen());
+liveBtn.addEventListener("click", () => void togglePerception());
 
 promptInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {

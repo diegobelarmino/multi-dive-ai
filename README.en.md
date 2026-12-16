@@ -43,8 +43,8 @@ or voice, watches the screen continuously, acts safely, and talks to cloud model
 ## Current status (work in progress)
 
 - **Phase 0 complete:** Rust core, fail-closed safety gate, DeepSeek payload/SSE, allow-listed/redacted OCM bridge, elegant Tauri UI, CI, NSIS (~2.2 MiB) and MSI (~3.3 MiB) installers.
-- **Phase 1 in progress:** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, in-memory 1280 px JPEG and in-app preview validated on a 1920×1080 desktop; change gate, frame ring and downscale implemented and tested.
-- **Next:** persistent WGC session (~4 fps change-gated), DeepSeek `deepseek-flash` streaming dry-run loop, UI Automation, native overlay and voice.
+- **Phase 1 in progress:** real **Windows Graphics Capture + D3D11** capture with **GDI** fallback, **persistent WGC session** and **change-gated loop (~4 fps + heartbeat)** validated on a 1920×1080 desktop; release steady-state capture ~3 ms + encode ~6 ms per emitted frame (~1 ms average tick). The UI includes on-demand preview and **live continuous perception** with telemetry, all in memory.
+- **Next:** DeepSeek `deepseek-flash` streaming dry-run loop (real HTTP/SSE transport), UI Automation, native overlay and voice.
 
 ## Documentation
 

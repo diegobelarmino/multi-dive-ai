@@ -31,8 +31,9 @@ code comments, commit messages, and technical docs are in English unless noted.
 - `crates/mda-platform` — portable traits for capture, input, accessibility, audio, overlay,
   secret storage and process integration
 - `crates/mda-win` — Windows perception backend: WGC + D3D11 staging, GDI fallback,
-  BGRA→JPEG downscale, change-gated luma thumbnails and latest-frame-wins ring buffer
-  (pure pipeline logic stays platform-independent and unit-tested)
+  persistent change-gated capture loop (`run_capture_stream`), BGRA→JPEG downscale,
+  luma-thumbnail change gate and latest-frame-wins ring buffer (pure pipeline logic
+  stays platform-independent and unit-tested)
 - `docs/` — architecture, clean-room record and roadmap (PT + EN where applicable)
 
 ## opencode-master usage
