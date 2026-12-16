@@ -47,8 +47,21 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "canvas",
 ];
 
-/// Commands that are allowed for introspection but can also mutate state.
-const MIXED_COMMANDS: &[&str] = &["skills", "rules", "mcp", "worktree"];
+/// Read-only subcommands allowed without approval for mixed commands.
+const SAFE_READ_SUBCOMMANDS: &[&str] = &[
+    "list", "show", "status", "inspect", "current", "doctor", "detect", "help", "version",
+];
+
+/// Flags that are safe on read-only mixed commands.
+const SAFE_READ_FLAGS: &[&str] = &[
+    "--json",
+    "--all",
+    "--verbose",
+    "-v",
+    "--help",
+    "-h",
+    "--version",
+];
 
 const MUTATING_SUBCOMMANDS: &[&str] = &[
     "add",
@@ -98,33 +111,29 @@ pub fn classify_args(args: &[String]) -> OcmAccess {
         };
     }
 
-    if command == "rules" || command == "skills" || command == "mcp" {
-        if lowered
-            .iter()
-            .skip(1)
-            .any(|a| MUTATING_SUBCOMMANDS.contains(&a.as_str()))
-        {
-            return OcmAccess::RequiresApproval;
+    if matches!(command, "rules" | "skills" | "mcp" | "worktree") {
+        // Bare command prints help/usage; any explicit subcommand must be on
+        // the read-only allow-list and trailing flags must be read-only too.
+        // Unknown subcommands/flags fail closed to RequiresApproval.
+        let rest = &lowered[1..];
+        if rest.is_empty() {
+            return OcmAccess::Allow;
         }
-        return OcmAccess::Allow;
-    }
-
-    if command == "worktree" {
-        if lowered
-            .iter()
-            .skip(1)
-            .any(|a| MUTATING_SUBCOMMANDS.contains(&a.as_str()))
-        {
-            return OcmAccess::RequiresApproval;
+        let first_safe = SAFE_READ_SUBCOMMANDS.contains(&rest[0].as_str());
+        let trailing_safe = rest[1..].iter().all(|arg| {
+            if arg.starts_with('-') {
+                SAFE_READ_FLAGS.contains(&arg.as_str())
+            } else {
+                !MUTATING_SUBCOMMANDS.contains(&arg.as_str())
+            }
+        });
+        if first_safe && trailing_safe {
+            return OcmAccess::Allow;
         }
-        return OcmAccess::Allow;
+        return OcmAccess::RequiresApproval;
     }
 
     if READ_ONLY_COMMANDS.contains(&command) {
-        return OcmAccess::Allow;
-    }
-
-    if MIXED_COMMANDS.contains(&command) {
         return OcmAccess::Allow;
     }
 
@@ -266,6 +275,29 @@ mod tests {
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn mixed_commands_fail_closed_for_unknown_subcommands_and_flags() {
+        assert_eq!(
+            classify_args(&args(&["skills", "list", "--json"])),
+            OcmAccess::Allow
+        );
+        assert_eq!(classify_args(&args(&["rules"])), OcmAccess::Allow);
+        for items in [
+            vec!["skills", "import", "x"],
+            vec!["rules", "list", "--enable"],
+            vec!["mcp", "apply", "preset"],
+            vec!["worktree", "switch", "other"],
+            vec!["skills", "profile", "full"],
+            vec!["rules", "list", "remove"],
+        ] {
+            assert_eq!(
+                classify_args(&args(&items)),
+                OcmAccess::RequiresApproval,
+                "expected approval for {items:?}"
+            );
+        }
     }
 
     #[test]
