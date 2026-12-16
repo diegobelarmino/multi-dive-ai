@@ -62,7 +62,7 @@ tokens are not used: releases use **Trusted Publishing (OIDC)**.
    - Organization or user: `diegobelarmino`
    - Repository: `multi-dive-ai`
    - Workflow filename: `publish-npm.yml`
-   - Environment name: leave empty
+   - Environment name: `npm`
 3. **Following releases:** publish a GitHub Release (or run the `Publish npm` workflow
    manually). `.github/workflows/publish-npm.yml` builds `dist/` and runs
    `npm publish --provenance --access public` using OIDC (`id-token: write`), with no npm

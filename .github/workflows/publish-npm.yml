@@ -17,13 +17,18 @@ jobs:
   publish:
     if: github.repository == 'diegobelarmino/multi-dive-ai'
     runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/multi-dive-ai
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
-          cache: npm
+          package-manager-cache: false
+      - name: Install latest npm
+        run: npm install -g npm@latest
       - name: Install frontend dependencies
         run: npm ci
       - name: Build frontend
