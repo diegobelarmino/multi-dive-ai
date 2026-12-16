@@ -92,10 +92,12 @@ fn normalize_excluded_apps(apps: &[String]) -> Result<Vec<String>, String> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.chars().any(|ch| ch.is_control() || ch == '/' || ch == '\\') {
+        if trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch == '/' || ch == '\\')
+        {
             return Err(
-                "Informe apenas o nome do executável (ex.: notepad.exe), sem caminho."
-                    .to_string(),
+                "Informe apenas o nome do executável (ex.: notepad.exe), sem caminho.".to_string(),
             );
         }
         if trimmed.chars().count() > MAX_EXCLUDED_APP_CHARS {
@@ -210,11 +212,7 @@ fn get_privacy_status(state: State<AppState>) -> PrivacyStatus {
 }
 
 #[tauri::command]
-fn set_private_mode(
-    enabled: bool,
-    app: AppHandle,
-    state: State<AppState>,
-) -> PrivacyStatus {
+fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> PrivacyStatus {
     if let Ok(mut mode) = state.privacy.private_mode.lock() {
         *mode = enabled;
     }
@@ -2959,8 +2957,7 @@ async fn execute_plan_step(
     let started = Instant::now();
     if is_private_mode(&state) {
         return Err(
-            "Modo privado ativo: execução bloqueada. Desative o modo privado primeiro."
-                .to_string(),
+            "Modo privado ativo: execução bloqueada. Desative o modo privado primeiro.".to_string(),
         );
     }
     let execution = state.execution.clone();
@@ -3420,11 +3417,16 @@ mod tests {
             vec!["/usr/bin/app".to_string()],
             vec!["bad\nname".to_string()],
         ] {
-            assert!(normalize_excluded_apps(&bad).is_err(), "expected error for {bad:?}");
+            assert!(
+                normalize_excluded_apps(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
         }
         let too_long = vec!["a".repeat(MAX_EXCLUDED_APP_CHARS + 1)];
         assert!(normalize_excluded_apps(&too_long).is_err());
-        let too_many: Vec<String> = (0..=MAX_EXCLUDED_APPS).map(|i| format!("app{i}.exe")).collect();
+        let too_many: Vec<String> = (0..=MAX_EXCLUDED_APPS)
+            .map(|i| format!("app{i}.exe"))
+            .collect();
         assert!(normalize_excluded_apps(&too_many).is_err());
     }
 
@@ -4144,12 +4146,9 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop session"]
     fn capture_command_works_on_a_real_desktop() {
-        let preview = tauri::async_runtime::block_on(capture_screen_preview_impl(
-            None,
-            Some(1280),
-            Some(78),
-        ))
-        .expect("capture should succeed on an interactive desktop");
+        let preview =
+            tauri::async_runtime::block_on(capture_screen_preview_impl(None, Some(1280), Some(78)))
+                .expect("capture should succeed on an interactive desktop");
         assert!(preview.width <= 1280);
         assert!(preview.height <= 1280);
         assert!(preview.jpeg_bytes > 512);

@@ -88,12 +88,7 @@ impl ExternalTarget {
     }
 
     #[doc(hidden)]
-    pub fn for_test_with_process(
-        handle: isize,
-        pid: u32,
-        title: &str,
-        process_name: &str,
-    ) -> Self {
+    pub fn for_test_with_process(handle: isize, pid: u32, title: &str, process_name: &str) -> Self {
         Self {
             handle,
             pid,
