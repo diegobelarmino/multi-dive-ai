@@ -11,3 +11,9 @@ description = "DeepSeek/OpenAI-compatible request payloads and incremental SSE d
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "time", "macros"] }

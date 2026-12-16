@@ -23,6 +23,15 @@ impl SseDecoder {
         Self::default()
     }
 
+    /// Bytes currently retained across the partial line buffer, pending
+    /// `data:` lines and event name. Used by the HTTP client to bound memory
+    /// growth on hostile streams.
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffer.len()
+            + self.data_lines.iter().map(String::len).sum::<usize>()
+            + self.event_name.as_ref().map_or(0, String::len)
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
@@ -191,6 +200,19 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event.as_deref(), Some("message"));
         assert_eq!(events[0].data, "hi");
+    }
+
+    #[test]
+    fn buffered_bytes_tracks_partial_and_data_lines() {
+        let mut decoder = SseDecoder::new();
+        assert_eq!(decoder.buffered_bytes(), 0);
+        assert!(decoder.push(b"data: par").is_empty());
+        assert_eq!(decoder.buffered_bytes(), b"data: par".len());
+        assert!(decoder.push(b"tial\n").is_empty());
+        assert_eq!(decoder.buffered_bytes(), "partial".len());
+        let events = decoder.push(b"data: second\n\n");
+        assert_eq!(events.len(), 1);
+        assert_eq!(decoder.buffered_bytes(), 0);
     }
 
     #[test]

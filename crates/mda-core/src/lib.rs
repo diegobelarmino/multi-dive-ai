@@ -224,19 +224,27 @@ impl Action {
                         .join("+")
                 })
             });
-        let amount = ["amount", "delta", "steps"]
+        let raw_amount = ["amount", "delta", "steps"]
             .iter()
             .find_map(|key| obj.get(*key).and_then(|v| v.as_i64()))
-            .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
-            .or_else(|| {
-                obj.get("direction").and_then(|v| v.as_str()).map(|dir| {
-                    if dir.eq_ignore_ascii_case("down") {
-                        -3
-                    } else {
-                        3
-                    }
+            .map(|v| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+        let direction = obj.get("direction").and_then(|v| v.as_str());
+        let amount = match (direction, raw_amount) {
+            (Some(dir), Some(existing)) => {
+                let magnitude = existing.unsigned_abs().min(i32::MAX as u32) as i32;
+                Some(if dir.eq_ignore_ascii_case("down") {
+                    -magnitude
+                } else {
+                    magnitude
                 })
-            });
+            }
+            (Some(dir), None) => Some(if dir.eq_ignore_ascii_case("down") {
+                -3
+            } else {
+                3
+            }),
+            (None, existing) => existing,
+        };
         let reason = ["reason", "explanation"]
             .iter()
             .find_map(|key| obj.get(*key).and_then(|v| v.as_str()))
@@ -317,6 +325,28 @@ mod tests {
             NormalizedPoint::new(1001, 10),
             Err(CoreError::CoordinateOutOfRange { x: 1001, y: 10 })
         );
+    }
+
+    #[test]
+    fn scroll_direction_overrides_amount_sign() {
+        let down = Action::from_value(
+            &serde_json::json!({"action": "scroll", "direction": "down", "amount": 3}),
+        )
+        .unwrap();
+        assert_eq!(down.amount, Some(-3));
+        let up = Action::from_value(
+            &serde_json::json!({"action": "scroll", "direction": "up", "amount": -4}),
+        )
+        .unwrap();
+        assert_eq!(up.amount, Some(4));
+        let negative = Action::from_value(
+            &serde_json::json!({"action": "scroll", "direction": "down", "amount": -5}),
+        )
+        .unwrap();
+        assert_eq!(negative.amount, Some(-5));
+        let plain =
+            Action::from_value(&serde_json::json!({"action": "scroll", "amount": 7})).unwrap();
+        assert_eq!(plain.amount, Some(7));
     }
 
     #[test]

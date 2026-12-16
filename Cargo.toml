@@ -4,6 +4,7 @@ members = [
   "crates/mda-core",
   "crates/mda-safety",
   "crates/mda-provider",
+  "crates/mda-session",
   "crates/mda-ocm",
   "crates/mda-platform",
   "crates/mda-win",

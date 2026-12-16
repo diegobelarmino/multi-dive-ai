@@ -124,10 +124,16 @@
                 </span>
                 <span class="hint-chip">Shift+Enter nova linha</span>
               </div>
-              <button class="send-btn" id="send-btn" type="button">
-                <span>Analisar intenção</span>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 14-7-4.5 14-3-5.5L5 12Z" stroke-linejoin="round"/></svg>
-              </button>
+              <div class="composer-actions">
+                <button class="plan-btn" id="plan-btn" type="button" disabled>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.5l-1.9-5.7L4.5 10.9 10.1 9 12 3.5Z" stroke-linejoin="round"/><path d="M18.5 15.5 19.4 18l2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9.9-2.5Z" stroke-linejoin="round"/></svg>
+                  <span>Plano DeepSeek</span>
+                </button>
+                <button class="send-btn" id="send-btn" type="button">
+                  <span>Analisar intenção</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m5 12 14-7-4.5 14-3-5.5L5 12Z" stroke-linejoin="round"/></svg>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -156,6 +162,53 @@
               <span>Prévia redigida</span>
               <code id="redacted-preview"></code>
             </div>
+          </div>
+        </section>
+
+        <section class="plan-card" id="plan-section">
+          <div class="plan-head">
+            <div class="plan-title">
+              <div class="card-icon mint">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5v7A2.5 2.5 0 0 1 17.5 17H11l-4.5 3v-3H6.5A2.5 2.5 0 0 1 4 14.5v-7Z" stroke-linejoin="round"/><path d="M8.5 9.5h7M8.5 12.5h4.5" stroke-linecap="round"/></svg>
+              </div>
+              <div>
+                <span class="eyebrow">Fase 1 · raciocínio em nuvem</span>
+                <h2>Plano dry-run com DeepSeek</h2>
+                <p>Envia o frame mais recente + seu pedido ao <code>deepseek-flash</code> em streaming SSE, com <code>thinking: disabled</code>. Cada ação é classificada pelo safety gate — nada é executado.</p>
+              </div>
+            </div>
+            <div class="plan-state-wrap">
+              <span class="plan-state" id="plan-state">Parado</span>
+              <span class="model-note" id="plan-model-note">deepseek-flash · vision</span>
+            </div>
+          </div>
+
+          <div class="plan-controls">
+            <label class="plan-toggle" for="plan-shot-switch">
+              <input type="checkbox" id="plan-shot-switch" />
+              <span class="plan-toggle-track" aria-hidden="true"><span class="plan-toggle-thumb"></span></span>
+              <span>Anexar frame da tela (opt-in)</span>
+            </label>
+            <span class="plan-hint" id="plan-hint">Usa o pedido escrito no campo acima</span>
+            <button class="ghost-btn plan-cancel-btn" id="plan-cancel-btn" type="button" disabled>Cancelar</button>
+          </div>
+
+          <div class="plan-empty" id="plan-empty">
+            <div class="plan-empty-art" aria-hidden="true">
+              <span class="plan-orbit"></span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M12 3.5 13.9 9l5.6 1.9-5.6 1.9L12 18.5l-1.9-5.7L4.5 10.9 10.1 9 12 3.5Z" stroke-linejoin="round"/></svg>
+            </div>
+            <div>
+              <strong>Nenhum plano gerado ainda</strong>
+              <span>Digite um objetivo no compositor acima e clique em <em>Plano DeepSeek</em>. O plano chega em streaming, vira uma lista de passos revisados pela política e fica só em memória.</span>
+            </div>
+          </div>
+
+          <ol class="plan-steps" id="plan-steps" aria-live="polite"></ol>
+
+          <div class="plan-result" id="plan-result" hidden>
+            <p class="plan-narrative" id="plan-narrative"></p>
+            <div class="plan-summary" id="plan-summary"></div>
           </div>
         </section>
 

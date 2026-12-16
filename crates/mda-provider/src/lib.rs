@@ -8,14 +8,18 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
+pub mod client;
+pub mod client_async;
 pub mod sse;
 
+pub use client::{DeepSeekClient, StreamAction};
+pub use client_async::DeepSeekAsyncClient;
 pub use sse::{parse_stream_chunk, SseDecoder, SseEvent, StreamChunk, StreamDelta};
 
 pub const DEFAULT_DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
 pub const DEFAULT_DEEPSEEK_MODEL: &str = "deepseek-flash";
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum ProviderError {
     #[error("model `{0}` does not support image input and cannot plan screen actions")]
     TextOnlyModel(String),
@@ -27,6 +31,10 @@ pub enum ProviderError {
     Api(String),
     #[error("invalid streaming JSON: {0}")]
     InvalidJson(String),
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("HTTP {status}: {body}")]
+    Http { status: u16, body: String },
 }
 
 /// DeepSeek configuration. `Debug` redacts the API key.
@@ -83,7 +91,7 @@ impl DeepSeekConfig {
 
     pub fn validate(&self) -> Result<(), ProviderError> {
         let base = self.base_url.trim();
-        if !base.starts_with("https://") {
+        if !is_allowed_base_url(base) {
             return Err(ProviderError::InvalidBaseUrl(self.base_url.clone()));
         }
         ensure_screen_model(&self.model)?;
@@ -99,6 +107,55 @@ impl DeepSeekConfig {
 
     pub fn chat_completions_url(&self) -> String {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+}
+
+/// Remote providers must use HTTPS. Plain HTTP is accepted only for loopback
+/// gateways used in local development and tests.
+fn is_allowed_base_url(base: &str) -> bool {
+    if let Some(rest) = base.strip_prefix("https://") {
+        return !rest.trim_matches('/').is_empty();
+    }
+    let Some(rest) = base.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((host, after)) = stripped.split_once(']') else {
+            return false;
+        };
+        let host = format!("[{host}]");
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return false,
+            },
+        };
+        (host, port)
+    } else {
+        match authority.split_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (authority.to_string(), None),
+        }
+    };
+    let is_loopback_host = matches!(
+        host.to_ascii_lowercase().as_str(),
+        "127.0.0.1" | "localhost" | "[::1]"
+    );
+    if !is_loopback_host {
+        return false;
+    }
+    match port {
+        None => true,
+        Some(port) => {
+            !port.is_empty()
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|p| p > 0)
+        }
     }
 }
 
@@ -389,6 +446,40 @@ mod tests {
             vision_models_from_listing(&listing),
             vec!["deepseek-flash".to_string()]
         );
+    }
+
+    #[test]
+    fn validates_loopback_http_but_rejects_remote_http() {
+        let mut config = DeepSeekConfig {
+            api_key: Some("test-key".to_string()),
+            ..DeepSeekConfig::default()
+        };
+        for base in [
+            "http://127.0.0.1",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:3000/chat/completions",
+            "http://[::1]:9000/v1",
+        ] {
+            config.base_url = base.to_string();
+            assert!(config.validate().is_ok(), "expected allowed: {base}");
+        }
+        for base in [
+            "http://api.deepseek.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com:8080",
+            "http://user@localhost:8080",
+            "http://localhost:notaport",
+            "ftp://127.0.0.1",
+            "https://",
+        ] {
+            config.base_url = base.to_string();
+            assert_eq!(
+                config.validate(),
+                Err(ProviderError::InvalidBaseUrl(base.to_string())),
+                "expected rejected: {base}"
+            );
+        }
     }
 
     #[test]

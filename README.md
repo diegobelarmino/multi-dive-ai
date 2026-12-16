@@ -33,9 +33,9 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 | --- | --- |
 | App desktop | Tauri 2 + WebView2 (Windows), WKWebView/WebKitGTK no futuro |
 | Frontend | Vite + TypeScript puro + CSS próprio (sem framework pesado) |
-| Núcleo | Workspace Rust (`mda-core`, `mda-safety`, `mda-provider`, `mda-ocm`, `mda-platform`) |
+| Núcleo | Workspace Rust (`mda-core`, `mda-safety`, `mda-provider`, `mda-session`, `mda-ocm`, `mda-platform`, `mda-win`) |
 | Windows | `windows` crate: WGC/D3D11, UI Automation, SendInput, WASAPI, WIC |
-| Modelos | DeepSeek Chat Completions SSE (`deepseek-flash`, visão, thinking off) |
+| Modelos | DeepSeek Chat Completions SSE (`deepseek-flash`, visão, thinking off); clientes HTTP/SSE em `ureq` + rustls (bloqueante) e `reqwest` + rustls/tokio (assíncrono cancelável no plano) |
 | Voz | WASAPI + STT local opcional (Whisper/ONNX) ou DeepSeek ASR |
 | MCP | Servidor local stdio/HTTP com token bearer, mesmo safety gate |
 | Segredos | Windows Credential Manager / DPAPI; env `DEEPSEEK_API_KEY` também suportada |
@@ -44,7 +44,8 @@ nuvem como **DeepSeek** — além de controlar o **opencode-master**.
 
 - **Fase 0 concluída:** núcleo Rust, safety gate fail-closed, payload/SSE DeepSeek, ponte OCM com allowlist/redação, UI Tauri elegante, CI e instaladores NSIS (~2,2 MiB) / MSI (~3,3 MiB).
 - **Fase 1 em andamento:** captura real **Windows Graphics Capture + D3D11** com fallback **GDI**, **sessão WGC persistente** e **loop change-gated (~4 fps + heartbeat)** validados em desktop 1920×1080; em release, captura estável em ~3 ms + encode ~6 ms por frame emitido (~1 ms de tick médio). UI tem prévia sob demanda e **percepção contínua ao vivo** com telemetria, tudo em memória.
-- **Próximos passos:** loop dry-run com `deepseek-flash` em streaming (transporte HTTP/SSE real), UI Automation, overlay nativo e voz.
+- **Planner dry-run DeepSeek:** transporte HTTP/SSE real (`mda-provider` + `mda-session`) com `deepseek-flash` em streaming via cliente assíncrono cancelável; o cartão **Plano dry-run com DeepSeek** mostra os passos e o veredito do safety gate (`allow`/`confirm`/`block`) sem executar nada, com screenshot **opt-in** (desligado por padrão), `Cancelar` responsivo (o stream é descartado em ~25 ms) e um plano por vez. Cancelar antes do envio não faz upload; frames nunca são gravados; a chave continua só em `DEEPSEEK_API_KEY`.
+- **Próximos passos:** UI de aprovação/confirmação + execução real (UI Automation/SendInput), overlay nativo, voz e UI/MCP do OCM.
 
 ## Estrutura inicial
 
@@ -56,6 +57,7 @@ multi-dive-ai/
 │  ├─ mda-core/            # Tipos, ações, respostas, coordenadas normalizadas
 │  ├─ mda-safety/          # Política de risco, regras Windows, confirmação fail-closed
 │  ├─ mda-provider/        # DeepSeek, payload multimodal, parser SSE incremental
+│  ├─ mda-session/         # Prompt do planner e loop dry-run em streaming (sem injetar input)
 │  ├─ mda-ocm/             # Ponte tipada/allowlist para o CLI do opencode-master
 │  ├─ mda-platform/        # Traits de captura, input, a11y, áudio, overlay, segredos
 │  └─ mda-win/             # WGC + D3D11 + fallback GDI, JPEG, change gate e frame ring
@@ -88,7 +90,9 @@ npm run tauri build  # Instalador Windows (NSIS/MSI)
 - Modelo de visão/planner: **`deepseek-flash`** (V4.1-Flash-1214, imagens + tool calls + JSON)
 - `deepseek-v4-pro` é texto-only e é rejeitado pelo planejador de tela.
 - Streaming SSE com `thinking: { "type": "disabled" }` para baixa latência.
-- Chave: variável `DEEPSEEK_API_KEY` ou Windows Credential Manager/DPAPI; nunca em arquivo do repositório.
+- Dois clientes HTTP/SSE reais com a mesma política: `DeepSeekClient` bloqueante (`ureq` 2 + rustls) e `DeepSeekAsyncClient` assíncrono (`reqwest` 0.12 rustls + tokio), usado pelo plano Tauri para descartar o stream em cancelamento/parada. HTTPS para hosts remotos e HTTP só em loopback, sem redirects, deadline total de 60 s no plano, limite de 2 MiB de resposta e 1 MiB de buffer SSE; erros sanitizados e truncados.
+- Chave: variável `DEEPSEEK_API_KEY` (somente env por enquanto; o cofre do Windows Credential Manager/DPAPI é passo futuro); nunca em arquivo do repositório.
+- **Plano dry-run:** só envia o objetivo (e, se o switch **opt-in** estiver ligado, um frame JPEG em memória) ao clicar em **Plano DeepSeek**. Cada ação planejada passa pelo safety gate e chega em streaming na lista de passos com risco e veredito; os eventos `plan://step` são correlacionados por execução (`planId`/`clientToken`) e deduplicados por sequência. Nada é injetado no desktop; cancelar antes do envio não faz upload. Um plano por vez, com `Cancelar`, e frames nunca são gravados.
 
 ## Integração com opencode-master
 

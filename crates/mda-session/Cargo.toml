@@ -1,0 +1,14 @@
+[package]
+name = "mda-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Streaming dry-run planning session and prompt builder for MultiDive AI"
+
+[dependencies]
+mda-core = { path = "../mda-core" }
+mda-safety = { path = "../mda-safety" }
+mda-provider = { path = "../mda-provider" }
+thiserror = { workspace = true }

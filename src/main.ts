@@ -159,9 +159,22 @@ const liveBtn = byId<HTMLButtonElement>("live-btn");
 const liveBtnLabel = byId<HTMLSpanElement>("live-btn-label");
 const liveState = byId<HTMLSpanElement>("live-state");
 const liveStatusText = byId<HTMLSpanElement>("live-status-text");
+const planBtn = byId<HTMLButtonElement>("plan-btn");
+const planCancelBtn = byId<HTMLButtonElement>("plan-cancel-btn");
+const planShotSwitch = byId<HTMLInputElement>("plan-shot-switch");
+const planState = byId<HTMLSpanElement>("plan-state");
+const planHint = byId<HTMLSpanElement>("plan-hint");
+const planSteps = byId<HTMLOListElement>("plan-steps");
+const planEmpty = byId<HTMLDivElement>("plan-empty");
+const planResult = byId<HTMLDivElement>("plan-result");
+const planNarrative = byId<HTMLParagraphElement>("plan-narrative");
+const planSummary = byId<HTMLDivElement>("plan-summary");
 
 let perceptionRunning = false;
 let perceptionEventsReady = false;
+let planRunning = false;
+let planEventsReady = false;
+let activePlanToken: string | null = null;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -261,7 +274,7 @@ function showToast(message: string): void {
 function riskClass(risk: string): string {
   if (risk === "destructive" || risk === "blocked") return "destructive";
   if (risk === "sensitive") return "sensitive";
-  return risk;
+  return "safe";
 }
 
 function applyPreviewState(previewOnly: boolean): void {
@@ -300,6 +313,10 @@ function renderAppInfo(info: AppInfo): void {
   providerNote.innerHTML = info.apiKeyPresent
     ? "Chave detectada no ambiente ou cofre do Windows. O app nunca exibe o valor; logs e saídas do OCM são redigidos."
     : "Defina <code>DEEPSEEK_API_KEY</code> ou salve a chave no Windows Credential Manager/DPAPI. O app não lê nem grava a chave em arquivos do repositório.";
+  if (!info.apiKeyPresent) {
+    planHint.textContent =
+      "Chave DeepSeek ausente — defina DEEPSEEK_API_KEY antes de gerar o plano";
+  }
 
   applyPreviewState(info.previewOnly);
 
@@ -485,6 +502,43 @@ async function captureScreen(): Promise<void> {
   }
 }
 
+interface PlanPoint {
+  x: number;
+  y: number;
+}
+
+interface PlanStepEvent {
+  planId: number;
+  clientToken: string;
+  sequence: number;
+  actionKind: string;
+  risk: "safe" | "sensitive" | "destructive" | "blocked" | string;
+  verdict: "allow" | "confirm" | "block" | string;
+  verdictReason: string | null;
+  point: PlanPoint | null;
+  text: string | null;
+  key: string | null;
+  amount: number | null;
+  reason: string | null;
+}
+
+interface PlanOutcome {
+  planId: number;
+  ok: boolean;
+  error: string | null;
+  cancelled: boolean;
+  screenshotAttached: boolean;
+  model: string;
+  durationMs: number;
+  steps: PlanStepEvent[];
+  narrative: string;
+  finishReason: string | null;
+  sawDoneMarker: boolean;
+  truncated: boolean;
+  stoppedByCallback: boolean;
+  chunks: number;
+}
+
 const REASON_LABELS: Record<string, string> = {
   first: "primeiro frame",
   changed: "mudança detectada",
@@ -652,6 +706,289 @@ async function togglePerception(): Promise<void> {
   }
 }
 
+const RISK_LABELS: Record<string, string> = {
+  safe: "seguro",
+  sensitive: "sensível",
+  destructive: "destrutivo",
+  blocked: "bloqueado",
+};
+
+const VERDICT_LABELS: Record<string, string> = {
+  allow: "Permitido",
+  confirm: "Confirmação",
+  block: "Bloqueado",
+};
+
+function truncateText(value: string, max: number): string {
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function describePlanStep(step: PlanStepEvent): string {
+  const point = step.point ? `em ${step.point.x}, ${step.point.y}` : "";
+  switch (step.actionKind) {
+    case "click":
+      return `Clique ${point}`.trim();
+    case "double_click":
+      return `Duplo clique ${point}`.trim();
+    case "right_click":
+      return `Clique direito ${point}`.trim();
+    case "move":
+      return `Mover ponteiro para ${point.replace(/^em /, "")}`;
+    case "type":
+      return `Digitar “${truncateText(step.text ?? "", 120)}”`;
+    case "key":
+      return `Pressionar tecla ${step.key ?? ""}`;
+    case "hotkey":
+      return `Atalho ${step.key ?? ""}`;
+    case "scroll": {
+      const amount = step.amount ?? 0;
+      return `Rolar ${point} (${amount < 0 ? "para baixo" : "para cima"}, ${Math.abs(amount)})`.trim();
+    }
+    case "wait":
+      return `Aguardar ${step.amount ?? 0} ms`;
+    case "done":
+      return "Concluir objetivo";
+    case "ask":
+      return "Perguntar ao usuário";
+    default:
+      return step.actionKind;
+  }
+}
+
+function appendPlanStep(step: PlanStepEvent): void {
+  const parts: string[] = [];
+  if (step.point) {
+    parts.push(`ponto <code>${step.point.x}, ${step.point.y}</code>`);
+  }
+  if (step.text) {
+    parts.push(`texto <code>${escapeHtml(truncateText(step.text, 240))}</code>`);
+  }
+  if (step.key) {
+    parts.push(`tecla <code>${escapeHtml(step.key)}</code>`);
+  }
+  if (step.amount !== null) {
+    parts.push(`quantidade <code>${step.amount}</code>`);
+  }
+  if (step.reason) {
+    parts.push(`motivo <code>${escapeHtml(truncateText(step.reason, 180))}</code>`);
+  }
+  if (step.verdictReason) {
+    parts.push(escapeHtml(step.verdictReason));
+  }
+
+  const item = document.createElement("li");
+  item.className = "plan-step";
+  item.dataset.verdict = step.verdict;
+  item.dataset.sequence = String(step.sequence);
+  item.innerHTML = `
+    <span class="plan-step-index">${step.sequence}</span>
+    <div class="plan-step-main">
+      <div class="plan-step-title">
+        <span class="plan-step-kind">${escapeHtml(step.actionKind)}</span>
+        <span>${escapeHtml(describePlanStep(step))}</span>
+      </div>
+      ${parts.length ? `<p class="plan-step-detail">${parts.join(" · ")}</p>` : ""}
+    </div>
+    <div class="plan-step-badges">
+      <span class="risk-badge ${riskClass(step.risk)}">${escapeHtml(RISK_LABELS[step.risk] ?? step.risk)}</span>
+      <span class="verdict-pill ${escapeHtml(step.verdict)}">${escapeHtml(VERDICT_LABELS[step.verdict] ?? step.verdict)}</span>
+    </div>
+  `;
+  planSteps.appendChild(item);
+}
+
+function setPlanRunningUi(running: boolean): void {
+  planRunning = running;
+  planBtn.disabled = running;
+  planCancelBtn.disabled = !running;
+  planShotSwitch.disabled = running;
+  const label = planBtn.querySelector("span");
+  if (label) {
+    label.textContent = running ? "Gerando plano..." : "Plano DeepSeek";
+  }
+  if (running) {
+    planState.className = "plan-state running";
+    planState.textContent = "Planejando";
+    planEmpty.hidden = true;
+    planResult.hidden = true;
+    planResult.dataset.ok = "true";
+    planSteps.innerHTML = "";
+    planNarrative.textContent = "";
+    planSummary.innerHTML = "";
+    planHint.textContent = "Streaming de deepseek-flash · classificando ações...";
+  }
+}
+
+function finishPlanUi(status: "done" | "error", hint: string): void {
+  planRunning = false;
+  planBtn.disabled = false;
+  planCancelBtn.disabled = true;
+  planShotSwitch.disabled = false;
+  const label = planBtn.querySelector("span");
+  if (label) {
+    label.textContent = "Plano DeepSeek";
+  }
+  planState.className = `plan-state ${status === "done" ? "done" : "error"}`;
+  planState.textContent = status === "done" ? "Concluído" : "Erro";
+  planHint.textContent = hint;
+}
+
+function renderPlanError(message: string): void {
+  planResult.hidden = false;
+  planResult.dataset.ok = "false";
+  planNarrative.textContent = message;
+  planSummary.innerHTML = "";
+  planNarrative.className = "plan-error";
+}
+
+function renderPlanOutcome(outcome: PlanOutcome): void {
+  planNarrative.className = "plan-narrative";
+  planSteps.innerHTML = "";
+  for (const step of outcome.steps) {
+    appendPlanStep(step);
+  }
+  const counts = { allow: 0, confirm: 0, block: 0 };
+  for (const step of outcome.steps) {
+    if (step.verdict === "allow") counts.allow += 1;
+    else if (step.verdict === "confirm") counts.confirm += 1;
+    else counts.block += 1;
+  }
+  planResult.hidden = false;
+  planResult.dataset.ok = String(outcome.ok);
+  if (!outcome.ok) {
+    planNarrative.className = "plan-error";
+    planNarrative.textContent = outcome.error ?? "Falha ao gerar o plano.";
+  } else {
+    planNarrative.className = "plan-narrative";
+    planNarrative.textContent = outcome.narrative.trim()
+      ? truncateText(outcome.narrative.trim(), 2400)
+      : "O modelo não retornou texto narrativo — apenas o plano JSON.";
+  }
+
+  const chips: string[] = [
+    `<span class="meta-chip">${outcome.steps.length} passos</span>`,
+    `<span class="meta-chip mint">${counts.allow} permitidos</span>`,
+    `<span class="meta-chip amber">${counts.confirm} confirmação</span>`,
+    `<span class="meta-chip">${counts.block} bloqueados</span>`,
+    `<span class="meta-chip">${outcome.screenshotAttached ? "com frame" : "sem frame"}</span>`,
+    `<span class="meta-chip">${outcome.durationMs} ms</span>`,
+    `<span class="meta-chip">${escapeHtml(outcome.model)}</span>`,
+  ];
+  if (outcome.cancelled) chips.push('<span class="meta-chip amber">cancelado</span>');
+  if (outcome.truncated) chips.push('<span class="meta-chip amber">truncado no limite</span>');
+  if (outcome.stoppedByCallback) chips.push('<span class="meta-chip">parado pela UI</span>');
+  if (outcome.finishReason) {
+    chips.push(`<span class="meta-chip">finish: ${escapeHtml(outcome.finishReason)}</span>`);
+  }
+  planSummary.innerHTML = chips.join("");
+
+  if (!outcome.ok) {
+    finishPlanUi("error", outcome.error ?? "Falha ao gerar plano dry-run.");
+  } else if (outcome.cancelled) {
+    finishPlanUi(
+      "done",
+      `Plano cancelado · ${outcome.steps.length} passo(s) recebidos · nada foi executado`,
+    );
+  } else if (outcome.truncated) {
+    finishPlanUi(
+      "done",
+      `Plano truncado no limite · ${outcome.steps.length} passo(s) · nada foi executado`,
+    );
+  } else {
+    finishPlanUi(
+      "done",
+      `Plano concluído em ${outcome.durationMs} ms · ${outcome.steps.length} passo(s) · nada foi executado`,
+    );
+  }
+}
+
+async function setupPlanEvents(): Promise<void> {
+  if (!isTauri || planEventsReady) return;
+  planEventsReady = true;
+  try {
+    await listen<PlanStepEvent>("plan://step", (event) => {
+      const step = event.payload;
+      if (!planRunning || activePlanToken === null || step.clientToken !== activePlanToken) {
+        return;
+      }
+      const duplicate = Array.from(planSteps.children).some(
+        (child) => (child as HTMLElement).dataset.sequence === String(step.sequence),
+      );
+      if (duplicate) return;
+      appendPlanStep(step);
+      planHint.textContent = `Recebendo plano em streaming... ${planSteps.children.length} passo(s)`;
+    });
+  } catch (error) {
+    planEventsReady = false;
+    showToast(`Não foi possível assinar eventos do plano: ${String(error)}`);
+  }
+}
+
+async function runPlan(): Promise<void> {
+  if (planRunning) return;
+  if (!isTauri) {
+    showToast("O plano DeepSeek só funciona dentro do app Tauri no Windows.");
+    return;
+  }
+  const goal = promptInput.value.trim();
+  if (!goal) {
+    showToast("Digite um objetivo no compositor acima antes de gerar o plano.");
+    promptInput.focus();
+    return;
+  }
+  const token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  activePlanToken = token;
+  setPlanRunningUi(true);
+  try {
+    const outcome = await invoke<PlanOutcome>("run_dry_run_plan", {
+      goal,
+      includeScreenshot: planShotSwitch.checked,
+      clientToken: token,
+    });
+    activePlanToken = null;
+    renderPlanOutcome(outcome);
+  } catch (error) {
+    activePlanToken = null;
+    renderPlanError(String(error));
+    finishPlanUi("error", `Falha no plano: ${String(error)}`);
+  } finally {
+    activePlanToken = null;
+  }
+}
+
+function idlePlanHint(): string {
+  if (appInfo && !appInfo.apiKeyPresent) {
+    return "Chave DeepSeek ausente — defina DEEPSEEK_API_KEY antes de gerar o plano";
+  }
+  return "Usa o pedido escrito no campo acima";
+}
+
+function restorePlanHint(): void {
+  if (planRunning) {
+    planHint.textContent = `Recebendo plano em streaming... ${planSteps.children.length} passo(s)`;
+  } else {
+    planHint.textContent = idlePlanHint();
+  }
+}
+
+async function cancelPlan(): Promise<void> {
+  if (!isTauri) return;
+  planCancelBtn.disabled = true;
+  planHint.textContent = "Cancelando plano...";
+  try {
+    const cancelled = await invoke<boolean>("cancel_dry_run");
+    if (!cancelled) {
+      if (planRunning) planCancelBtn.disabled = false;
+      restorePlanHint();
+      showToast("Nenhum plano em execução para cancelar.");
+    }
+  } catch (error) {
+    if (planRunning) planCancelBtn.disabled = false;
+    restorePlanHint();
+    showToast(`Falha ao cancelar: ${String(error)}`);
+  }
+}
+
 async function bootstrap(): Promise<void> {
   try {
     const info = isTauri
@@ -664,6 +1001,9 @@ async function bootstrap(): Promise<void> {
   }
   void checkOcm();
   void setupPerceptionEvents().then(restorePerception);
+  void setupPlanEvents().then(() => {
+    if (!planRunning) planBtn.disabled = false;
+  });
 }
 
 sendBtn.addEventListener("click", () => void runDryRun());
@@ -671,6 +1011,8 @@ previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
 captureBtn.addEventListener("click", () => void captureScreen());
 liveBtn.addEventListener("click", () => void togglePerception());
+planBtn.addEventListener("click", () => void runPlan());
+planCancelBtn.addEventListener("click", () => void cancelPlan());
 
 promptInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {

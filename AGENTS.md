@@ -19,6 +19,32 @@ code comments, commit messages, and technical docs are in English unless noted.
 - **DeepSeek screen model is `deepseek-flash`** (vision). `deepseek-v4-pro` is text-only and
   must not be used to plan screen actions. Streaming requests send
   `thinking: { "type": "disabled" }`.
+- **DeepSeek transport (`mda-provider/src/client.rs` and `client_async.rs`):** two clients
+  with the same URL/model policy, byte limits and sanitized errors: blocking
+  `DeepSeekClient` (`ureq` 2 + rustls, `new`/`with_timeout`/`stream_chat`) and cancellable
+  async `DeepSeekAsyncClient` (`reqwest` 0.12 rustls + tokio) used by the Tauri plan.
+  The async `stream_chat` takes `user_cancel` and `session_stop` (`AtomicBool`) and must
+  keep polling both at least every 25 ms while waiting for headers, chunks or an error
+  body, dropping the in-flight response promptly. `StreamAction::{Continue,Stop}` and
+  `StreamChunk` callbacks are shared. `DEEPSEEK_API_KEY` is env-only for now (Credential
+  Manager UI is a future step). Enforce HTTPS for remote hosts and plain HTTP only for
+  loopback (`127.0.0.1`/`localhost`/`[::1]`); keep redirects disabled; keep response/SSE
+  bounds (2 MiB / 1 MiB) and the wall-clock deadline (60 s in Tauri); sanitize and
+  truncate errors so keys, `Bearer` tokens and `sk-...` never leak.
+- **Dry-run planner (`mda-session` + Tauri):** `run_dry_run`/`run_dry_run_messages` stream
+  into `ActionStreamParser` and classify each action with `SafetyGate` only — dry-run must
+  never inject input or execute actions. In Tauri, the async network task feeds chunks over
+  an `mpsc` channel to the blocking session worker; keep the single-flight registration
+  guard alive until that worker finishes, set `session_stop` on terminal `Done`/`Ask` or
+  callback stop, and keep the `flush_trailing` contract (interrupted transports return
+  `false` so trailing actions are never synthesized). Correlate `plan://step` events and
+  `PlanOutcome.steps` by `planId` + per-run `clientToken`, and check cancellation before
+  capture, during/after capture and before sending so an early cancel uploads nothing.
+  Screenshot attachment is opt-in and off by default (`include_screenshot.unwrap_or(false)`),
+  frames stay in memory (never logged or persisted), and a stopped session's cached frame must
+  never be reused. Keep the 24-step / 48k stream-char / 4000 goal-char bounds and
+  `cancel_dry_run` working. Tests use local TCP mock servers / fake transports, not the
+  real API.
 
 ## Layout
 
@@ -26,7 +52,14 @@ code comments, commit messages, and technical docs are in English unless noted.
 - `src-tauri/` — Tauri 2 application shell, IPC commands, capabilities, icons
 - `crates/mda-core` — shared actions/responses/types and action parser
 - `crates/mda-safety` — risk policy, Windows-oriented deny/confirm rules, confirmation types
-- `crates/mda-provider` — DeepSeek/OpenAI-compatible payloads and incremental SSE parser
+- `crates/mda-provider` — DeepSeek/OpenAI-compatible payloads, incremental SSE parser
+  and the HTTP/SSE streaming clients (`client.rs`: blocking `DeepSeekClient`;
+  `client_async.rs`: cancellable `DeepSeekAsyncClient`; shared URL policy,
+  byte/deadline limits, error sanitization)
+- `crates/mda-session` — strict planner prompt, `build_dry_run_messages`,
+  `PlannerTransport` trait (`flush_trailing`) and `run_dry_run`/`run_dry_run_messages`
+  dry-run orchestrator (parser + safety classification, bounded steps/stream; never
+  injects input)
 - `crates/mda-ocm` — allow-listed, redacted bridge to the opencode-master `ocm` CLI
 - `crates/mda-platform` — portable traits for capture, input, accessibility, audio, overlay,
   secret storage and process integration
