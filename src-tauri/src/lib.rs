@@ -69,6 +69,109 @@ impl ExecutionMode {
     }
 }
 
+#[derive(Default)]
+struct PrivacyState {
+    private_mode: Mutex<bool>,
+    excluded_processes: Mutex<Vec<String>>,
+}
+
+const MAX_EXCLUDED_APPS: usize = 64;
+const MAX_EXCLUDED_APP_CHARS: usize = 80;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrivacyStatus {
+    private_mode: bool,
+    excluded_processes: Vec<String>,
+}
+
+fn normalize_excluded_apps(apps: &[String]) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::new();
+    for raw in apps {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.chars().any(|ch| ch.is_control() || ch == '/' || ch == '\\') {
+            return Err(
+                "Informe apenas o nome do executável (ex.: notepad.exe), sem caminho."
+                    .to_string(),
+            );
+        }
+        if trimmed.chars().count() > MAX_EXCLUDED_APP_CHARS {
+            return Err(format!(
+                "Nome de app muito longo (máximo {MAX_EXCLUDED_APP_CHARS} caracteres)."
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !normalized
+            .iter()
+            .any(|existing: &String| app_name_matches(existing, &lower))
+        {
+            normalized.push(lower);
+        }
+        if normalized.len() > MAX_EXCLUDED_APPS {
+            return Err(format!("Máximo de {MAX_EXCLUDED_APPS} apps excluídos."));
+        }
+    }
+    Ok(normalized)
+}
+
+fn app_name_matches(entry: &str, process_name: &str) -> bool {
+    let entry = entry.trim().to_ascii_lowercase();
+    let process = process_name.trim().to_ascii_lowercase();
+    if entry.is_empty() || process.is_empty() {
+        return false;
+    }
+    if entry == process {
+        return true;
+    }
+    let entry_stem = entry.strip_suffix(".exe").unwrap_or(&entry);
+    let process_stem = process.strip_suffix(".exe").unwrap_or(&process);
+    entry_stem == process_stem
+}
+
+fn target_is_excluded(target: &ExternalTarget, excluded: &[String]) -> bool {
+    target
+        .process_name()
+        .is_some_and(|name| excluded.iter().any(|entry| app_name_matches(entry, name)))
+}
+
+fn is_private_mode(state: &AppState) -> bool {
+    *state
+        .privacy
+        .private_mode
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn privacy_status_of(state: &AppState) -> PrivacyStatus {
+    let private_mode = is_private_mode(state);
+    let excluded_processes = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    PrivacyStatus {
+        private_mode,
+        excluded_processes,
+    }
+}
+
+fn clear_target_and_caches(state: &AppState) {
+    let execution = &state.execution;
+    if let Ok(mut guard) = execution.last_target.lock() {
+        *guard = None;
+    }
+    if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+        *cache = None;
+    }
+    if let Ok(mut cached) = execution.last_overlay_payload.lock() {
+        *cached = None;
+    }
+}
+
 struct AppState {
     safety: Mutex<SafetyGate>,
     execution_mode: Mutex<ExecutionMode>,
@@ -77,6 +180,7 @@ struct AppState {
     dry_run: Arc<DryRunShared>,
     execution: Arc<ExecutionState>,
     ocm: Arc<OcmState>,
+    privacy: Arc<PrivacyState>,
     global_hotkey: Mutex<Option<GlobalStopHotkey>>,
     hotkey_ready: Mutex<bool>,
     hotkey_error: Mutex<Option<String>>,
@@ -92,11 +196,80 @@ impl Default for AppState {
             dry_run: Arc::new(DryRunShared::default()),
             execution: Arc::new(ExecutionState::default()),
             ocm: Arc::new(OcmState::default()),
+            privacy: Arc::new(PrivacyState::default()),
             global_hotkey: Mutex::new(None),
             hotkey_ready: Mutex::new(false),
             hotkey_error: Mutex::new(None),
         }
     }
+}
+
+#[tauri::command]
+fn get_privacy_status(state: State<AppState>) -> PrivacyStatus {
+    privacy_status_of(&state)
+}
+
+#[tauri::command]
+fn set_private_mode(
+    enabled: bool,
+    app: AppHandle,
+    state: State<AppState>,
+) -> PrivacyStatus {
+    if let Ok(mut mode) = state.privacy.private_mode.lock() {
+        *mode = enabled;
+    }
+    if enabled {
+        if let Ok(active) = state.dry_run.active.lock() {
+            if let Some(active) = active.as_ref() {
+                active.cancel.store(true, Ordering::Relaxed);
+            }
+        };
+        let _ = stop_capture_thread(&state);
+        let shared = state.perception.clone();
+        if let Ok(mut latest) = shared.latest.lock() {
+            *latest = None;
+        }
+        if let Ok(mut status) = shared.status.lock() {
+            status.running = false;
+            status.last_reason = Some("private_mode".to_string());
+        };
+        clear_target_and_caches(&state);
+        clear_overlay_state(&state, &app);
+        if let Ok(mut plan) = state.execution.last_plan.lock() {
+            *plan = None;
+        };
+    }
+    privacy_status_of(&state)
+}
+
+#[tauri::command]
+fn set_excluded_apps(
+    apps: Vec<String>,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<PrivacyStatus, String> {
+    let normalized = normalize_excluded_apps(&apps)?;
+    if let Ok(mut guard) = state.privacy.excluded_processes.lock() {
+        *guard = normalized;
+    }
+    let excluded = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let current_excluded = state
+        .execution
+        .last_target
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .is_some_and(|target| target_is_excluded(&target, &excluded));
+    if current_excluded {
+        clear_target_and_caches(&state);
+        clear_overlay_state(&state, &app);
+    }
+    Ok(privacy_status_of(&state))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1465,6 +1638,18 @@ async fn capture_screen_preview(
     monitor_id: Option<String>,
     max_edge: Option<u32>,
     quality: Option<u8>,
+    state: State<'_, AppState>,
+) -> Result<CapturePreview, String> {
+    if is_private_mode(&state) {
+        return Err("Modo privado ativo: captura de tela bloqueada.".to_string());
+    }
+    capture_screen_preview_impl(monitor_id, max_edge, quality).await
+}
+
+async fn capture_screen_preview_impl(
+    monitor_id: Option<String>,
+    max_edge: Option<u32>,
+    quality: Option<u8>,
 ) -> Result<CapturePreview, String> {
     let max_edge = max_edge.unwrap_or(1280).clamp(320, 2560);
     let quality = quality.unwrap_or(78).clamp(40, 90);
@@ -1521,6 +1706,9 @@ fn start_perception(
     app: AppHandle,
     state: State<AppState>,
 ) -> Result<PerceptionStatus, String> {
+    if is_private_mode(&state) {
+        return Err("Modo privado ativo: percepção contínua bloqueada.".to_string());
+    }
     let cfg = config.unwrap_or_default();
     let fps = cfg.fps.unwrap_or(4).clamp(1, 15);
     let max_edge = cfg.max_edge.unwrap_or(1280).clamp(320, 2560);
@@ -2163,6 +2351,12 @@ async fn run_dry_run_plan(
     state: State<'_, AppState>,
 ) -> Result<PlanOutcome, String> {
     let started = Instant::now();
+    if is_private_mode(&state) {
+        return Err(
+            "Modo privado ativo: planejamento bloqueado. Desative o modo privado para gerar planos."
+                .to_string(),
+        );
+    }
     let goal = validate_plan_goal(&goal)?;
     let execution = state.execution.clone();
     let (config, _) = resolve_deepseek_config();
@@ -2444,6 +2638,9 @@ async fn get_uia_snapshot(
     refresh: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<AccessibilitySnapshot, String> {
+    if is_private_mode(&state) {
+        return Err("Modo privado ativo: leitura de acessibilidade bloqueada.".to_string());
+    }
     let execution = state.execution.clone();
     let current_target = execution
         .last_target
@@ -2545,16 +2742,17 @@ fn guide_target_matches(
     )
 }
 
-/// Highlight one step of the last completed plan on the native click-through
-/// overlay in Guide mode. Never injects input or executes the step.
-#[tauri::command]
-fn show_guide_step(
+fn show_step_overlay(
+    app: &AppHandle,
+    state: &AppState,
     plan_id: u64,
     sequence: u64,
     client_token: Option<String>,
-    app: AppHandle,
-    state: State<AppState>,
+    require_guide: bool,
 ) -> Result<GuideOutcome, String> {
+    if is_private_mode(state) {
+        return Err("Modo privado ativo: overlay bloqueado.".to_string());
+    }
     let execution = state.execution.clone();
     let _mode_lock = execution
         .mode_lock
@@ -2564,7 +2762,7 @@ fn show_guide_step(
         .execution_mode
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if mode != ExecutionMode::Guide {
+    if require_guide && mode != ExecutionMode::Guide {
         return Err(
             "Modo Guide não está ativo: ative Guide para destacar passos no overlay.".to_string(),
         );
@@ -2636,7 +2834,7 @@ fn show_guide_step(
     let overlay = match app.get_webview_window("overlay") {
         Some(overlay) => overlay,
         None => {
-            clear_overlay_state(&state, &app);
+            clear_overlay_state(state, app);
             return Err("Janela de overlay indisponível no app.".to_string());
         }
     };
@@ -2665,11 +2863,11 @@ fn show_guide_step(
         Ok(())
     })();
     if let Err(err) = apply_result {
-        clear_overlay_state(&state, &app);
+        clear_overlay_state(state, app);
         return Err(err);
     }
     if let Err(err) = overlay.emit("overlay://annotations", payload.clone()) {
-        clear_overlay_state(&state, &app);
+        clear_overlay_state(state, app);
         return Err(format!("Falha ao enviar anotação ao overlay: {err}"));
     }
     let still_current = execution
@@ -2682,7 +2880,7 @@ fn show_guide_step(
                 && guide_target_matches(Some(&approved_target), Some(&current))
         });
     if !still_current {
-        clear_overlay_state(&state, &app);
+        clear_overlay_state(state, app);
         return Err(
             "A janela alvo mudou durante o destaque do Guide. Gere um novo plano com a janela correta em foco."
                 .to_string(),
@@ -2696,12 +2894,17 @@ fn show_guide_step(
     let monitor_y = monitor.y;
     let monitor_width = monitor.width;
     let monitor_height = monitor.height;
+    let (status, verb) = if require_guide {
+        ("shown", "destacado no overlay")
+    } else {
+        ("previewed", "pré-visualizado no overlay")
+    };
     Ok(GuideOutcome {
         plan_id,
         sequence,
-        status: "shown",
+        status,
         message: format!(
-            "Passo {sequence} destacado no overlay ({monitor_id}, {monitor_width}×{monitor_height}). Nada foi executado."
+            "Passo {sequence} {verb} ({monitor_id}, {monitor_width}×{monitor_height}). Nada foi executado."
         ),
         target_title,
         monitor_id,
@@ -2711,6 +2914,32 @@ fn show_guide_step(
         monitor_height,
         label,
     })
+}
+
+/// Highlight one step of the last completed plan on the native click-through
+/// overlay in Guide mode. Never injects input or executes the step.
+#[tauri::command]
+fn show_guide_step(
+    plan_id: u64,
+    sequence: u64,
+    client_token: Option<String>,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<GuideOutcome, String> {
+    show_step_overlay(&app, &state, plan_id, sequence, client_token, true)
+}
+
+/// Preview one step on the overlay from any mode (including Preview) without
+/// executing or injecting anything. Used by the "Pré-visualizar" button.
+#[tauri::command]
+fn preview_plan_step(
+    plan_id: u64,
+    sequence: u64,
+    client_token: Option<String>,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<GuideOutcome, String> {
+    show_step_overlay(&app, &state, plan_id, sequence, client_token, false)
 }
 
 /// Execute one explicitly approved step from the last completed dry-run plan
@@ -2728,6 +2957,12 @@ async fn execute_plan_step(
     state: State<'_, AppState>,
 ) -> Result<ExecuteOutcome, String> {
     let started = Instant::now();
+    if is_private_mode(&state) {
+        return Err(
+            "Modo privado ativo: execução bloqueada. Desative o modo privado primeiro."
+                .to_string(),
+        );
+    }
     let execution = state.execution.clone();
     // Reserve the execution phase and snapshot the mode/gate under the same
     // lock used by `set_preview_mode`, so a Preview switch cannot interleave.
@@ -2948,15 +3183,31 @@ pub fn run() {
         .manage(state)
         .setup(|app| {
             let tracker_state = app.state::<AppState>().execution.clone();
+            let tracker_privacy = app.state::<AppState>().privacy.clone();
             let app_handle = app.handle().clone();
             // Track the last external foreground window (not this app) for the
             // approved-action target hint, executor and Guide overlay. Target
             // changes/closure also invalidate caches and hide stale overlays.
+            // Private mode and excluded apps suppress the target entirely.
             let _ = std::thread::Builder::new()
                 .name("mda-foreground".to_string())
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_millis(120));
-                    let observed = external_foreground_target();
+                    let raw_observed = external_foreground_target();
+                    let private = *tracker_privacy
+                        .private_mode
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let excluded = tracker_privacy
+                        .excluded_processes
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    let blocked = private
+                        || raw_observed
+                            .as_ref()
+                            .is_some_and(|target| target_is_excluded(target, &excluded));
+                    let observed = if blocked { None } else { raw_observed };
                     let mut invalidate = false;
                     // Serialize target updates and payload/cache invalidation with
                     // show_guide_step (which holds mode_lock across show/emit).
@@ -2968,7 +3219,12 @@ pub fn run() {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if let Ok(mut guard) = tracker_state.last_target.lock() {
-                            if let Some(target) = observed {
+                            if blocked {
+                                if guard.is_some() {
+                                    *guard = None;
+                                    invalidate = true;
+                                }
+                            } else if let Some(target) = observed {
                                 let changed = guard
                                     .as_ref()
                                     .is_none_or(|previous| !previous.same_window(&target));
@@ -3035,10 +3291,14 @@ pub fn run() {
             dry_run_intent,
             set_preview_mode,
             set_execution_mode,
+            get_privacy_status,
+            set_private_mode,
+            set_excluded_apps,
             hide_overlay,
             get_overlay_payload,
             get_uia_snapshot,
             show_guide_step,
+            preview_plan_step,
             check_ocm,
             run_ocm_command,
             describe_action_kind,
@@ -3133,6 +3393,39 @@ mod tests {
             scale_factor: 1.0,
             primary,
         }
+    }
+
+    #[test]
+    fn privacy_exclusions_normalize_and_match_process_names() {
+        let normalized = normalize_excluded_apps(&[
+            "  Notepad.exe ".to_string(),
+            "notepad".to_string(),
+            "BankingApp.EXE".to_string(),
+            String::new(),
+        ])
+        .unwrap();
+        assert_eq!(normalized, vec!["notepad.exe", "bankingapp.exe"]);
+        assert!(app_name_matches("notepad", "notepad.exe"));
+        assert!(app_name_matches("notepad.exe", "notepad"));
+        assert!(app_name_matches("notepad.exe", "NOTEPAD.EXE"));
+        assert!(!app_name_matches("notepad.exe", "notepad2.exe"));
+
+        let target = ExternalTarget::for_test_with_process(1, 42, "Doc", "notepad.exe");
+        assert!(target_is_excluded(&target, &normalized));
+        let other = ExternalTarget::for_test_with_process(1, 42, "Doc", "code.exe");
+        assert!(!target_is_excluded(&other, &normalized));
+
+        for bad in [
+            vec!["C:\\Windows\\notepad.exe".to_string()],
+            vec!["/usr/bin/app".to_string()],
+            vec!["bad\nname".to_string()],
+        ] {
+            assert!(normalize_excluded_apps(&bad).is_err(), "expected error for {bad:?}");
+        }
+        let too_long = vec!["a".repeat(MAX_EXCLUDED_APP_CHARS + 1)];
+        assert!(normalize_excluded_apps(&too_long).is_err());
+        let too_many: Vec<String> = (0..=MAX_EXCLUDED_APPS).map(|i| format!("app{i}.exe")).collect();
+        assert!(normalize_excluded_apps(&too_many).is_err());
     }
 
     #[test]
@@ -3851,9 +4144,12 @@ mod tests {
     #[test]
     #[ignore = "requires an interactive Windows desktop session"]
     fn capture_command_works_on_a_real_desktop() {
-        let preview =
-            tauri::async_runtime::block_on(capture_screen_preview(None, Some(1280), Some(78)))
-                .expect("capture should succeed on an interactive desktop");
+        let preview = tauri::async_runtime::block_on(capture_screen_preview_impl(
+            None,
+            Some(1280),
+            Some(78),
+        ))
+        .expect("capture should succeed on an interactive desktop");
         assert!(preview.width <= 1280);
         assert!(preview.height <= 1280);
         assert!(preview.jpeg_bytes > 512);

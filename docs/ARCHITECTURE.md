@@ -288,6 +288,15 @@ Traits para:
   valor à UI e mantém `DEEPSEEK_API_KEY` com prioridade quando definido.
 - Controles globais: `Ctrl+Alt+Q` e a bandeja apenas cancelam plano, param a percepção e
   limpam o overlay; nenhum deles injeta input no desktop.
+- Privacidade: o modo privado (`set_private_mode`) bloqueia planejamento, captura,
+  percepção, snapshots UIA, overlay e execução, cancela o dry-run ativo, para a captura,
+  limpa alvo/caches e descarta o último plano. Apps excluídos (`set_excluded_apps`) são
+  normalizados como nomes de executável em minúsculas (sem caminho, até 64 itens/80 chars,
+  deduplicados por stem) e o tracker ignora o alvo quando o processo em foco está na lista
+  (limpando caches/overlay); o `ExternalTarget` agora expõe `process_name`.
+- Pré-visualização: `preview_plan_step` usa o mesmo overlay click-through e o mesmo
+  vínculo de plano/token/alvo que o Guide, mas a partir de qualquer modo; nunca executa nem
+  injeta input e respeita modo privado/passos bloqueados/executados.
 - Sem gravação de tela/áudio por padrão; retenção opcional de transcrição/resumo
   apenas para diagnóstico local. O plano dry-run usa screenshot opt-in (padrão
   desligado, captura nova com a janela oculta), não mantém cache de frames e
@@ -329,6 +338,9 @@ Traits para:
 - `mda-win::secret`/`hotkey`: validação da chave (tamanho/caracteres), alvo apenas para
   DeepSeek, rótulo do atalho global; testes não gravam credenciais nem registram atalhos
   reais no SO. `mda-provider` testa o fallback de chave do cofre vs `DEEPSEEK_API_KEY`.
+- Privacidade: normalização/deduplicação de exclusões por processo (sem caminho, limites),
+  correspondência com/sem `.exe` e rejeição de alvos excluídos; `ExternalTarget` expõe
+  `process_name` (teste puro).
 - Integração: provedor fake + desktop fake; fixture de janela Windows para captura/UIA/SendInput.
 - Windows CI: type-check + testes de plataforma em desktop real quando habilitado.
 - Frontend: `tsc --noEmit` + build Vite; smoke visual/manual.

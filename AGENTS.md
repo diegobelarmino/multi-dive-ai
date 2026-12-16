@@ -90,13 +90,20 @@ code comments, commit messages, and technical docs are in English unless noted.
   cancels the active dry-run, stops continuous perception, clears the overlay and emits
   `app://global-stop` (it never injects input); closing the main window hides it to the
   tray instead of quitting. Hotkey registration failure is non-fatal and surfaced as
-  `global_hotkey` in `AppInfo`. Tests must remain pure (point
-  mapping, key/hotkey parsing, snapshot limits/mapping, guide monitor selection/annotation
-  mapping, secret-key validation, cycle-history bounds/gating, invalid target/action
-  rejection before injection/COM, foreground observation never own process); do not add
-  automated tests that inject real SendInput, register real global hotkeys, write real OS
-  credentials or drive real UIA actions; actual Windows injection is validated manually
-  only.
+  `global_hotkey` in `AppInfo`. **Privacy:** `privacy.private_mode` must block
+  planning/capture/perception/UIA/overlay/execution, cancel the active dry-run, stop
+  perception and clear the target/caches/last plan; excluded processes (normalized
+  lowercase executable names, no paths, max 64/80 chars, deduped by stem) suppress the
+  foreground target in the tracker and clear target/caches/overlay when matched; apps with
+  unobservable process names are not assumed excluded. `preview_plan_step` only renders an
+  already-approved, non-blocked, non-executed plan step on the overlay (same
+  planId/clientToken/target binding as Guide) and never executes. Tests must remain pure
+  (point mapping, key/hotkey parsing, snapshot limits/mapping, guide monitor
+  selection/annotation mapping, secret-key validation, cycle-history bounds/gating,
+  exclusion normalization/matching, invalid target/action rejection before
+  injection/COM, foreground observation never own process); do not add automated tests
+  that inject real SendInput, register real global hotkeys, write real OS credentials or
+  drive real UIA actions; actual Windows injection is validated manually only.
 
 ## Layout
 

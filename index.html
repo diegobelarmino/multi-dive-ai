@@ -313,6 +313,32 @@
             </div>
           </article>
 
+          <article class="card" id="privacy">
+            <div class="card-head">
+              <div class="card-icon blue">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3.5 19 7v6c0 4.2-2.6 6.8-7 8.5-4.4-1.7-7-4.3-7-8.5V7l7-3.5Z" stroke-linejoin="round"/><path d="M9.5 12.2 11.2 14l3.3-3.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+              <div>
+                <h2>Privacidade & Exclusões</h2>
+                <p>Modo privado e apps fora do agente</p>
+              </div>
+              <span class="tag" id="privacy-tag">Normal</span>
+            </div>
+            <div class="kv-list">
+              <div class="kv">
+                <span>Modo privado</span>
+                <button class="ghost-btn privacy-toggle" id="privacy-toggle" type="button">Ativar modo privado</button>
+              </div>
+            </div>
+            <p class="card-note" id="privacy-note">No modo privado, plano, captura, UIA, overlay e execução ficam bloqueados; a percepção é parada e o alvo é limpo. Apps excluídos (pelo executável, ex.: <code>notepad.exe</code>) nunca viram alvo nem recebem ações.</p>
+            <div class="secret-row">
+              <input class="secret-input" id="privacy-app-input" type="text" spellcheck="false" autocomplete="off" placeholder="ex.: notepad.exe" aria-label="Executável excluído" />
+              <button class="ghost-btn" id="privacy-app-add" type="button">Excluir app</button>
+            </div>
+            <div class="privacy-chips" id="privacy-excluded"></div>
+            <pre class="secret-output privacy-output" id="privacy-output" hidden></pre>
+          </article>
+
           <article class="card" id="safety">
             <div class="card-head">
               <div class="card-icon amber">

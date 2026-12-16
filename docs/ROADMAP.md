@@ -47,8 +47,9 @@ confirmation.
 - [x] DeepSeek API key in Windows Credential Manager (`mda-win/src/secret.rs`, `save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`, env fallback, validation/redaction, UI card)
 - [x] Background UIA patterns (`mda-win/src/uia.rs` + Tauri `execution_mode`): Click via Invoke/Toggle/SelectionItem/ExpandCollapse, RightClick via ExpandCollapse, Scroll via ScrollPattern, Wait interruptible; target handle + PID + bounds revalidated before pattern calls, password/disabled/offscreen/cross-process elements rejected, unsupported actions (DoubleClick/Type/Key/Hotkey/Move/Done/Ask) rejected before COM; no SendInput/SetCursorPos/SetForegroundWindow
 - [x] Guide mode (Preview/Guide/Background/Drive): highlights the selected plan step on the native overlay with a ring/label or text note, never executes or injects input; blocked steps stay disabled; overlay hides on mode change/new plan
-- [ ] Target preview before execution
-- [ ] Permission onboarding + app exclusion/private-window mode
+- [x] Target preview before execution (`preview_plan_step` shows the approved step on the click-through overlay from any mode, bound to planId/clientToken/target, without executing)
+- [x] App exclusion by process name + private-window mode (blocks plan/capture/perception/UIA/overlay/execution, stops perception, clears target/caches/plan; excluded apps never become targets)
+- [ ] Permission onboarding (OS capture/accessibility prompts and guided first-run setup)
 
 ## Phase 3 — Voice & realtime
 - [ ] WASAPI capture + VAD + partial transcripts

@@ -285,6 +285,15 @@ Traits for:
   the value to the UI and keeps `DEEPSEEK_API_KEY` with precedence when set.
 - Global controls: `Ctrl+Alt+Q` and the tray only cancel the plan, stop perception and
   clear the overlay; neither injects desktop input.
+- Privacy: private mode (`set_private_mode`) blocks planning, capture, perception, UIA
+  snapshots, overlay and execution, cancels the active dry-run, stops capture, clears
+  target/caches and drops the last plan. Excluded apps (`set_excluded_apps`) are
+  normalized to lowercase executable names (no path, max 64 items/80 chars, deduped by
+  stem) and the tracker suppresses the target when the foreground process matches (clearing
+  caches/overlay); `ExternalTarget` now exposes `process_name`.
+- Preview: `preview_plan_step` uses the same click-through overlay and plan/token/target
+  binding as Guide, from any mode; it never executes or injects input and respects private
+  mode/blocked/executed steps.
 - Screen/audio not recorded by default; optional transcript/summary retention for local
   diagnostics only. The dry-run plan uses an opt-in screenshot (off by default, fresh
   capture with the window hidden), has no frame cache, and sanitizes/truncates provider
@@ -326,6 +335,9 @@ Traits for:
 - `mda-win::secret`/`hotkey`: key validation (length/characters), DeepSeek-only target,
   global hotkey label; tests never write real credentials or register real OS hotkeys.
   `mda-provider` tests the stored-key fallback vs `DEEPSEEK_API_KEY`.
+- Privacy: process-exclusion normalization/dedup (no path, limits), matching with/without
+  `.exe` and rejection of excluded targets; `ExternalTarget` exposes `process_name` (pure
+  test).
 - Integration: fake provider + fake desktop; Windows window fixture for capture/UIA/SendInput.
 - Windows CI: type-check + platform tests on a real desktop when enabled.
 - Frontend: `tsc --noEmit` + Vite build; manual visual smoke.

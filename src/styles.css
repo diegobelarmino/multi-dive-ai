@@ -1270,6 +1270,35 @@ textarea::placeholder {
   color: #d9fff7;
 }
 
+.plan-preview-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(92, 157, 255, 0.26);
+  background: rgba(92, 157, 255, 0.07);
+  color: #cfe3ff;
+  font-size: 0.65rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.plan-preview-btn[hidden] {
+  display: none;
+}
+
+.plan-preview-btn:hover:not(:disabled) {
+  background: rgba(92, 157, 255, 0.14);
+  border-color: rgba(92, 157, 255, 0.44);
+}
+
+.plan-preview-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .plan-exec-btn {
   display: inline-flex;
   align-items: center;
@@ -2095,6 +2124,49 @@ textarea::placeholder {
 .ocm-status .status-dot {
   flex: none;
   margin-top: 5px;
+}
+
+.privacy-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.privacy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 180, 220, 0.2);
+  background: rgba(8, 14, 26, 0.55);
+  font-family: "Cascadia Code", "SFMono-Regular", Consolas, monospace;
+  font-size: 0.68rem;
+  color: var(--text-soft, #c3d2e6);
+}
+
+.privacy-chip button {
+  border: 0;
+  background: transparent;
+  color: #ff9c9c;
+  cursor: pointer;
+  font-size: 0.75rem;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.privacy-chip button:hover {
+  color: #ffd0d0;
+}
+
+.privacy-toggle.arm {
+  border-color: rgba(255, 190, 92, 0.55);
+  background: rgba(255, 190, 92, 0.14);
+  color: #ffe2b0;
+}
+
+.privacy-output[hidden] {
+  display: none;
 }
 
 .secret-manager {

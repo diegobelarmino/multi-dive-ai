@@ -31,6 +31,11 @@ interface SecretStatus {
   detail: string;
 }
 
+interface PrivacyStatus {
+  privateMode: boolean;
+  excludedProcesses: string[];
+}
+
 type ExecutionMode = "preview" | "guide" | "background" | "drive";
 
 interface AccessibilityBounds {
@@ -215,6 +220,13 @@ const secretKeyInput = byId<HTMLInputElement>("secret-key-input");
 const secretSaveBtn = byId<HTMLButtonElement>("secret-save-btn");
 const secretClearBtn = byId<HTMLButtonElement>("secret-clear-btn");
 const secretOutput = byId<HTMLPreElement>("secret-output");
+const privacyTag = byId<HTMLSpanElement>("privacy-tag");
+const privacyToggle = byId<HTMLButtonElement>("privacy-toggle");
+const privacyNote = byId<HTMLParagraphElement>("privacy-note");
+const privacyAppInput = byId<HTMLInputElement>("privacy-app-input");
+const privacyAppAdd = byId<HTMLButtonElement>("privacy-app-add");
+const privacyExcluded = byId<HTMLDivElement>("privacy-excluded");
+const privacyOutput = byId<HTMLPreElement>("privacy-output");
 const ocmTag = byId<HTMLSpanElement>("ocm-tag");
 const ocmDot = byId<HTMLSpanElement>("ocm-dot");
 const ocmDetail = byId<HTMLSpanElement>("ocm-detail");
@@ -263,6 +275,7 @@ let armedExecButton: HTMLButtonElement | null = null;
 let executionMode: ExecutionMode = "preview";
 let planCycleAvailable = false;
 let lastPlanGoal = "";
+let privacyState: PrivacyStatus = { privateMode: false, excludedProcesses: [] };
 
 type HTMLStrongElement = HTMLElement;
 
@@ -415,6 +428,131 @@ function applyExecutionMode(mode: ExecutionMode): void {
     button.classList.toggle("active", button.dataset.mode === mode);
   });
   refreshExecUi();
+}
+
+function renderPrivacyState(): void {
+  privacyTag.textContent = privacyState.privateMode ? "Privado" : "Normal";
+  privacyTag.className = `tag ${privacyState.privateMode ? "amber-tag" : ""}`;
+  privacyToggle.textContent = privacyState.privateMode
+    ? "Desativar modo privado"
+    : "Ativar modo privado";
+  privacyToggle.classList.toggle("arm", privacyState.privateMode);
+  privacyToggle.setAttribute("aria-pressed", String(privacyState.privateMode));
+  privacyNote.innerHTML = privacyState.privateMode
+    ? "Modo privado <strong>ativo</strong>: plano, captura, UIA, overlay e execução bloqueados; percepção parada e alvo limpo. Desative para voltar a usar o agente."
+    : "No modo privado, plano, captura, UIA, overlay e execução ficam bloqueados; a percepção é parada e o alvo é limpo. Apps excluídos (pelo executável, ex.: <code>notepad.exe</code>) nunca viram alvo nem recebem ações.";
+  privacyExcluded.innerHTML = "";
+  for (const app of privacyState.excludedProcesses) {
+    const chip = document.createElement("span");
+    chip.className = "privacy-chip";
+    const label = document.createElement("span");
+    label.textContent = app;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.title = `Remover ${app} da lista de exclusão`;
+    remove.setAttribute("aria-label", `Remover ${app}`);
+    remove.addEventListener("click", () => void removeExcludedApp(app));
+    chip.append(label, remove);
+    privacyExcluded.appendChild(chip);
+  }
+  refreshExecUi();
+}
+
+function privacyOutputMessage(message: string, isError: boolean): void {
+  privacyOutput.hidden = false;
+  privacyOutput.classList.toggle("error", isError);
+  privacyOutput.textContent = message;
+}
+
+async function loadPrivacyState(): Promise<void> {
+  if (!isTauri) {
+    renderPrivacyState();
+    return;
+  }
+  try {
+    const status = await invoke<PrivacyStatus>("get_privacy_status");
+    privacyState = status;
+    renderPrivacyState();
+  } catch (error) {
+    renderPrivacyState();
+    showToast(`Não foi possível ler o estado de privacidade: ${String(error)}`);
+  }
+}
+
+async function togglePrivateMode(): Promise<void> {
+  if (!isTauri) {
+    showToast("O modo privado só funciona dentro do app Tauri no Windows.");
+    return;
+  }
+  privacyToggle.disabled = true;
+  try {
+    const status = await invoke<PrivacyStatus>("set_private_mode", {
+      enabled: !privacyState.privateMode,
+    });
+    privacyState = status;
+    if (status.privateMode) {
+      document
+        .querySelectorAll(".plan-step.guided")
+        .forEach((item) => item.classList.remove("guided"));
+      void restorePerception();
+    }
+    renderPrivacyState();
+    showToast(
+      status.privateMode
+        ? "Modo privado ativado: plano, captura, UIA, overlay e execução bloqueados; percepção parada e alvo limpo."
+        : "Modo privado desativado: agente liberado novamente.",
+    );
+  } catch (error) {
+    privacyOutputMessage(`Falha ao alterar modo privado: ${String(error)}`, true);
+    showToast(`Falha ao alterar modo privado: ${String(error)}`);
+  } finally {
+    privacyToggle.disabled = false;
+  }
+}
+
+async function addExcludedApp(): Promise<void> {
+  const value = privacyAppInput.value.trim();
+  if (!value) {
+    showToast("Digite o nome do executável (ex.: notepad.exe).");
+    return;
+  }
+  if (!isTauri) {
+    showToast("Exclusões de apps só funcionam dentro do app Tauri no Windows.");
+    return;
+  }
+  privacyAppAdd.disabled = true;
+  try {
+    const status = await invoke<PrivacyStatus>("set_excluded_apps", {
+      apps: [...privacyState.excludedProcesses, value],
+    });
+    privacyState = status;
+    privacyAppInput.value = "";
+    privacyOutput.hidden = true;
+    renderPrivacyState();
+    showToast(`${value} excluído: nunca vira alvo nem recebe ações.`);
+  } catch (error) {
+    privacyOutputMessage(`Falha ao excluir app: ${String(error)}`, true);
+    showToast(`Falha ao excluir app: ${String(error)}`);
+  } finally {
+    privacyAppAdd.disabled = false;
+  }
+}
+
+async function removeExcludedApp(app: string): Promise<void> {
+  if (!isTauri) return;
+  try {
+    const status = await invoke<PrivacyStatus>("set_excluded_apps", {
+      apps: privacyState.excludedProcesses.filter((entry) => entry !== app),
+    });
+    privacyState = status;
+    privacyOutput.hidden = true;
+    renderPrivacyState();
+    showToast(`${app} liberado da exclusão.`);
+  } catch (error) {
+    privacyOutputMessage(`Falha ao remover exclusão: ${String(error)}`, true);
+    showToast(`Falha ao remover exclusão: ${String(error)}`);
+  }
 }
 
 function renderSecretState(): void {
@@ -1158,8 +1296,13 @@ function isBackgroundCapable(actionKind: string): boolean {
 }
 
 function refreshExecUi(): void {
+  const privateMode = privacyState.privateMode;
   if (planBtn) {
-    planBtn.disabled = planRunning || planExecuting || !planEventsAttached;
+    planBtn.disabled =
+      planRunning || planExecuting || !planEventsAttached || privateMode;
+    planBtn.title = privateMode
+      ? "Modo privado ativo: desative o modo privado para gerar planos."
+      : "";
   }
   if (planCycleBtn) {
     const canContinue =
@@ -1167,7 +1310,8 @@ function refreshExecUi(): void {
       currentPlan !== null &&
       !planRunning &&
       !planExecuting &&
-      executionMode !== "preview";
+      executionMode !== "preview" &&
+      !privateMode;
     planCycleBtn.hidden = !canContinue;
     planCycleBtn.disabled = !(appInfo?.apiKeyPresent ?? false);
     planCycleBtn.title = canContinue
@@ -1214,7 +1358,11 @@ function refreshExecUi(): void {
     const backgroundUnsupported =
       mode === "background" && step !== undefined && !isBackgroundCapable(step.actionKind);
     btn.disabled =
-      !executable || previewOnly || planExecuting || backgroundUnsupported;
+      !executable ||
+      previewOnly ||
+      planExecuting ||
+      backgroundUnsupported ||
+      privateMode;
     if (btn.dataset.armed !== "true") {
       btn.textContent = blocked
         ? "Bloqueado"
@@ -1222,12 +1370,24 @@ function refreshExecUi(): void {
           ? "Destacar"
           : "Executar";
     }
-    btn.title = backgroundUnsupported
-      ? "Use o modo Drive para teclado, movimento e duplo clique; Background cobre clique, botão direito (ExpandCollapse), scroll e wait."
-      : guideMode
-        ? "Mostrar este passo no overlay sobre o alvo (não executa nada)."
-        : "";
+    btn.title = privateMode
+      ? "Modo privado ativo: execução bloqueada."
+      : backgroundUnsupported
+        ? "Use o modo Drive para teclado, movimento e duplo clique; Background cobre clique, botão direito (ExpandCollapse), scroll e wait."
+        : guideMode
+          ? "Mostrar este passo no overlay sobre o alvo (não executa nada)."
+          : "";
   });
+  document
+    .querySelectorAll<HTMLButtonElement>(".plan-preview-btn")
+    .forEach((btn) => {
+      const blocked = btn.dataset.blocked === "true";
+      btn.hidden = guideMode;
+      btn.disabled = blocked || planExecuting || privateMode;
+      btn.title = privateMode
+        ? "Modo privado ativo: overlay bloqueado."
+        : "Mostra o passo no overlay sem executar nada.";
+    });
 }
 
 function appendPlanStep(step: PlanStepEvent, executablePlan = false): void {
@@ -1295,8 +1455,54 @@ function appendPlanStep(step: PlanStepEvent, executablePlan = false): void {
       });
     }
     item.querySelector(".plan-step-badges")?.appendChild(button);
+    const preview = document.createElement("button");
+    preview.type = "button";
+    preview.className = "plan-preview-btn";
+    preview.textContent = "Pré-visualizar";
+    preview.dataset.sequence = String(step.sequence);
+    preview.dataset.blocked = String(blocked);
+    if (!blocked) {
+      preview.addEventListener("click", () => {
+        void previewPlanStepClick(step, preview);
+      });
+    }
+    item.querySelector(".plan-step-badges")?.appendChild(preview);
   }
   planSteps.appendChild(item);
+}
+
+async function previewPlanStepClick(
+  step: PlanStepEvent,
+  button: HTMLButtonElement,
+): Promise<void> {
+  if (!isTauri || !currentPlan || planExecuting) return;
+  if (privacyState.privateMode) {
+    showToast("Modo privado ativo: overlay bloqueado.");
+    return;
+  }
+  const plan = currentPlan;
+  planExecuting = true;
+  refreshExecUi();
+  try {
+    const outcome = await invoke<GuideOutcome>("preview_plan_step", {
+      planId: plan.planId,
+      sequence: step.sequence,
+      clientToken: plan.clientToken,
+    });
+    if (outcome.targetTitle) {
+      plan.targetTitle = outcome.targetTitle;
+    }
+    document
+      .querySelectorAll(".plan-step.guided")
+      .forEach((item) => item.classList.remove("guided"));
+    button.closest(".plan-step")?.classList.add("guided");
+    showToast(outcome.message);
+  } catch (error) {
+    showToast(`Pré-visualização recusada: ${String(error)}`);
+  } finally {
+    planExecuting = false;
+    refreshExecUi();
+  }
 }
 
 async function guidePlanStepClick(
@@ -1766,6 +1972,7 @@ async function bootstrap(): Promise<void> {
     showToast(`Não foi possível ler o estado do app: ${String(error)}`);
   }
   void checkOcm();
+  void loadPrivacyState();
   void setupGlobalStopEvents();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
@@ -1778,6 +1985,14 @@ previewSwitch.addEventListener("click", () => void togglePreview());
 ocmCheckBtn.addEventListener("click", () => void checkOcm());
 secretSaveBtn.addEventListener("click", () => void saveDeepSeekKey());
 secretClearBtn.addEventListener("click", () => void clearDeepSeekKey());
+privacyToggle.addEventListener("click", () => void togglePrivateMode());
+privacyAppAdd.addEventListener("click", () => void addExcludedApp());
+privacyAppInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    void addExcludedApp();
+  }
+});
 secretKeyInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();

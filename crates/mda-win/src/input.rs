@@ -17,6 +17,8 @@ pub struct ExternalTarget {
     handle: isize,
     pid: u32,
     title: String,
+    /// Lowercase executable basename (e.g. `notepad.exe`) when observable.
+    process_name: Option<String>,
     /// Window rectangle `(left, top, right, bottom)` at observation time.
     bounds: (i32, i32, i32, i32),
 }
@@ -28,6 +30,10 @@ impl ExternalTarget {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    pub fn process_name(&self) -> Option<&str> {
+        self.process_name.as_deref()
     }
 
     /// Window rectangle `(left, top, right, bottom)` observed with the target.
@@ -76,7 +82,24 @@ impl ExternalTarget {
             handle,
             pid,
             title: title.to_string(),
+            process_name: None,
             bounds,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn for_test_with_process(
+        handle: isize,
+        pid: u32,
+        title: &str,
+        process_name: &str,
+    ) -> Self {
+        Self {
+            handle,
+            pid,
+            title: title.to_string(),
+            process_name: Some(process_name.to_string()),
+            bounds: (0, 0, 0, 0),
         }
     }
 }
@@ -351,7 +374,12 @@ mod imp {
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
-    use windows::Win32::Foundation::{HWND, POINT, RECT};
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
         KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN,
@@ -493,8 +521,32 @@ mod imp {
                 handle: window.0 as isize,
                 pid,
                 title,
+                process_name: process_name_for_pid(pid),
                 bounds: (bounds.left, bounds.top, bounds.right, bounds.bottom),
             })
+        }
+    }
+
+    fn process_name_for_pid(pid: u32) -> Option<String> {
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut buffer = [0u16; 1024];
+            let mut size = buffer.len() as u32;
+            let result = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut size,
+            );
+            let _ = CloseHandle(process);
+            result.ok()?;
+            let full = String::from_utf16_lossy(&buffer[..size as usize]);
+            let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+            if base.is_empty() {
+                None
+            } else {
+                Some(base.to_ascii_lowercase())
+            }
         }
     }
 
@@ -1310,6 +1362,10 @@ mod tests {
         let default_bounds = ExternalTarget::for_test(0x1234, 4242, "Doc");
         assert_eq!(default_bounds.bounds(), (0, 0, 0, 0));
         assert!(!default_bounds.same_window(&base));
+
+        let named = ExternalTarget::for_test_with_process(0x1234, 4242, "Doc", "notepad.exe");
+        assert_eq!(named.process_name(), Some("notepad.exe"));
+        assert_eq!(base.process_name(), None);
     }
 
     #[test]
