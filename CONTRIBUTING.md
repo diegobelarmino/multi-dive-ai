@@ -50,7 +50,8 @@ The frontend/app metadata is published as the public npm package `multi-dive-ai`
 tokens are not used: releases use **Trusted Publishing (OIDC)**.
 
 1. **First publish (manual):** an npm Trusted Publisher can only be configured after the
-   package exists. Run locally on a machine logged in as `diegobelarmino`:
+   package exists. Run locally on a machine logged in as the npm account `diego_belarmino`
+   (author/owner `diegobelarmino`):
    ```bash
    npm login
    npm ci
