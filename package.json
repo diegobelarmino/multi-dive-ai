@@ -3,6 +3,25 @@
   "private": true,
   "version": "0.1.0",
   "description": "MultiDive AI - lightweight Windows desktop agent with Rust, Tauri 2, WebView2, DeepSeek and opencode-master",
+  "license": "MIT",
+  "author": "Diego Belarmino",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/diegobelarmino/multi-dive-ai.git"
+  },
+  "homepage": "https://github.com/diegobelarmino/multi-dive-ai#readme",
+  "bugs": {
+    "url": "https://github.com/diegobelarmino/multi-dive-ai/issues"
+  },
+  "keywords": [
+    "desktop-agent",
+    "windows",
+    "tauri",
+    "rust",
+    "deepseek",
+    "ui-automation",
+    "opencode-master"
+  ],
   "type": "module",
   "scripts": {
     "dev": "vite",

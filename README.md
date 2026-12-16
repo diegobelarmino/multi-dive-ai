@@ -129,6 +129,12 @@ como `/orchestrate` e `/plan`, além de expor seu próprio MCP para os agentes d
 - [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md)
 - [`docs/ROADMAP.md`](docs/ROADMAP.md)
 
-## Licença
+## Licença e propriedade
 
-MIT © 2026 Diego Belarmino. Veja [`LICENSE`](LICENSE) e [`NOTICE`](NOTICE).
+MIT © 2026 Diego Belarmino. O código-fonte, prompts, UI, testes e documentação deste
+repositório são de autoria própria (clean-room); veja [`LICENSE`](LICENSE),
+[`NOTICE`](NOTICE) e [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md). Nomes de terceiros
+(DeepSeek, OpenAI, opencode-master, Windows, Tauri, WebView2 etc.) pertencem aos
+respectivos donos e são citados apenas para identificação, sem afiliação ou endosso.
+Contribuições são bem-vindas seguindo [`CONTRIBUTING.md`](CONTRIBUTING.md); consulte
+também a [`SECURITY.md`](SECURITY.md).

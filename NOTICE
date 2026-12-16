@@ -15,4 +15,12 @@ source code, assets, prompts, or documentation text:
 OpenAI Skydive was referenced only for its publicly described user-facing behavior and
 interaction principles; no OpenAI code, assets, prompts, or proprietary models are used.
 
+All product names, logos, and brands mentioned in this repository (including DeepSeek,
+OpenAI, opencode-master, Windows, Tauri and WebView2) are the property of their respective
+owners and are used only for identification and description, without any affiliation,
+sponsorship or endorsement.
+
+MultiDive AI is licensed under the MIT License (see LICENSE). The source code, prompts,
+UI, tests and documentation in this repository are our own original work.
+
 See docs/CLEAN-ROOM.md for the full clean-room record.

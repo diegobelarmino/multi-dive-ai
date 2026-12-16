@@ -103,6 +103,12 @@ bound to the exact args; `secrets reveal`/`--value` stay denied).
 The app will also include an automation profile to open OpenCode/OCM and run commands such
 as `/orchestrate` and `/plan`, and expose its own MCP server to OCM agents.
 
-## License
+## License and ownership
 
-MIT © 2026 Diego Belarmino. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+MIT © 2026 Diego Belarmino. The source code, prompts, UI, tests and documentation in this
+repository are our own original clean-room work; see [`LICENSE`](LICENSE),
+[`NOTICE`](NOTICE) and [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md). Third-party names
+(DeepSeek, OpenAI, opencode-master, Windows, Tauri, WebView2, etc.) belong to their
+respective owners and are used only for identification, without affiliation or
+endorsement. Contributions are welcome under [`CONTRIBUTING.md`](CONTRIBUTING.md); see
+also [`SECURITY.md`](SECURITY.md).
