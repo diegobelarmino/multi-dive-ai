@@ -1,0 +1,13 @@
+[package]
+name = "mda-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "DeepSeek/OpenAI-compatible request payloads and incremental SSE decoding for MultiDive AI"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

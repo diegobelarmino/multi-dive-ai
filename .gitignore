@@ -1,0 +1,14 @@
+node_modules/
+dist/
+target/
+.ocm/
+.ocm-manifest.json
+.env
+.env.*
+!.env.example
+*.log
+*.tgz
+.DS_Store
+Thumbs.db
+src-tauri/gen/
+src-tauri/target/

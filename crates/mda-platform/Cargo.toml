@@ -1,0 +1,13 @@
+[package]
+name = "mda-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Portable OS abstraction traits (capture, input, accessibility, audio, overlay, secrets) for MultiDive AI"
+
+[dependencies]
+mda-core = { path = "../mda-core" }
+serde = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,18 @@
+MultiDive AI
+Copyright (c) 2026 Diego Belarmino
+
+This product is an independent, from-scratch implementation.
+
+Architectural ideas were studied from public open-source projects, without copying
+source code, assets, prompts, or documentation text:
+
+- freefall (MIT) — streaming planner/executor and safety/telemetry concepts
+- opensky (MIT) — Windows packaging, DeepSeek provider behavior and UIA review concepts
+- parachuting (MIT) — Windows UIA background actions and per-window privacy concepts
+- localdive (Apache-2.0) — accessibility options, voice duplex and safety policy concepts
+- opendive (MIT) — latest-frame-wins stream, batched actions and normalized coordinates
+
+OpenAI Skydive was referenced only for its publicly described user-facing behavior and
+interaction principles; no OpenAI code, assets, prompts, or proprietary models are used.
+
+See docs/CLEAN-ROOM.md for the full clean-room record.

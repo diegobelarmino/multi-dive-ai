@@ -1,0 +1,102 @@
+# MultiDive AI
+
+**Português** | [English](README.en.md)
+
+Agente de desktop leve para **Windows**, construído em **Rust + Tauri 2 + WebView2**,
+inspirado pela experiência em tempo real do Skydive da OpenAI. Controla o desktop por
+texto ou voz, vê a tela de forma contínua, age com segurança e conversa com modelos em
+nuvem como **DeepSeek** — além de controlar o **opencode-master**.
+
+> **Clean-room:** este projeto é escrito do zero. Estudamos a arquitetura de projetos
+> open-source existentes apenas como referência de ideias; nenhum código deles é copiado.
+> Veja [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md).
+
+## Objetivos
+
+- **Windows primeiro:** captura nativa (Windows Graphics Capture + fallback), UI Automation,
+  SendInput com proteção de foco/oclusão, bandeja, atalho global e overlay transparente.
+- **Leve e rápido:** Rust no núcleo, Tauri 2 + WebView2 na UI, sem Electron nem Python
+  embutido; alvo de instalador enxuto e baixo consumo de memória.
+- **Modelos em nuvem e locais:** DeepSeek (`deepseek-flash`) como provider principal,
+  OpenAI-compatible, Ollama/LM Studio; voz local ou em nuvem.
+- **Seguro por padrão:** modo Preview/Dry-run por padrão, confirmação para ações
+  destrutivas ou sensíveis, `Esc` duas vezes, prioridade total do input do usuário,
+  segredos no Windows Credential Manager/DPAPI e política fail-closed.
+- **Integrado ao opencode-master:** o app controla o OCM/OpenCode via CLI tipada,
+  automação de janela e MCP bidirecional.
+- **Preparado para macOS e Linux:** o núcleo é multiplataforma e as APIs de sistema
+  ficam atrás de traits em `mda-platform`; o MVP é Windows, com portas nativas depois.
+
+## Stack
+
+| Camada | Tecnologia |
+| --- | --- |
+| App desktop | Tauri 2 + WebView2 (Windows), WKWebView/WebKitGTK no futuro |
+| Frontend | Vite + TypeScript puro + CSS próprio (sem framework pesado) |
+| Núcleo | Workspace Rust (`mda-core`, `mda-safety`, `mda-provider`, `mda-ocm`, `mda-platform`) |
+| Windows | `windows` crate: WGC/D3D11, UI Automation, SendInput, WASAPI, WIC |
+| Modelos | DeepSeek Chat Completions SSE (`deepseek-flash`, visão, thinking off) |
+| Voz | WASAPI + STT local opcional (Whisper/ONNX) ou DeepSeek ASR |
+| MCP | Servidor local stdio/HTTP com token bearer, mesmo safety gate |
+| Segredos | Windows Credential Manager / DPAPI; env `DEEPSEEK_API_KEY` também suportada |
+
+## Estrutura inicial
+
+```text
+multi-dive-ai/
+├─ src/                    # UI Vite/TypeScript (janela principal + overlay)
+├─ src-tauri/              # Casca Tauri 2 (Rust, config, capabilities, ícones)
+├─ crates/
+│  ├─ mda-core/            # Tipos, ações, respostas, coordenadas normalizadas
+│  ├─ mda-safety/          # Política de risco, regras Windows, confirmação fail-closed
+│  ├─ mda-provider/        # DeepSeek, payload multimodal, parser SSE incremental
+│  ├─ mda-ocm/             # Ponte tipada/allowlist para o CLI do opencode-master
+│  └─ mda-platform/        # Traits de captura, input, a11y, áudio, overlay, segredos
+├─ docs/
+│  ├─ ARCHITECTURE.md      # Arquitetura detalhada (PT-BR)
+│  ├─ en/ARCHITECTURE.md   # Architecture (EN)
+│  ├─ CLEAN-ROOM.md        # Referências e política clean-room
+│  └─ ROADMAP.md           # Fases até o MVP Windows + portabilidade
+├─ Cargo.toml              # Workspace Rust
+└─ package.json            # Scripts do frontend/Tauri
+```
+
+## Desenvolvimento
+
+Pré-requisitos: Node.js 20+, Rust estável (MSVC), WebView2 (já presente no Windows 11)
+e Visual Studio Build Tools com C++.
+
+```bash
+npm install
+npm run dev          # Vite em http://localhost:1420
+npm run tauri dev    # App Tauri em modo desenvolvimento
+npm test             # Testes Rust do workspace
+npm run build        # Build do frontend
+npm run tauri build  # Instalador Windows (NSIS/MSI)
+```
+
+## Configuração DeepSeek
+
+- Base URL: `https://api.deepseek.com`
+- Modelo de visão/planner: **`deepseek-flash`** (V4.1-Flash-1214, imagens + tool calls + JSON)
+- `deepseek-v4-pro` é texto-only e é rejeitado pelo planejador de tela.
+- Streaming SSE com `thinking: { "type": "disabled" }` para baixa latência.
+- Chave: variável `DEEPSEEK_API_KEY` ou Windows Credential Manager/DPAPI; nunca em arquivo do repositório.
+
+## Integração com opencode-master
+
+O `mda-ocm` expõe comandos permitidos do CLI `ocm` (`doctor`, `list`, `models`, `skills`,
+`rules`, `mcp`, `memory`, `sessions`, `instincts`, `worktree`, `agentshield`, `canvas`,
+`tools`, `secrets exec`), com saída redigida e aprovação para operações de maior impacto.
+O app também terá um perfil de automação para abrir o OpenCode/OCM e executar comandos
+como `/orchestrate` e `/plan`, além de expor seu próprio MCP para os agentes do OCM.
+
+## Documentação
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/en/ARCHITECTURE.md`](docs/en/ARCHITECTURE.md)
+- [`docs/CLEAN-ROOM.md`](docs/CLEAN-ROOM.md)
+- [`docs/ROADMAP.md`](docs/ROADMAP.md)
+
+## Licença
+
+MIT © 2026 Diego Belarmino. Veja [`LICENSE`](LICENSE) e [`NOTICE`](NOTICE).
