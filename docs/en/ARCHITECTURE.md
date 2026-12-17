@@ -94,6 +94,20 @@ architectural, safety, and UX ideas.
   error body caps, sanitized errors (including GitHub tokens); multipart and parser are
   pure, empty transcript rejected and capped at 4000 chars; multipart/WAV buffers zeroized.
   Tests use local TCP mock servers (no real API calls).
+- **Offline voice and downloads** (`stt.rs` `transcribe_local_whisper`, `download.rs`):
+  `transcribe_local_whisper(port, inference_path, wav)` posts an in-memory multipart body
+  (`file` / `audio.wav`, `response_format=json`, `temperature=0.0`) to
+  `http://127.0.0.1:<port>{inference_path}` with redirects disabled, timeouts/caps,
+  response parsing and sanitized errors, 4000-char cap and zeroized buffers (nothing
+  written to disk). `inference_path` is validated: `/inference` (compatibility) or the
+  random per-launch `/inference-<16 hex>` path generated when `whisper-server.exe` starts
+  (`--inference-path`), rejecting any other value before touching the network. `download.rs` fetches the engine/models from fixed pinned HTTPS URLs (official
+  whisper.cpp zip `b5907/whisper-bin-x64.zip` and HuggingFace GGML models
+  `ggml-base-q5_1.bin` 59,707,625 B, `ggml-small-q5_1.bin` 190,085,487 B,
+  `ggml-large-v3-turbo-q5_0.bin` 574,041,195 B): HTTPS remote or loopback-only HTTP
+  (tests), rejects query/fragment/userinfo, redirects(5) for fixed URLs, connect/read/
+  write timeouts, 64 KiB chunks, exact-size validation, `<file>.part` + atomic rename,
+  cleanup/cancellation, chunked progress and sanitized errors.
 - Chunk-safe SSE parser; actions are extracted and executed as soon as complete.
 - Ollama/LM Studio are OpenAI-compatible; future model catalog filters
   `input_modalities` containing `"image"`.
@@ -174,9 +188,15 @@ architectural, safety, and UX ideas.
   redacted `Debug` that never prints the token, plus `redact_ocm_mcp_config_json`. Task
   validation also rejects Unicode `U+2028`/`U+2029` separators and invisible/bidi `Cf`
   format ranges (listed in `is_unsafe_task_char`, including `U+13440..=U+13455`).
+- Program resolution (`resolve_npm_program_detailed`, `resolve_opencode_program_detailed`,
+  `resolve_ocm_program_detailed`, `invalidate_npm_prefix_cache`): env/PATH/npm-prefix
+  lookup with no shell, used by runtime status, self-install and the native runner. Pinned
+  self-install versions are `@opencode/cli@2.5.1` and `opencode-master@0.12.0`.
 - The UI/backend use these helpers for the window profile (typing `/orchestrate`/`/plan` +
-  Enter in Drive mode, with two-step confirmation) and for the OCM preset of the local MCP
-  server.
+  Enter in Drive mode, with two-step confirmation), the OCM preset of the local MCP
+  server, global npm self-install (two-step confirmation, 10 s nonce) and the native
+  `opencode run` runner (no `--auto`/`--yolo`, opt-in screen context, automatic local MCP
+  wiring via `OPENCODE_CONFIG_CONTENT` and `ProcessTreeGuard`).
 
 ### `mda-platform` — portability
 Traits for:
@@ -280,7 +300,18 @@ Traits for:
   shortcut or non-Windows) is returned to the caller and never crashes the app. The Tauri
   app wires this callback, the tray icon (Show / Stop plan-perception / Quit) and
   close-to-tray for the main window; `trigger_global_stop` cancels the active dry-run,
-  stops perception, clears the overlay and emits `app://global-stop` (never injects input).
+  stops perception, clears the overlay, cancels voice capture/download/partial and emits
+  `app://global-stop` (never injects input).
+- `process_tree.rs`: `ProcessTreeGuard` assigns a child process to a Windows Job Object
+  with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; `terminate()` calls `TerminateJobObject` with
+  a direct-PID fallback and `Drop` closes the job handle (killing remaining descendants).
+  Used for npm install/version probes, native `opencode run` and the local
+  `whisper-server.exe`.
+- `windows_list.rs`: bounded visible-window listing for agent permissions
+  (`MAX_VISIBLE_WINDOWS = 64`, up to 512 scanned windows, titles sanitized/truncated to
+  200 chars, stable id `win:<pid>:<hwnd-hex>`), browser process detection (windows/tabs by
+  active-tab title) and deterministic sorting. Pure rules are tested; real window capture
+  is manual.
 
 ## Session flow
 
@@ -340,18 +371,20 @@ Traits for:
    serialized by `ExecutionState.phase` (idle/planning/executing, RAII guard). Excluded
    apps, the auto-replan toggle and `onboardingCompleted` are persisted to
    `%APPDATA%\MultiDiveAI\settings.json` (private mode is intentionally not persisted;
-   legacy JSON missing the key defaults to `false`). In continuous mode, after an approved
-   step is executed the frontend schedules `run_dry_run_plan(continueCycle=true)` with the
-   same goal and a fresh frame.
+   legacy JSON missing the key defaults to `false`), along with `permissions` (allowed
+   monitor/targets) and `voice` (API/offline mode, offline model, partial toggle). In
+   continuous mode, after an approved step is executed the frontend schedules
+   `run_dry_run_plan(continueCycle=true)` with the same goal and a fresh frame.
 2. `execute_plan_step(planId, sequence, clientToken, confirmRisk, confirmationToken)` only
    accepts **Background** or **Drive** mode (never Preview/Guide), a non-empty token and the
    idle phase. It validates plan id/token, an existing, non-executed,
    non-`Blocked`/`Done`/`Ask` step, re-evaluates the action with the current `SafetyGate`,
    and requires the saved target (handle + PID + bounds) to still be the current external
-   target; otherwise a new plan is required. Only the primary monitor is used.
-   `set_execution_mode` switches Preview/Guide/Background/Drive under the phase lock and is
-   refused during execution; `set_preview_mode` remains the Preview/Drive alias; Preview and
-   Guide keep `SafetyGate.preview_only=true`.
+   target; otherwise a new plan is required. The stored plan monitor is used (restricted
+   by the allowed screen when set). `set_execution_mode` switches
+   Preview/Guide/Background/Drive under the phase lock and is refused during execution;
+   `set_preview_mode` remains the Preview/Drive alias; Preview and Guide keep
+   `SafetyGate.preview_only=true`.
 3. Blocked never runs. `Allow` runs on the explicit **Executar** click.
    Sensitive/destructive returns `needs_confirmation` with a 128-bit OS-random single-use
    nonce issued by the backend (5 s TTL, one per plan, bound to sequence+nonce; a failed
@@ -375,53 +408,72 @@ Traits for:
    token, converts the step into a normalized annotation (ring/ripple at the approved point
    or a text note at the target center), requires the current target to still be the same
    window approved in the plan (handle + PID + bounds; otherwise asks for a new plan),
-   positions the overlay on the primary monitor (same normalized space as the planner /
-   screenshot), and shows the click-through, non-focusable `overlay` window
+   positions the overlay on the plan's stored monitor (same normalized space as the
+   planner / screenshot, restricted by the allowed screen when set), and shows the
+   click-through, non-focusable `overlay` window
    (`set_ignore_cursor_events`), emitting `overlay://annotations`. `src/overlay.ts` draws the ring, ripple or note without
    capturing the screen; nothing is injected or executed. `hide_overlay`, mode change (which
    also clears pending confirmations), new plan, target change/closure or stop clear the
    overlay.
 
-### UI (light-default theme), collapsible sidebar and floating HUD
+### Final UI (light-default theme), Configuração, permissions and floating HUD
 
-1. **Main window with light-default theme and compact layout:** light is the default
-   (`<html data-theme="light">`; `:root` tokens: background `#f4f7fb`, surface `#ffffff`,
-   border `#dce5f0`, text `#0f1b2d`, muted `#5c6e86`), with dark as an override
+1. **Final single-screen no-scroll main window with light-default theme:** light is the
+   default (`<html data-theme="light">`; `:root` tokens: background `#f4f7fb`, surface
+   `#ffffff`, border `#dce5f0`, text `#0f1b2d`, muted `#5c6e86`), with dark as an override
    `html[data-theme="dark"]` preserving the dark navy premium palette (background
    `#080E1B`, sidebar `#0B1424`, surface `#111C30`, border `#243651`, primary `#0878F9`,
    cyan `#34D9E8`, success `#16C784`, warning `#F5B942`, danger `#F05D67`, text `#F1F5FC`,
    muted `#91A1B8`). `#theme-toggle-btn` toggles light/dark, updates
    `aria-pressed`/`aria-label` and persists only `localStorage["multidive.theme"]`
-   (`"dark"` selects dark, anything else = light; UI-only preference). The layout is
-   compact and minimalist: 220px sidebar with active navigation, two-column content grid
-   responsive from 1280×720 to 1920×1080/DPI, standardized cards/controls, compact spacing,
-   hidden verbose prose/notes and a height-aware compact media query
-   (`@media (min-width: 1101px) and (max-height: 940px)`); onboarding and overlay follow
-   the same theme. Visual QA screenshots (light/dark at 1920×1080, 1366×768 and 1280×720)
-   showed no horizontal overflow, collapsed STT details and the voice panel hidden at idle;
-   1920×1080 and 1600×900 fit without scroll and 1366×768 has minimal scroll. The **O que
-   já está pronto nesta build** (Roteiro) section, sidebar Roteiro link and
-   feature-grid/engine-pill UI were removed; `get_app_info` still returns `features` (API
-   unchanged) and the `voice` feature status is `"ready"` on Windows (`"partial"`
-   off-Windows). IPC commands and original IDs/handlers are preserved except the
-   intentionally removed elements; `#prompt-count` (0/2000 counter), `#plan-empty-cta`
-   ("Gerar plano agora", same plan flow) and the theme/sidebar/voice IDs are additive
-   (`#voice-btn`, `#voice-panel`, `#voice-status-text`, `#voice-level`,
-   `#voice-level-fill`, `#voice-timer`, `#voice-stop-btn`, `#voice-transcript`,
-   `<details class="stt-config">` with `#stt-provider-label`/`#stt-key-state`/
-   `#stt-key-input`/`#stt-save-btn`/`#stt-clear-btn`/`#stt-output`).
-   `#sidebar-collapse-btn` toggles `.shell.sidebar-collapsed` (68px icon-only sidebar;
-   labels, build-meta and preview pill content hidden), updates `aria-expanded`/`aria-label`,
-   and persists only in `localStorage["multidive.sidebarCollapsed"]` (UI preference, not
-   security state); the button is hidden at ≤900px where the sidebar becomes horizontal.
-2. **`hud` window:** `hud.html` + `src/hud.ts` + `src/hud.css` (Vite multi-entry,
+   (`"dark"` selects dark, anything else = light; UI-only preference). The final layout is
+   **single-screen, no-scroll** at 1280×720, 1366×768, 1600×900 and 1920×1080/DPI (page
+   overflow hidden; only the settings modal body and output blocks scroll internally). The
+   220px sidebar (collapsible to 68px via `#sidebar-collapse-btn`/`.shell.sidebar-collapsed`,
+   `aria-expanded`/`aria-label`, `localStorage["multidive.sidebarCollapsed"]`, brand and
+   footer/preview pill kept, hidden ≤900px) has a single menu button **Configuração**
+   `#settings-btn` (the onboarding link also opens settings). The
+   `#settings-backdrop`/`#settings-card` modal is `role="dialog"`, `aria-modal`, closes on
+   Esc, traps Tab inside, marks the background `inert`, restores focus and scrolls
+   internally; it contains DeepSeek (a single model line "DeepSeek V4.1 Flash 1214", key
+   state/manager and Configuração › Voz / STT), Privacidade & Exclusões and **Permissões do
+   agente** `#permissions`, plus advanced `<details>` with UIA (`#uia-section`). The model
+   is shown once in the top chip ("DeepSeek"/key status) and once in settings. The **Visão
+   do agente** card (`#capture`) was simplified to a single `#live-btn` ("Iniciar Dive
+   AI"/"Parar Dive AI") plus the persistent `#vision-warning` "O agente está vendo sua tela
+   agora"; all technical metadata/preview (WGC/D3D11, GDI, fps, backend, monitor,
+   resolution, seq/reason, timings, emitted/skipped, diff, JPEG bytes) were removed from
+   the DOM. The Safety card uses friendlier copy (Segurança / Você está no controle /
+   Protegido, same Preview switch) and policy quick-test chips were removed. `get_app_info`
+   still returns `features` (API unchanged) and the `voice` feature status is `"ready"` on
+   Windows (`"partial"` off-Windows). Existing IDs/handlers/IPC are preserved (including
+   `#prompt-count`, `#plan-empty-cta` and the theme/sidebar/voice IDs: `#voice-btn`,
+   `#voice-panel`, `#voice-status-text`, `#voice-level`, `#voice-level-fill`,
+   `#voice-timer`, `#voice-stop-btn`, `#voice-transcript`, `<details class="stt-config">`
+   with `#stt-provider-label`/`#stt-key-state`/`#stt-key-input`/`#stt-save-btn`/
+   `#stt-clear-btn`/`#stt-output`), plus the new `settings-*`, `permissions/*` and
+   `voice-mode-select`/`voice-partial-toggle`/`voice-offline-section`/`voice-offline-model`/
+   `voice-model-status`/`voice-model-download-btn`/`voice-model-progress` IDs.
+2. **Agent permissions (`list_agent_targets`/`set_agent_permissions`):** both commands are
+   `ensure_main_webview`; `list_agent_targets` refuses private mode and returns bounded
+   monitors, visible windows/open apps (including browser windows/tabs by active-tab title,
+   `windows_list.rs`) and current permissions. `set_agent_permissions` validates/normalizes
+   (case-insensitive process/title, max 32 targets, title ≤200 chars, monitor ≤120 chars),
+   persists to `settings.json` (`permissions`) and clears target/caches/overlay when
+   changed. When `allowed_targets` is non-empty, planning, execution, MCP
+   `observe`/`screenshot`, UIA, capture preview, continuous perception, OCM profile and
+   native screen context only accept permitted targets (process or process+title);
+   `allowed_monitor` (stable device ids) restricts monitors/screens (`apply_allowed_monitor`,
+   `permissions_allow_monitor`). Private mode and excluded apps are checked first and
+   always take precedence; fail-closed when no target can be verified.
+3. **`hud` window:** `hud.html` + `src/hud.ts` + `src/hud.css` (Vite multi-entry,
    producing `dist/hud.html`), configured in `src-tauri/tauri.conf.json` as 480×88,
    transparent, `decorations=false`, always-on-top, `skipTaskbar`, `visible=false` and
    `focus=false`. It is hidden while idle and non-focusable (`set_focusable(false)`, never
    `set_focus`); the backend positions it top-right of the primary monitor with a 24px
    margin (`hud_top_right_position`/`sync_hud_window`). The `default` capability includes
    `hud` with `core:default` only; CSP is unchanged.
-3. **Derived state, no second engine:** `current_hud_state`/`derive_hud_state` compute the
+4. **Derived state, no second engine:** `current_hud_state`/`derive_hud_state` compute the
    camelCase `HudState` (`status`, `title`, `detail`, `goal`, `planId`, `totalSteps`,
    `completedSteps`, `currentStep`, `progressPercent`, `pauseSupported`, `mode`,
    `privateMode`, `updatedAtMs`) from `AppState`/`last_plan`/phase and transient
@@ -433,7 +485,7 @@ Traits for:
    (`ensure_hud_or_main_webview`): the former reuses `trigger_global_stop` (which already
    emits the updated state), the latter shows/focuses the main window
    (`show_main_window`).
-4. **HUD security/UX rules:** the HUD never confirms sensitive/destructive actions (every
+5. **HUD security/UX rules:** the HUD never confirms sensitive/destructive actions (every
    step still requires explicit UI approval) and carries no nonces, `clientToken` or
    secrets; text passes through `redact_sensitive` and is truncated (≤140 detail / ≤120
    goal). Progress uses executable steps only (`completed_executable`/`total_executable`,
@@ -449,7 +501,7 @@ Traits for:
    while idle does not pop the HUD. The `hud.ts` frontend uses `textContent` only,
    discards out-of-order states by `updatedAtMs`, and shows the demo preview only outside
    Tauri.
-5. **Opt-in capture without HUD:** `WindowRevealGuard::hide` hides `main` and `hud`, sets
+6. **Opt-in capture without HUD:** `WindowRevealGuard::hide` hides `main` and `hud`, sets
    `hud_capture_suppressed`, and serializes suppression/visibility with the leaf
    `hud_window_sync` mutex (never holding locks across emits or window getters that block
    on the main thread); `reveal`/`Drop` restore the main window and resync the HUD without
@@ -508,8 +560,30 @@ Traits for:
    full config only after clicking **Revelar preset completo (contém token)** with a secret
    warning; the full JSON is held only in a JS variable and cleared/hidden on error or when
    the server stops; the token is never logged or stored.
+6. **Runtime, self-install and native runner:** the unified `#ocm` card ("OCM · OpenCode")
+   groups everything; `#ocm-advanced` keeps MCP/Drive/CLI OCM/launcher in a collapsed
+   `<details>`. `get_opencode_runtime_status` (main window) probes npm/opencode/ocm
+   versions with a time bound and returns friendly detail (missing npm, etc.);
+   `check_ocm` also has friendly missing detail. `install_opencode_runtime`
+   (`#ocm-install-btn`, main window, blocked in private mode) requires a single-use
+   backend nonce (10 s, token disarmed on private mode/global stop) and runs exactly
+   `npm install -g @opencode/cli@2.5.1 opencode-master@0.12.0` without a shell, pinned
+   versions, 5 min timeout, single-flight, cancel on global stop/private mode, bounded/
+   redacted output (256 KiB capture / 12,000 chars), npm resolution via env/PATH/prefix
+   and cache invalidation. `run_opencode_native` (main window) refuses private mode,
+   validates project/profile/task and spawns `opencode run <prompt>` (no
+   `--auto`/`--yolo`), with opt-in screen context (OFF by default; bounded/redacted
+   summary ≤1200 chars, omitted in private mode/excluded foreground); it auto-starts the
+   local loopback MCP (`ensure_mcp_server_running`), merges the config with existing
+   `OPENCODE_CONFIG_CONTENT` (`mcp.multidive`) keeping the bearer token only in the child
+   process env (never argv/logs/output), fails open if MCP fails and stops the MCP only if
+   this run started it via an RAII guard; private mode is rechecked before
+   registration/spawn; single-flight/cancel/global stop/private/exit; 120 s timeout;
+   process tree killed via `ProcessTreeGuard` (Job Object); bounded/redacted output.
+   Enter in the project directory opens the project; the task runs only through the
+   explicit **Executar no OpenCode** button.
 
-### Voice: WASAPI + STT (Phase 3 partial)
+### Voice: WASAPI + cloud/offline STT and partial (Phase 3 partial)
 
 1. **Audio capture:** `crates/mda-win/src/audio.rs` (`WasapiCapture`, shared-mode WASAPI
    capture on the default `eCapture`/`eConsole` endpoint, 16 kHz mono PCM16, streaming
@@ -519,47 +593,77 @@ Traits for:
    15 s; the worker emits `voice://level` (~60 ms) with `{ level, capturedMs }`. Audio stays
    in memory only; samples and WAV are zeroized after use and nothing is persisted. Off
    Windows `WasapiCapture` returns `Unsupported`.
-2. **Configuration and STT:** `resolve_voice_stt_config` uses `SttConfig`
-   (`mda-provider::stt`) with provider `openai` (default) or `elevenlabs`
-   (`MDA_STT_PROVIDER`, overrides `STT_API_URL`/`STT_MODEL`) and key precedence
-   `STT_API_KEY` → `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → Windows Credential Manager
+2. **Settings (API and offline):** `VoiceSettings` persisted in `settings.json`
+   (`mode:"api"|"offline"`, `offline_model:"base"|"small"|"turbo"`, `partial_enabled:false`
+   by default; API mode preserves env/vault behavior). `get_voice_settings`,
+   `set_voice_settings` and `download_voice_model` are `ensure_main_webview`;
+   `voice://model-progress` is main-only and throttled ~200 ms. Offline data lives in
+   `%LOCALAPPDATA%\MultiDiveAI\voice` (fallbacks) with `engine/` and `models/`. The official
+   whisper.cpp zip is downloaded from a fixed HTTPS URL and extracted with Windows
+   `tar.exe -xf` (no shell, System32/PATH, zip deleted after extraction,
+   `Release/whisper-server.exe`); HuggingFace GGML models are validated by exact size
+   (`ggml-base-q5_1.bin` 59,707,625 B, `ggml-small-q5_1.bin` 190,085,487 B,
+   `ggml-large-v3-turbo-q5_0.bin` 574,041,195 B), `.part` + atomic rename, single-flight
+   and global-stop cancellation. The local engine runs
+   `whisper-server.exe -m model --host 127.0.0.1 --port <ephemeral> -l pt -nt -t <=4` on
+   loopback (single-flight, ready within 20 s, drained stdout/bounded stderr tail,
+   `ProcessTreeGuard`, cached per model, stopped on mode/model change, private mode,
+   download start and exit). Transcription uses `transcribe_local_whisper` (in-memory
+   multipart to `http://127.0.0.1:<port>/inference`, redirects off, timeouts/caps, ≤4000
+   chars, zeroized buffers; no audio files).
+3. **Cloud STT:** `resolve_voice_stt_config` uses `SttConfig` (`mda-provider::stt`)
+   with provider `openai` (default) or `elevenlabs` (`MDA_STT_PROVIDER`, overrides
+   `STT_API_URL`/`STT_MODEL`) and key precedence `STT_API_KEY` →
+   `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → Windows Credential Manager
    `MultiDiveAI/SttApiKey`. The key is validated (8–512 chars, no whitespace/control),
    never echoed/logged and redacted in `Debug`; multipart upload follows HTTPS
    remote/loopback-only HTTP, rejects userinfo/query/fragment, redirects disabled, 10 s
    connect / 30 s total timeout, 4 MiB/512 KiB/4 KiB caps, sanitized errors and empty
-   transcript rejection/4000-char cap.
-3. **Commands and events:** `get_voice_status`, `save_stt_api_key`, `clear_stt_api_key`,
-   `start_voice_capture` and `stop_voice_capture` are all `ensure_main_webview` and return
-   camelCase `VoiceStatus` (`status/detail/sttConfigured/sttProvider/sttSource/capturing/
-   lastTranscript/maxDurationMs/error`); `voice://state`, `voice://level` and
-   `voice://transcript` (`{text,isFinal,error}`) are emitted only to `main` via `emit_to`
-   (no global broadcast). `stop_voice_capture` is soft stop (transcribes collected audio);
-   global stop and private mode perform a hard cancel (stop the microphone, clear state and
-   suppress the transcript).
-4. **Privacy and cancellation:** private mode blocks start, clears the last transcript and
-   cancels; excluded foreground is rechecked every ~500 ms during capture and cancels/
-   discards without transcribing; the worker checks cancel/private before and after
-   starting the microphone; a new capture clears `lastTranscript`. On app exit
-   (`RunEvent::Exit`), `shutdown_voice_capture`/`take_voice_capture_for_shutdown` join a
-   listening worker but detach a worker in `processing` (`shutdown_should_join`), whose late
-   result is discarded; a drop guard clears ownership on panic. An in-flight STT request
-   cannot be interrupted on cancel/exit — the worker is detached and the result ignored.
-5. **UI and flow:** `#voice-btn` toggles capture; the compact `#voice-panel` shows status,
-   real level meter, timer `capturedMs/maxDurationMs`, stop and transcript; the collapsible
-   `<details class="stt-config">` block sits inside Model & Provider with password input/
-   save/clear/output. The frontend ignores voice events/transcript in private mode, clears
-   transcript/UI on private mode, hides stale `lastTranscript` while listening/processing,
-   shows the backend detail/hint for private/missing STT and disables the mic in private
-   mode; the browser mock never pretends to be listening or configured; everything uses
-   `textContent`. The final transcript fills the prompt input and invokes the existing
+   transcript rejection/4000-char cap. Offline `VoiceStatus` reports
+   `sttProvider:"offline"`, `sttSource:"local"`, `sttConfigured` = engine+model ready and
+   clear errors when model/engine are missing, without faking listening.
+4. **Commands and events:** `get_voice_status`, `save_stt_api_key`, `clear_stt_api_key`,
+   `start_voice_capture`, `stop_voice_capture`, `get_voice_settings`, `set_voice_settings`
+   and `download_voice_model` are all `ensure_main_webview` and return camelCase
+   `VoiceStatus` (`status/detail/sttConfigured/sttProvider/sttSource/capturing/
+   lastTranscript/maxDurationMs/error`); `voice://state`, `voice://level`,
+   `voice://transcript` (`{text,isFinal,error}`) and `voice://model-progress` are emitted
+   only to `main` via `emit_to` (no global broadcast). `stop_voice_capture` is soft stop
+   (transcribes collected audio); global stop and private mode perform a hard cancel (stop
+   the microphone, clear state and suppress the transcript). `start_voice_capture` ensures
+   the offline engine in `spawn_blocking` and rechecks privacy/exclusion/settings. Opt-in
+   partial transcription (`partialEnabled`, ~900 ms interval, ≥700 ms new samples, 15 s/
+   240k sample snapshot cap, single latest-wins worker, cancel/private/ownership checks,
+   zeroized buffers) emits `voice://transcript {isFinal:false}` only for non-empty changed
+   text, ignores errors, never changes status and never triggers a plan.
+5. **Privacy and cancellation:** private mode blocks start, clears the last transcript,
+   stops the offline engine and cancels; excluded foreground is rechecked every ~500 ms
+   during capture and cancels/discards without transcribing; the worker checks
+   cancel/private before and after starting the microphone; a new capture clears
+   `lastTranscript`. On app exit (`RunEvent::Exit`),
+   `shutdown_voice_capture`/`take_voice_capture_for_shutdown` join a listening worker but
+   detach a worker in `processing` (`shutdown_should_join`), whose late result is discarded;
+   a drop guard clears ownership on panic. The offline engine is stopped on mode/model
+   change, private mode, download start and exit. An in-flight STT request cannot be
+   interrupted on cancel/exit — the worker is detached and the result ignored.
+6. **UI and flow:** `#voice-btn` toggles capture; the compact `#voice-panel` shows status,
+   real level meter, timer `capturedMs/maxDurationMs`, stop and transcript; voice settings
+   live in **Configuração › Voz / STT** (API/offline mode select, partial toggle, offline
+   model/size/status/download/progress and API provider key manager). The frontend ignores
+   voice events/transcript in private mode, clears transcript/UI on private mode, hides
+   stale `lastTranscript` while listening/processing, shows the backend detail/hint for
+   private/missing STT and disables the mic in private mode; the browser mock never
+   pretends to be listening, configured or downloading; everything uses `textContent`. The
+   final transcript (`isFinal:true`) fills the prompt input and invokes the existing
    dry-run flow (`runPlan()`) only when not in private mode and not busy; planning never
    executes and every step still requires UI approval.
-6. **Validation:** automated tests are pure (audio helpers, STT config/URL/key/multipart/
-   parser/errors with local mock TCP servers, pure VAD/state/redaction/shutdown tests in
-   Tauri; no real microphone or real provider call). Real WASAPI microphone capture, real
-   STT provider upload/transcription, privacy/exclusion transitions during listening/
-   processing and exit during transcription still require manual Windows desktop
-   validation.
+7. **Validation:** automated tests are pure (audio helpers, STT config/URL/key/multipart/
+   parser/errors with local mock TCP servers, download URL/size/`.part`/percent, whisper
+   args, partial worker, pure VAD/state/redaction/shutdown tests in Tauri; no real
+   microphone, provider, download or engine call). Real WASAPI microphone capture, real
+   STT provider upload/transcription, real offline download/transcription,
+   privacy/exclusion transitions during listening/processing and exit during transcription
+   still require manual Windows desktop validation.
 
 ## Security and privacy
 
@@ -585,6 +689,20 @@ Traits for:
   before typing, and a takeover check between typing and Enter;
   launcher is shell-free, arg-free and validates an absolute local directory (verbatim
   prefix stripped; `\\?\UNC\...`/device rejected).
+- OCM self-install and native runner: main window only, blocked in private mode;
+  self-install requires a single-use backend nonce (10 s), pinned versions
+  (`@opencode/cli@2.5.1`, `opencode-master@0.12.0`), no shell, 5 min timeout,
+  single-flight, cancel on global stop/private mode and bounded/redacted output; the
+  install token is disarmed on private mode/global stop. `opencode run` never receives
+  `--auto`/`--yolo`, screen context is opt-in (off by default, omitted in private
+  mode/excluded apps), the MCP bearer token lives only in the child
+  `OPENCODE_CONFIG_CONTENT` env (never argv/logs/output), MCP is auto-started/auto-stopped,
+  timeout is 120 s and the process tree is killed by Job Object (`ProcessTreeGuard`).
+- Agent permissions: `permissions` in `settings.json` is normalized/bounded and enforced
+  by the backend in planning, execution, MCP `observe`/`screenshot`, UIA, capture preview,
+  perception, OCM profile and native context; `allowed_monitor` uses stable device ids and
+  `allowed_targets` matches process or process+title; private mode and excluded apps always
+  take precedence (fail-closed when no target can be verified).
 - Threat model, trust boundaries and residual risks: [`docs/THREAT-MODEL.md`](../THREAT-MODEL.md).
 - The model can never approve itself; confirmation comes from the user/UI.
 - Password fields and destructive shell text are blocked; `Preview` and `Guide` execute
@@ -601,23 +719,28 @@ Traits for:
   not activate the window. UIA snapshots never read values or password names/ids. Blocked
   never runs; the app itself and the shell are never targets.
 - Keys only in env or OS store; CLI output redacted; audit logs contain no secrets.
-  The Model & Provider card saves/removes the DeepSeek key in Windows Credential Manager
-  (`save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`), never returns
-  the value to the UI and keeps `DEEPSEEK_API_KEY` with precedence when set. The **Voz /
-  STT** block saves/removes the voice key under target `MultiDiveAI/SttApiKey`
-  (`save_stt_api_key`/`clear_stt_api_key`), with precedence `STT_API_KEY` →
-  `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → vault, the same validation (8–512 chars, no
-  whitespace/control), never returns the value to the UI, and voice errors are sanitized
-  (including GitHub tokens).
+  The **Configuração** window (DeepSeek section) saves/removes the DeepSeek key in Windows
+  Credential Manager (`save_deepseek_api_key`/`clear_deepseek_api_key`/
+  `get_secret_status`), never returns the value to the UI and keeps `DEEPSEEK_API_KEY` with
+  precedence when set. The **Voz / STT** block saves/removes the voice key under target
+  `MultiDiveAI/SttApiKey` (`save_stt_api_key`/`clear_stt_api_key`), with precedence
+  `STT_API_KEY` → `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → vault, the same validation
+  (8–512 chars, no whitespace/control), never returns the value to the UI, and voice
+  errors are sanitized (including GitHub tokens).
 - Voice: microphone audio stays in memory only and is sent to the configured STT provider
-  over HTTPS (or loopback if `STT_API_URL` points to a local gateway), with multipart/WAV
-  buffers zeroized; private mode blocks start, clears the last transcript and hard-cancels,
-  global stop cancels without transcribing, an excluded foreground app is rechecked every
-  ~500 ms and cancels/discards without transcribing, and exit detaches an in-flight
-  processing worker (result discarded). Voice commands are main-window only and `voice://*`
-  events are delivered only to `main`; the transcript (up to 4000 chars) is shown in the
-  UI/prompt and only reaches DeepSeek when a dry-run plan is generated. An in-flight STT
-  request is not interruptible on cancel/exit — its result is ignored.
+  over HTTPS (or loopback if `STT_API_URL` points to a local gateway) or, in offline mode,
+  to the loopback `whisper-server.exe`, with multipart/WAV buffers zeroized; private mode
+  blocks start, clears the last transcript, stops the engine and hard-cancels, global stop
+  cancels without transcribing (and cancels downloads/partials), an excluded foreground
+  app is rechecked every ~500 ms and cancels/discards without transcribing, and exit
+  detaches an in-flight processing worker (result discarded). Voice commands are
+  main-window only and `voice://*` events are delivered only to `main`; the transcript (up
+  to 4000 chars) is shown in the UI/prompt and only reaches DeepSeek when a dry-run plan
+  is generated. Offline downloads use fixed pinned HTTPS URLs, exact-size validation and
+  `.part` atomic rename; opt-in partial snapshots are bounded (15 s/240k samples),
+  zeroized and never trigger a plan. An in-flight STT request is not interruptible on
+  cancel/exit — its result is ignored. Real downloads/engine runs still require manual
+  validation.
 - Global controls: `Ctrl+Alt+Q` and the tray only cancel the plan, stop perception and
   clear the overlay; neither injects desktop input.
 - Privacy: private mode (`set_private_mode`) blocks planning, capture, perception, UIA
@@ -688,15 +811,27 @@ Traits for:
   visibility/click-through predicates), plus pure voice tests (VAD, level/privacy-recheck
   throttles, error sanitization incl. GitHub, shutdown join/detach decision, panic cleanup
   guard, private/excluded/duplicate preflight, status/config error reporting and camelCase
-  `VoiceStatus`/event contracts).
+  `VoiceStatus`/event contracts), permissions (strict/lenient normalization, process/title
+  matching, monitor selection, observation/capture gates and persistence), offline settings
+  (models/sizes/URLs, readiness, whisper args, partial worker, progress throttle), OCM
+  runtime/self-install (two-step nonce/pinned args) and native runner (prompt/redacted and
+  omitted screen context, `OPENCODE_CONFIG_CONTENT` merge, env-only token, auto-started MCP
+  guard).
 - `mda-win::audio`: pure WAV PCM16 helpers (header + samples), RMS 0–100, mono downmix,
   linear and streaming resampler (phase/length/continuity across packets), float32/PCM16/
   extensible format classification/validation and packet conversion to 16 kHz; off
   Windows an `Unsupported` stub (no real microphone capture).
 - `mda-provider::stt`: provider/key/precedence/override resolution, key validation without
-  echo, HTTPS/loopback URL policy, OpenAI/ElevenLabs multipart framing, parsing/transcript
-  cap and local mock TCP servers for both providers, sanitized errors without key echo and
-  the 512 KiB response cap (no real API calls).
+  echo, HTTPS/loopback URL policy, OpenAI/ElevenLabs/local whisper.cpp multipart framing,
+  parsing/transcript cap and local mock TCP servers for both providers and `/inference`,
+  sanitized errors without key echo and the 512 KiB response cap (no real API/engine calls).
+- `mda-provider::download`: URL policy (HTTPS or loopback HTTP, rejects
+  query/fragment/userinfo), pinned URLs/sizes, exact-size validation, `.part` + atomic
+  rename/cleanup, cancellation and chunked progress with a local mock TCP server (no real
+  GitHub/HuggingFace download).
+- `mda-ocm` (program resolution) and `mda-win` (`process_tree.rs`/`windows_list.rs`):
+  env/PATH/npm-prefix resolution, pinned specs, title sanitization/browser detection/
+  bounded listing and Job Object guard fallback (no real process killed in unit tests).
 - `mda-win::secret`/`hotkey`/`hooks`: DeepSeek and STT key validation (length/characters),
   `MultiDiveAI/DeepSeekApiKey` and `MultiDiveAI/SttApiKey` targets, global hotkey label,
   pure `DoubleEscapeTracker`/takeover flag and stale-owner/
@@ -715,20 +850,21 @@ Traits for:
   loopback MCP URL, header-safe token and JSON preset with structural redaction/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` with synthetic BGRA frames covers the change
   gate, JPEG, frame ring and latency (no real screen capture).
-- Verification run in this cycle: `cargo test --workspace` (294 passed, 0 failed, 1 ignored
+- Verification run in this cycle: `cargo test --workspace` (345 passed, 0 failed, 1 ignored
   — pre-existing `tests::capture_command_works_on_a_real_desktop` real-desktop capture test
   requiring an interactive Windows desktop), `cargo clippy --workspace --all-targets
   -- -D warnings` and `cargo fmt --all -- --check` clean, and `npm run build` (tsc + Vite,
   emitting `dist/index.html`, `dist/hud.html` and `dist/overlay.html`) passed. `npm run
   tauri build` was verified on the earlier tree (HEAD 081c922: release `multidive.exe` +
   NSIS 3.59 MiB and MSI 5.24 MiB; smoke opened the main window with HUD and overlay hidden
-  at idle) and was not re-run in this pass. `cargo deny
+  at idle) and was not re-run for this newest tree (pending/manual). `cargo deny
   check` (cargo-deny 0.22.3) and `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilities
   across 426 dependencies) were verified earlier (all checks ok) and remain unchanged (no
   `Cargo.lock`/dependency version changes); they stay wired into CI. Installer signing and
   manual real-desktop validation (WGC/GDI/UIA/SendInput/hooks, the real floating HUD:
-  visibility/click-through/transparency/Drive interaction, and voice: real WASAPI
-  microphone capture + real STT provider upload/transcription) have not been run.
+  visibility/click-through/transparency/Drive interaction, voice: real WASAPI microphone
+  capture + real STT provider upload/transcription + real offline Whisper download/
+  transcription, and real `opencode`/`npm` runs) have not been run.
 - Privacy: process-exclusion normalization/dedup (no path, limits), matching with/without
   `.exe` and rejection of excluded targets; `ExternalTarget` exposes `process_name` (pure
   test).
@@ -761,9 +897,17 @@ Traits for:
   (pre-existing). Real visibility, transparency, click-through and Drive interaction on the
   primary monitor require manual Windows desktop validation.
 - Voice: real WASAPI microphone capture (default endpoint formats, level/VAD/soft stop),
-  real STT provider upload/transcription (OpenAI/ElevenLabs or loopback gateway),
+  real STT provider upload/transcription (OpenAI/ElevenLabs or loopback gateway), real
+  offline Whisper download/engine/transcription, partial live transcription,
   private-mode/excluded-app switches during listening/processing and exit during
-  transcription require manual validation; the chosen provider receives the recorded audio
-  and an in-flight STT request is not interrupted on cancel (result discarded).
+  transcription require manual validation; the chosen provider receives the recorded audio,
+  the local engine is a third-party binary on loopback while active, and an in-flight STT
+  request is not interrupted on cancel (result discarded).
+- Offline Whisper and OCM self-install/native runner: downloads come from fixed pinned
+  HTTPS URLs (GitHub/HuggingFace) and `npm install -g` fetches pinned third-party packages
+  from the npm registry; these run with the user's permissions and are not sandboxed.
+  Real downloads/extraction/engine execution and real `opencode`/`npm` runs require manual
+  Windows validation. UI single-screen/no-scroll and settings-modal ergonomics are not a
+  security boundary.
 
 Portuguese version: [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md).

@@ -101,9 +101,12 @@ unsafe extern "system" fn enum_monitor_proc(
         let name = String::from_utf16_lossy(&info.szDevice[..device_len]);
         let rect = info.monitorInfo.rcMonitor;
         let index = list.len();
+        let device_name = Some(name).filter(|name| !name.is_empty());
+        let existing_ids: Vec<String> = list.iter().map(|m| m.info.id.clone()).collect();
+        let id = stable_monitor_id(device_name.as_deref(), index, &existing_ids);
         let info = MonitorInfo {
-            id: format!("display-{index}"),
-            name: Some(name).filter(|name| !name.is_empty()),
+            id,
+            name: device_name,
             x: rect.left,
             y: rect.top,
             width: (rect.right - rect.left).max(0) as u32,
@@ -123,6 +126,29 @@ unsafe extern "system" fn enum_monitor_proc(
 // Windows defines MONITORINFOF_PRIMARY as 1; declaring it locally avoids
 // depending on the constant's typed-wrapper shape across windows-rs versions.
 const MONITORINFOF_PRIMARY: u32 = 1;
+
+/// Stable monitor identity: prefer the Win32 device name (e.g.
+/// `\\.\DISPLAY1`) so hot-plugging/reordering displays does not change ids;
+/// fall back to `display-{index}` when the device name is unavailable and
+/// disambiguate duplicates with an index suffix.
+fn stable_monitor_id(device_name: Option<&str>, index: usize, existing: &[String]) -> String {
+    let base = device_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("display-{index}"));
+    if !existing.iter().any(|id| id == &base) {
+        return base;
+    }
+    let mut suffix = index;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !existing.iter().any(|id| id == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
 
 pub fn list_monitors() -> Result<Vec<MonitorInfo>, CaptureError> {
     init_process_dpi_awareness();
@@ -753,4 +779,31 @@ where
         backend: Some(backend),
         stats,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_monitor_id_prefers_device_name_and_disambiguates() {
+        assert_eq!(
+            stable_monitor_id(Some(r"\\.\DISPLAY1"), 0, &[]),
+            r"\\.\DISPLAY1"
+        );
+        assert_eq!(stable_monitor_id(None, 2, &[]), "display-2");
+        assert_eq!(stable_monitor_id(Some("  "), 1, &[]), "display-1");
+        let existing = vec![r"\\.\DISPLAY1".to_string()];
+        assert_eq!(
+            stable_monitor_id(Some(r"\\.\DISPLAY1"), 1, &existing),
+            r"\\.\DISPLAY1-1"
+        );
+        let existing = vec![r"\\.\DISPLAY1".to_string(), r"\\.\DISPLAY1-1".to_string()];
+        assert_eq!(
+            stable_monitor_id(Some(r"\\.\DISPLAY1"), 1, &existing),
+            r"\\.\DISPLAY1-2"
+        );
+        let existing = vec!["display-0".to_string()];
+        assert_eq!(stable_monitor_id(None, 0, &existing), "display-0-0");
+    }
 }

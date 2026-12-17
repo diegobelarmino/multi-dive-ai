@@ -8,7 +8,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +181,363 @@ pub struct OcmOutput {
     pub stderr: String,
 }
 
+/// Result of resolving an external CLI program (OpenCode, OCM, npm).
+///
+/// `program` is always usable as a `Command` argument (it may be the bare
+/// fallback name); `found` is true only when an existing executable file was
+/// located via an environment override, PATH scan or the npm global prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramResolution {
+    pub program: PathBuf,
+    pub found: bool,
+}
+
+pub const OPENCODE_PROGRAM_NAMES: &[&str] =
+    &["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"];
+pub const OCM_PROGRAM_NAMES: &[&str] = &["ocm.exe", "ocm.cmd", "ocm.bat", "ocm"];
+pub const NPM_PROGRAM_NAMES_WINDOWS: &[&str] = &["npm.cmd", "npm.exe", "npm.bat", "npm"];
+pub const NPM_PROGRAM_NAMES_UNIX: &[&str] = &["npm"];
+
+const NPM_PREFIX_TIMEOUT_MS: u64 = 5_000;
+const NPM_PREFIX_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_PREFIX_CHARS: usize = 1024;
+
+fn env_override_value(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_program_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn env_candidate_names(raw: &str) -> Vec<String> {
+    let mut names = vec![raw.to_string()];
+    if cfg!(windows) && !raw.contains('.') {
+        for ext in ["exe", "cmd", "bat"] {
+            names.push(format!("{raw}.{ext}"));
+        }
+    }
+    names
+}
+
+/// Pure program resolver: env override wins, then PATH scan, then the npm
+/// global prefix directory, then the bare fallback name.
+pub fn resolve_program_with(
+    env_raw: Option<&str>,
+    path_dirs: &[PathBuf],
+    npm_prefix_dir: Option<&Path>,
+    names: &[&str],
+    fallback: &str,
+) -> ProgramResolution {
+    if let Some(raw) = env_raw.map(str::trim).filter(|value| !value.is_empty()) {
+        if raw.contains('/') || raw.contains('\\') {
+            let path = PathBuf::from(raw);
+            let found = path.is_file();
+            return ProgramResolution {
+                program: path,
+                found,
+            };
+        }
+        let candidate_names = env_candidate_names(raw);
+        let candidate_refs: Vec<&str> = candidate_names.iter().map(String::as_str).collect();
+        if let Some(found) = find_program_in_dirs(path_dirs, &candidate_refs) {
+            return ProgramResolution {
+                program: found,
+                found: true,
+            };
+        }
+        if let Some(dir) = npm_prefix_dir {
+            if let Some(found) = find_program_in_dirs(&[dir.to_path_buf()], &candidate_refs) {
+                return ProgramResolution {
+                    program: found,
+                    found: true,
+                };
+            }
+        }
+        return ProgramResolution {
+            program: PathBuf::from(raw),
+            found: false,
+        };
+    }
+    if let Some(found) = find_program_in_dirs(path_dirs, names) {
+        return ProgramResolution {
+            program: found,
+            found: true,
+        };
+    }
+    if let Some(dir) = npm_prefix_dir {
+        if let Some(found) = find_program_in_dirs(&[dir.to_path_buf()], names) {
+            return ProgramResolution {
+                program: found,
+                found: true,
+            };
+        }
+    }
+    ProgramResolution {
+        program: PathBuf::from(fallback),
+        found: false,
+    }
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default()
+}
+
+fn resolve_program_live(
+    env_keys: &[&str],
+    names: &[&str],
+    fallback: &str,
+    include_npm_prefix: bool,
+) -> ProgramResolution {
+    let env_raw = env_override_value(env_keys);
+    let dirs = path_dirs();
+    if let Some(raw) = env_raw.as_deref() {
+        // Avoid spawning `npm prefix -g` unless the env override is a bare
+        // command name that was not found on PATH.
+        let quick = resolve_program_with(Some(raw), &dirs, None, names, fallback);
+        if quick.found || raw.contains('/') || raw.contains('\\') {
+            return quick;
+        }
+        let npm_dir = if include_npm_prefix {
+            npm_global_prefix_dir()
+        } else {
+            None
+        };
+        return resolve_program_with(Some(raw), &dirs, npm_dir.as_deref(), names, fallback);
+    }
+    if let Some(found) = find_program_in_dirs(&dirs, names) {
+        return ProgramResolution {
+            program: found,
+            found: true,
+        };
+    }
+    if include_npm_prefix {
+        if let Some(npm_dir) = npm_global_prefix_dir() {
+            if let Some(found) = find_program_in_dirs(&[npm_dir], names) {
+                return ProgramResolution {
+                    program: found,
+                    found: true,
+                };
+            }
+        }
+    }
+    ProgramResolution {
+        program: PathBuf::from(fallback),
+        found: false,
+    }
+}
+
+pub fn npm_program_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        NPM_PROGRAM_NAMES_WINDOWS
+    } else {
+        NPM_PROGRAM_NAMES_UNIX
+    }
+}
+
+pub fn npm_fallback_name() -> &'static str {
+    if cfg!(windows) {
+        "npm.cmd"
+    } else {
+        "npm"
+    }
+}
+
+pub fn resolve_npm_program_detailed() -> ProgramResolution {
+    resolve_program_live(
+        &["MDA_NPM_BIN"],
+        npm_program_names(),
+        npm_fallback_name(),
+        false,
+    )
+}
+
+/// Resolve the npm executable (env `MDA_NPM_BIN`, PATH scan preferring
+/// `npm.cmd` on Windows, else bare fallback).
+pub fn resolve_npm_program() -> PathBuf {
+    resolve_npm_program_detailed().program
+}
+
+pub fn resolve_opencode_program_detailed() -> ProgramResolution {
+    resolve_program_live(
+        &["MDA_OPENCODE_BIN"],
+        OPENCODE_PROGRAM_NAMES,
+        "opencode",
+        true,
+    )
+}
+
+/// Resolve the OpenCode CLI program (env `MDA_OPENCODE_BIN`, PATH scan, npm
+/// global prefix scan, else fallback `opencode`).
+pub fn resolve_opencode_program() -> PathBuf {
+    resolve_opencode_program_detailed().program
+}
+
+pub fn resolve_ocm_program_detailed() -> ProgramResolution {
+    resolve_program_live(&["MDA_OCM_BIN", "OCM_BIN"], OCM_PROGRAM_NAMES, "ocm", true)
+}
+
+/// Resolve the OCM CLI program (env `MDA_OCM_BIN`/`OCM_BIN`, PATH scan, npm
+/// global prefix scan, else fallback `ocm`).
+pub fn resolve_ocm_program() -> PathBuf {
+    resolve_ocm_program_detailed().program
+}
+
+fn parse_npm_prefix_output(output: &str) -> Option<PathBuf> {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if line.chars().count() > MAX_PREFIX_CHARS || line.chars().any(char::is_control) {
+        return None;
+    }
+    Some(PathBuf::from(line))
+}
+
+fn discover_npm_prefix_from(
+    appdata: Option<&Path>,
+    npm_prefix_runner: impl FnOnce() -> Option<String>,
+) -> Option<PathBuf> {
+    if let Some(appdata) = appdata {
+        let dir = appdata.join("npm");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    let output = npm_prefix_runner()?;
+    parse_npm_prefix_output(&output)
+}
+
+fn run_command_stdout_with_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(Option<i32>, String)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let remaining = NPM_PREFIX_MAX_OUTPUT_BYTES.saturating_sub(buffer.len());
+                    if remaining > 0 {
+                        buffer.extend_from_slice(&chunk[..read.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buffer
+    });
+    let started = Instant::now();
+    let exit = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status.code()),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let exit = exit?;
+    let bytes = reader.join().unwrap_or_default();
+    Some((exit, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+fn discover_npm_global_prefix() -> Option<PathBuf> {
+    let appdata = {
+        #[cfg(windows)]
+        {
+            std::env::var_os("APPDATA").map(PathBuf::from)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    };
+    discover_npm_prefix_from(appdata.as_deref(), || {
+        let npm = resolve_npm_program();
+        let (code, stdout) = run_command_stdout_with_timeout(
+            &npm,
+            &["prefix", "-g"],
+            Duration::from_millis(NPM_PREFIX_TIMEOUT_MS),
+        )?;
+        (code == Some(0)).then_some(stdout)
+    })
+}
+
+static NPM_PREFIX_CACHE: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+/// Locate the npm global prefix directory used to find globally-installed
+/// CLIs (`opencode`, `ocm`). Checked order: `MDA_NPM_PREFIX`, `%APPDATA%\npm`
+/// on Windows when it exists, then `npm prefix -g` (bounded to ~5 s). The
+/// discovered value is cached; call [`invalidate_npm_prefix_cache`] after an
+/// install changes the layout.
+pub fn npm_global_prefix_dir() -> Option<PathBuf> {
+    if let Some(raw) = env_override_value(&["MDA_NPM_PREFIX"]) {
+        return Some(PathBuf::from(raw));
+    }
+    if let Ok(cache) = NPM_PREFIX_CACHE.lock() {
+        if let Some(cached) = cache.as_ref() {
+            return cached.clone();
+        }
+    }
+    let discovered = discover_npm_global_prefix();
+    let mut guard = NPM_PREFIX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get_or_insert(discovered).clone()
+}
+
+/// Drop the cached npm global prefix so the next resolution re-probes.
+pub fn invalidate_npm_prefix_cache() {
+    if let Ok(mut cache) = NPM_PREFIX_CACHE.lock() {
+        *cache = None;
+    }
+}
+
 /// Direct (shell-free) runner for allow-listed OCM commands.
 #[derive(Debug, Clone)]
 pub struct OcmBridge {
@@ -199,12 +557,16 @@ impl OcmBridge {
         }
     }
 
+    pub fn with_program(program: impl Into<PathBuf>) -> Self {
+        Self::new(program)
+    }
+
+    /// Resolve the `ocm` CLI fresh from env/PATH/npm global prefix so a global
+    /// npm install is picked up without restarting the app.
     pub fn from_env() -> Self {
-        let program = std::env::var_os("MDA_OCM_BIN")
-            .or_else(|| std::env::var_os("OCM_BIN"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("ocm"));
-        Self { program }
+        Self {
+            program: resolve_ocm_program(),
+        }
     }
 
     pub fn program(&self) -> &Path {
@@ -1241,5 +1603,173 @@ mod tests {
             r#"{"mcp":{"multidive":{"headers":{"Authorization":123}}}}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn resolves_programs_from_env_path_npm_prefix_and_fallback() {
+        let base = unique_temp_dir("resolve");
+        let path_dir = base.join("path");
+        let npm_dir = base.join("npm");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&npm_dir).unwrap();
+
+        // Explicit path override wins and reports found only if the file exists.
+        let explicit = path_dir.join("custom-opencode.exe");
+        let missing = path_dir.join("missing-opencode.exe");
+        let resolution = resolve_program_with(
+            Some("  custom  "),
+            std::slice::from_ref(&path_dir),
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert!(
+            !resolution.found && resolution.program.as_os_str() == "custom",
+            "unexpected resolution: {resolution:?}"
+        );
+        let resolution = resolve_program_with(
+            Some(&format!("  {}  ", explicit.display())),
+            &[],
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        // File does not exist yet -> program preserved, found=false.
+        assert_eq!(resolution.program, explicit);
+        assert!(!resolution.found);
+        std::fs::write(&explicit, b"stub").unwrap();
+        let resolution = resolve_program_with(
+            Some(&format!("  {}  ", explicit.display())),
+            &[],
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert_eq!(resolution.program, explicit);
+        assert!(resolution.found);
+        let resolution = resolve_program_with(
+            Some(&missing.to_string_lossy()),
+            &[],
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert_eq!(resolution.program, missing);
+        assert!(!resolution.found);
+
+        // PATH scan prefers the declared name order (.exe before .cmd).
+        std::fs::write(path_dir.join("opencode.cmd"), b"stub").unwrap();
+        std::fs::write(path_dir.join("opencode.exe"), b"stub").unwrap();
+        let resolution = resolve_program_with(
+            None,
+            std::slice::from_ref(&path_dir),
+            Some(&npm_dir),
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert_eq!(resolution.program, path_dir.join("opencode.exe"));
+        assert!(resolution.found);
+
+        // Falls back to the npm global prefix when PATH has nothing.
+        let other_dir = base.join("empty-path");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(npm_dir.join("ocm.cmd"), b"stub").unwrap();
+        let resolution = resolve_program_with(
+            None,
+            std::slice::from_ref(&other_dir),
+            Some(&npm_dir),
+            OCM_PROGRAM_NAMES,
+            "ocm",
+        );
+        assert_eq!(resolution.program, npm_dir.join("ocm.cmd"));
+        assert!(resolution.found);
+
+        // Bare env override resolves through PATH when possible.
+        std::fs::write(path_dir.join("opencode"), b"stub").unwrap();
+        let resolution = resolve_program_with(
+            Some("opencode"),
+            std::slice::from_ref(&path_dir),
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert_eq!(resolution.program, path_dir.join("opencode"));
+        assert!(resolution.found);
+
+        // Bare env override not found anywhere keeps the name but is not found.
+        let resolution = resolve_program_with(
+            Some("missing-tool"),
+            std::slice::from_ref(&other_dir),
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert_eq!(resolution.program.as_os_str(), "missing-tool");
+        assert!(!resolution.found);
+
+        // Final fallback is the bare canonical name.
+        let resolution = resolve_program_with(
+            None,
+            std::slice::from_ref(&other_dir),
+            None,
+            OPENCODE_PROGRAM_NAMES,
+            "opencode",
+        );
+        assert_eq!(resolution.program.as_os_str(), "opencode");
+        assert!(!resolution.found);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn npm_prefix_discovery_checks_appdata_and_parses_output() {
+        let base = unique_temp_dir("npm-prefix");
+        let appdata = base.join("appdata");
+        let npm_dir = appdata.join("npm");
+        std::fs::create_dir_all(&npm_dir).unwrap();
+
+        let mut runner_called = false;
+        let found = discover_npm_prefix_from(Some(&appdata), || {
+            runner_called = true;
+            Some("Z:\\should-not-run".to_string())
+        });
+        assert_eq!(found, Some(npm_dir));
+        assert!(!runner_called, "existing %APPDATA%\\npm must short-circuit");
+
+        let empty_appdata = base.join("empty-appdata");
+        std::fs::create_dir_all(&empty_appdata).unwrap();
+        let found = discover_npm_prefix_from(Some(&empty_appdata), || {
+            Some("  /opt/npm-global  \nsecond-line\n".to_string())
+        });
+        assert_eq!(found, Some(PathBuf::from("/opt/npm-global")));
+
+        assert_eq!(
+            discover_npm_prefix_from(None, || Some("   \n\n".to_string())),
+            None
+        );
+        assert_eq!(
+            discover_npm_prefix_from(None, || Some("bad\nprefix".to_string())),
+            Some(PathBuf::from("bad"))
+        );
+        assert_eq!(
+            discover_npm_prefix_from(None, || Some("bad\u{0}prefix".to_string())),
+            None
+        );
+        assert_eq!(discover_npm_prefix_from(None, || None), None);
+        assert_eq!(
+            parse_npm_prefix_output(&"x".repeat(MAX_PREFIX_CHARS + 1)),
+            None
+        );
+        assert_eq!(parse_npm_prefix_output(""), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bridge_accepts_explicit_or_with_program() {
+        let explicit = OcmBridge::new("C:\\tools\\ocm.exe");
+        assert_eq!(explicit.program(), Path::new("C:\\tools\\ocm.exe"));
+        let with = OcmBridge::with_program("ocm");
+        assert_eq!(with.program(), Path::new("ocm"));
     }
 }

@@ -11,8 +11,10 @@ pub mod hooks;
 pub mod hotkey;
 pub mod input;
 pub mod pipeline;
+pub mod process_tree;
 pub mod secret;
 pub mod uia;
+pub mod windows_list;
 
 #[cfg(windows)]
 mod windows_impl;
@@ -32,4 +34,9 @@ pub use input::{
     ExecutionReport, ExternalTarget, InputError,
 };
 pub use pipeline::{LatencySummary, LatencyWindow};
+pub use process_tree::ProcessTreeGuard;
 pub use secret::{validate_api_key, validate_stt_api_key, WindowsSecretStore};
+pub use windows_list::{
+    is_browser_process, list_visible_windows, sanitize_window_title, VisibleWindow,
+    MAX_VISIBLE_WINDOWS,
+};

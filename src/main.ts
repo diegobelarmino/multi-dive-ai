@@ -92,6 +92,42 @@ interface VoiceTranscriptPayload {
   error: string | null;
 }
 
+type VoiceMode = "api" | "offline";
+
+interface VoiceModelOption {
+  id: string;
+  label: string;
+  sizeMb: number;
+  downloaded: boolean;
+}
+
+interface VoiceSettingsView {
+  mode: VoiceMode | (string & {});
+  offlineModel: string;
+  partialEnabled: boolean;
+  engineReady: boolean;
+  models: VoiceModelOption[];
+  detail: string;
+}
+
+interface VoiceModelOutcome {
+  status: "downloaded" | "already_downloaded" | "cancelled" | "error" | (string & {});
+  model: string;
+  message: string;
+  downloadedBytes: number;
+  durationMs: number;
+}
+
+interface VoiceModelProgressPayload {
+  model: string;
+  stage: "engine" | "model" | "extract" | "done" | "error" | (string & {});
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+  error: string | null;
+}
+
 interface PrivacyStatus {
   privateMode: boolean;
   excludedProcesses: string[];
@@ -147,6 +183,71 @@ interface OcmLaunchOutcome {
   program: string;
   pid: number;
   message: string;
+}
+
+interface OpenCodeNativeOutcome {
+  status: "executed" | "cancelled" | "timed_out" | "failed" | (string & {});
+  commandPreview: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  cancelled: boolean;
+  timedOut: boolean;
+  screenContextIncluded: boolean;
+  message: string;
+}
+
+interface OpenCodeRuntimeStatus {
+  npmAvailable: boolean;
+  opencodeAvailable: boolean;
+  ocmAvailable: boolean;
+  opencodeVersion: string | null;
+  ocmVersion: string | null;
+  detail: string;
+}
+
+interface OpenCodeInstallOutcome {
+  status: "executed" | "approval_required" | "failed" | (string & {});
+  message?: string;
+  detail?: string;
+  stdout?: string;
+  stderr?: string;
+  success?: boolean;
+  approvalToken?: string | null;
+  expiresInMs?: number | null;
+}
+
+interface AgentMonitor {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+interface AgentWindowTarget {
+  id: string;
+  title: string;
+  processName: string;
+  pid: number;
+  browser: boolean;
+}
+
+interface AgentTargetPermission {
+  processName: string;
+  title: string | null;
+}
+
+interface AgentPermissions {
+  allowedMonitor: string | null;
+  allowedTargets: AgentTargetPermission[];
+}
+
+interface AgentTargets {
+  monitors: AgentMonitor[];
+  windows: AgentWindowTarget[];
+  permissions: AgentPermissions;
 }
 
 type ExecutionMode = "preview" | "guide" | "background" | "drive";
@@ -221,28 +322,6 @@ interface OcmCommandOutcome {
   stderr: string;
   approvalToken: string | null;
   expiresInMs: number | null;
-}
-
-interface CapturePreview {
-  monitorId: string;
-  width: number;
-  height: number;
-  sourceWidth: number;
-  sourceHeight: number;
-  backend: string;
-  durationMs: number;
-  jpegBytes: number;
-  dataUrl: string;
-}
-
-interface MonitorView {
-  id: string;
-  name: string | null;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  primary: boolean;
 }
 
 interface PerceptionStats {
@@ -348,6 +427,16 @@ const sttKeyInput = byId<HTMLInputElement>("stt-key-input");
 const sttSaveBtn = byId<HTMLButtonElement>("stt-save-btn");
 const sttClearBtn = byId<HTMLButtonElement>("stt-clear-btn");
 const sttOutput = byId<HTMLPreElement>("stt-output");
+const voiceModeSelect = byId<HTMLSelectElement>("voice-mode-select");
+const voicePartialToggle = byId<HTMLInputElement>("voice-partial-toggle");
+const voiceOfflineSection = byId<HTMLDivElement>("voice-offline-section");
+const voiceOfflineModel = byId<HTMLSelectElement>("voice-offline-model");
+const voiceModelStatus = byId<HTMLSpanElement>("voice-model-status");
+const voiceModelDownloadBtn = byId<HTMLButtonElement>("voice-model-download-btn");
+const voiceModelProgress = byId<HTMLDivElement>("voice-model-progress");
+const voiceModelProgressFill = byId<HTMLSpanElement>("voice-model-progress-fill");
+const voiceModelProgressText = byId<HTMLSpanElement>("voice-model-progress-text");
+const voiceApiSection = byId<HTMLDivElement>("voice-api-section");
 const privacyTag = byId<HTMLSpanElement>("privacy-tag");
 const privacyToggle = byId<HTMLButtonElement>("privacy-toggle");
 const privacyNote = byId<HTMLParagraphElement>("privacy-note");
@@ -359,6 +448,8 @@ const ocmTag = byId<HTMLSpanElement>("ocm-tag");
 const ocmDot = byId<HTMLSpanElement>("ocm-dot");
 const ocmDetail = byId<HTMLSpanElement>("ocm-detail");
 const ocmCheckBtn = byId<HTMLButtonElement>("ocm-check-btn");
+const ocmInstallBtn = byId<HTMLButtonElement>("ocm-install-btn");
+const ocmInstallOutput = byId<HTMLPreElement>("ocm-install-output");
 const ocmArgsInput = byId<HTMLInputElement>("ocm-args");
 const ocmRunBtn = byId<HTMLButtonElement>("ocm-run-btn");
 const ocmOutput = byId<HTMLPreElement>("ocm-output");
@@ -384,15 +475,24 @@ const ocmAutomationOutput = byId<HTMLPreElement>("ocm-automation-output");
 const ocmProjectDir = byId<HTMLInputElement>("ocm-project-dir");
 const ocmProjectLaunchBtn = byId<HTMLButtonElement>("ocm-project-launch-btn");
 const ocmLaunchOutput = byId<HTMLPreElement>("ocm-launch-output");
+const ocmNativeRunBtn = byId<HTMLButtonElement>("ocm-native-run-btn");
+const ocmNativeScreenToggle = byId<HTMLInputElement>("ocm-native-screen-toggle");
+const ocmNativeOutput = byId<HTMLPreElement>("ocm-native-output");
 const toast = byId<HTMLDivElement>("toast");
-const captureBtn = byId<HTMLButtonElement>("capture-btn");
-const captureImage = byId<HTMLImageElement>("capture-image");
-const capturePlaceholder = byId<HTMLDivElement>("capture-placeholder");
-const captureMeta = byId<HTMLDivElement>("capture-meta");
 const liveBtn = byId<HTMLButtonElement>("live-btn");
 const liveBtnLabel = byId<HTMLSpanElement>("live-btn-label");
 const liveState = byId<HTMLSpanElement>("live-state");
 const liveStatusText = byId<HTMLSpanElement>("live-status-text");
+const visionWarning = byId<HTMLDivElement>("vision-warning");
+const settingsBtn = byId<HTMLButtonElement>("settings-btn");
+const settingsBackdrop = byId<HTMLDivElement>("settings-backdrop");
+const settingsCard = byId<HTMLDivElement>("settings-card");
+const settingsCloseBtn = byId<HTMLButtonElement>("settings-close-btn");
+const permissionScreens = byId<HTMLDivElement>("permission-screens");
+const permissionWindows = byId<HTMLDivElement>("permission-windows");
+const permissionAllowed = byId<HTMLDivElement>("permission-allowed");
+const permissionRefreshBtn = byId<HTMLButtonElement>("permission-refresh-btn");
+const permissionOutput = byId<HTMLPreElement>("permission-output");
 const planBtn = byId<HTMLButtonElement>("plan-btn");
 const planCancelBtn = byId<HTMLButtonElement>("plan-cancel-btn");
 const planCycleBtn = byId<HTMLButtonElement>("plan-cycle-btn");
@@ -433,6 +533,16 @@ let autoReplanTimer: number | undefined;
 let onboardingBusy = false;
 let onboardingDismissedForSession = false;
 let onboardingPreviousFocus: HTMLElement | null = null;
+let settingsPreviousFocus: HTMLElement | null = null;
+let agentTargets: AgentTargets | null = null;
+let permissionsBusy = false;
+let permissionsLoaded = false;
+let permissionsGeneration = 0;
+let ocmRuntime: OpenCodeRuntimeStatus | null = null;
+let ocmInstallBusy = false;
+let ocmInstallApprovalToken: string | null = null;
+let ocmInstallArmTimer: number | undefined;
+let ocmInstallArmGeneration = 0;
 let mcpBusy = false;
 let mcpLoaded = false;
 let mcpStatusGeneration = 0;
@@ -450,6 +560,7 @@ let ocmProfileApprovalToken: string | null = null;
 let ocmProfileArmTimer: number | undefined;
 let ocmProfileArmGeneration = 0;
 let ocmLaunchBusy = false;
+let ocmNativeBusy = false;
 let voiceStatus: VoiceStatus = mockVoiceStatus();
 let voiceLocalError: string | null = null;
 let voiceLiveTranscript = "";
@@ -458,6 +569,14 @@ let voiceBusy = false;
 let voiceEventsReady = false;
 let voiceStatusGeneration = 0;
 let sttBusy = false;
+let voiceSettings: VoiceSettingsView = mockVoiceSettings();
+let voiceSettingsLoaded = false;
+let voiceSettingsBusy = false;
+let voiceSettingsGeneration = 0;
+let voiceModelDownloadBusy = false;
+let voiceModelDownloadModel: string | null = null;
+let voiceModelProgressState: VoiceModelProgressPayload | null = null;
+let voiceModelEventsReady = false;
 
 type HTMLStrongElement = HTMLElement;
 
@@ -544,12 +663,24 @@ function mockDryRun(text: string): DryRunResult {
   };
 }
 
-function mockOcm(): OcmCheck {
+const DESKTOP_ONLY_MESSAGE = "Disponível apenas no app desktop.";
+
+function mockOpenCodeRuntimeStatus(): OpenCodeRuntimeStatus {
   return {
-    available: false,
-    detail: "Modo navegador (sem Tauri): o CLI ocm só é verificado dentro do app desktop.",
-    versionLine: null,
-    exitCode: null,
+    npmAvailable: false,
+    opencodeAvailable: false,
+    ocmAvailable: false,
+    opencodeVersion: null,
+    ocmVersion: null,
+    detail: DESKTOP_ONLY_MESSAGE,
+  };
+}
+
+function mockAgentTargets(): AgentTargets {
+  return {
+    monitors: [],
+    windows: [],
+    permissions: { allowedMonitor: null, allowedTargets: [] },
   };
 }
 
@@ -800,6 +931,7 @@ async function togglePrivateMode(): Promise<void> {
       enabled: !privacyState.privateMode,
     });
     privacyState = status;
+    disarmOcmInstallApproval();
     if (status.privateMode) {
       disarmOcmApproval();
       disarmProfileApproval();
@@ -971,17 +1103,15 @@ async function clearDeepSeekKey(): Promise<void> {
   }
 }
 
+const DEEPSEEK_DISPLAY_MODEL = "DeepSeek V4.1 Flash 1214";
+
 function renderAppInfo(info: AppInfo): void {
   appInfo = info;
-  byId("chip-model").textContent = info.model;
-  byId("chip-key").textContent = info.apiKeyPresent
-    ? `${info.provider} API · chave detectada`
-    : `${info.provider} API · configure a chave`;
+  byId("chip-model").textContent = "DeepSeek";
+  byId("chip-key").textContent = info.apiKeyPresent ? "API conectada" : "Configure a chave";
   const chipDot = byId("chip-dot");
   chipDot.classList.toggle("warn", !info.apiKeyPresent);
-  byId("info-model").textContent = info.model;
-  byId("info-screen-model").textContent = info.screenModel;
-  byId("info-base-url").textContent = info.baseUrl;
+  byId("info-model").textContent = DEEPSEEK_DISPLAY_MODEL;
   byId("platform-label").textContent =
     info.platform === "windows" ? "Windows first" : info.platform;
   const hotkeyLabel = byId<HTMLSpanElement>("hotkey-label");
@@ -1185,26 +1315,202 @@ async function runOcmCommand(): Promise<void> {
   }
 }
 
-async function checkOcm(): Promise<void> {
-  ocmCheckBtn.disabled = true;
-  ocmTag.textContent = "Verificando";
-  ocmTag.className = "tag muted";
-  ocmDetail.textContent = "Executando ocm version com saída redigida...";
+const OCM_INSTALL_LABEL = "Instalar OpenCode + OCM";
+const OCM_INSTALL_ARMED_LABEL = "Confirmar instalação";
+const OCM_INSTALL_BUSY_LABEL = "Instalando...";
+
+function openCodeRuntimeReady(runtime: OpenCodeRuntimeStatus | null): boolean {
+  return Boolean(runtime && runtime.opencodeAvailable && runtime.ocmAvailable);
+}
+
+function applyOcmRuntimeStatus(runtime: OpenCodeRuntimeStatus): void {
+  ocmRuntime = runtime;
+  const ready = openCodeRuntimeReady(runtime);
+  if (!isTauri) {
+    ocmTag.textContent = "Desktop";
+    ocmTag.className = "tag muted";
+    ocmDot.className = "status-dot neutral";
+    ocmDetail.textContent = runtime.detail || DESKTOP_ONLY_MESSAGE;
+    ocmInstallBtn.hidden = true;
+    return;
+  }
+  ocmTag.textContent = ready ? "Pronto" : "Instalar";
+  ocmTag.className = `tag ${ready ? "ok" : "amber-tag"}`;
+  ocmDot.className = `status-dot ${ready ? "" : "warn"}`;
+  if (ready) {
+    const versions = [runtime.opencodeVersion, runtime.ocmVersion]
+      .map((value) => (value ?? "").trim())
+      .filter(Boolean)
+      .join(" · ");
+    ocmDetail.textContent = versions ? `OpenCode e OCM prontos · ${versions}` : "OpenCode e OCM prontos";
+  } else {
+    const missing: string[] = [];
+    if (!runtime.npmAvailable) missing.push("npm");
+    if (!runtime.opencodeAvailable) missing.push("OpenCode");
+    if (!runtime.ocmAvailable) missing.push("OCM");
+    const noun = missing.length > 1 ? "não encontrados" : "não encontrado";
+    const label = missing.length > 0 ? missing.join(", ") : "OpenCode/OCM";
+    ocmDetail.textContent = `${label} ${noun} — clique em Instalar`;
+  }
+  if (ready) {
+    disarmOcmInstall();
+  }
+  ocmInstallBtn.hidden = ready || ocmInstallBusy;
+  ocmInstallBtn.disabled = ocmInstallBusy;
+}
+
+function disarmOcmInstall(resetText = true): void {
+  ocmInstallArmGeneration += 1;
+  window.clearTimeout(ocmInstallArmTimer);
+  ocmInstallArmTimer = undefined;
+  ocmInstallApprovalToken = null;
+  ocmInstallBtn.classList.remove("arm");
+  if (resetText && !ocmInstallBusy) {
+    ocmInstallBtn.textContent = OCM_INSTALL_LABEL;
+  }
+}
+
+function disarmOcmInstallApproval(): void {
+  disarmOcmInstall();
+  if (!ocmInstallBusy) {
+    ocmInstallBtn.disabled = false;
+  }
+}
+
+function renderOcmInstallOutput(message: string, details: string, isError: boolean): void {
+  ocmInstallOutput.hidden = false;
+  ocmInstallOutput.classList.toggle("error", isError);
+  ocmInstallOutput.textContent = details ? `${message}\n\n${details}` : message;
+}
+
+async function refreshOcmRuntime(showChecking = false): Promise<void> {
+  if (showChecking) {
+    ocmCheckBtn.disabled = true;
+    ocmTag.textContent = "Verificando";
+    ocmTag.className = "tag muted";
+    ocmDetail.textContent = "Verificando runtime do OpenCode...";
+  }
   try {
-    const result = isTauri ? await invoke<OcmCheck>("check_ocm") : mockOcm();
-    ocmTag.textContent = result.available ? "Online" : "Offline";
-    ocmTag.className = `tag ${result.available ? "ok" : "muted"}`;
-    ocmDot.className = `status-dot ${result.available ? "" : "warn"}`;
-    ocmDetail.textContent = result.versionLine
-      ? `${result.versionLine} — ${result.detail}`
-      : result.detail;
+    const runtime = isTauri
+      ? await invoke<OpenCodeRuntimeStatus>("get_opencode_runtime_status")
+      : mockOpenCodeRuntimeStatus();
+    applyOcmRuntimeStatus(runtime);
   } catch (error) {
-    ocmTag.textContent = "Offline";
+    if (isTauri) {
+      try {
+        const legacy = await invoke<OcmCheck>("check_ocm");
+        ocmTag.textContent = legacy.available ? "Pronto" : "Instalar";
+        ocmTag.className = `tag ${legacy.available ? "ok" : "amber-tag"}`;
+        ocmDot.className = `status-dot ${legacy.available ? "" : "warn"}`;
+        ocmDetail.textContent = legacy.available
+          ? legacy.versionLine || legacy.detail || "OpenCode e OCM prontos"
+          : "OpenCode/OCM não encontrados — clique em Instalar";
+        ocmInstallBtn.hidden = legacy.available || ocmInstallBusy;
+        return;
+      } catch {
+        // Usa a mensagem amigável abaixo quando o runtime não pôde ser consultado.
+      }
+    }
+    ocmTag.textContent = "Erro";
     ocmTag.className = "tag error";
     ocmDot.className = "status-dot error";
-    ocmDetail.textContent = `Falha ao chamar o CLI ocm: ${String(error)}`;
+    ocmDetail.textContent = "Não foi possível verificar o OpenCode agora.";
+    showToast(`Não foi possível verificar o OpenCode: ${String(error)}`);
   } finally {
     ocmCheckBtn.disabled = false;
+  }
+}
+
+async function installOpenCodeRuntime(): Promise<void> {
+  if (ocmInstallBusy) return;
+  if (!isTauri) {
+    renderOcmInstallOutput(DESKTOP_ONLY_MESSAGE, "", true);
+    showToast(DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  const generation = ocmInstallArmGeneration;
+  const approvalToken = ocmInstallApprovalToken;
+  window.clearTimeout(ocmInstallArmTimer);
+  ocmInstallArmTimer = undefined;
+  ocmInstallBusy = true;
+  ocmInstallBtn.disabled = true;
+  ocmCheckBtn.disabled = true;
+  ocmInstallBtn.textContent = OCM_INSTALL_BUSY_LABEL;
+  try {
+    const outcome = await invoke<OpenCodeInstallOutcome>("install_opencode_runtime", {
+      approvalToken,
+    });
+    if (outcome.status === "approval_required") {
+      if (generation !== ocmInstallArmGeneration) {
+        const message =
+          "Confirmação de instalação descartada: o modo ou o estado de privacidade mudou. Clique em Instalar OpenCode + OCM novamente.";
+        renderOcmInstallOutput(message, "", true);
+        showToast(message);
+        return;
+      }
+      const token = typeof outcome.approvalToken === "string" ? outcome.approvalToken : "";
+      if (!token) {
+        disarmOcmInstall();
+        const message = "Confirmação de instalação inválida: token ausente.";
+        renderOcmInstallOutput(message, "", true);
+        showToast(message);
+        return;
+      }
+      ocmInstallApprovalToken = token;
+      ocmInstallBtn.classList.add("arm");
+      ocmInstallBtn.textContent = OCM_INSTALL_ARMED_LABEL;
+      const ttl = outcome.expiresInMs && outcome.expiresInMs > 0 ? outcome.expiresInMs : 10000;
+      ocmInstallArmTimer = window.setTimeout(() => {
+        disarmOcmInstall();
+        if (!ocmInstallBusy) ocmInstallBtn.disabled = false;
+        renderOcmInstallOutput(
+          "Confirmação de instalação expirada. Clique em Instalar OpenCode + OCM para gerar uma nova confirmação.",
+          "",
+          true,
+        );
+      }, ttl);
+      const message = outcome.message || "Confirme a instalação do OpenCode + OCM.";
+      renderOcmInstallOutput(message, "", false);
+      showToast(message);
+      return;
+    }
+    disarmOcmInstall();
+    const ok = outcome.status === "executed" || outcome.success === true;
+    const details = [
+      (outcome.stdout ?? "").trim() ? `stdout:\n${(outcome.stdout ?? "").trim()}` : "",
+      (outcome.stderr ?? "").trim() ? `stderr:\n${(outcome.stderr ?? "").trim()}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    const message =
+      outcome.message ||
+      outcome.detail ||
+      (ok ? "OpenCode e OCM instalados." : `Instalação não concluída (${outcome.status}).`);
+    renderOcmInstallOutput(message, details, !ok);
+    showToast(message);
+    if (ok) {
+      await refreshOcmRuntime(false);
+    }
+  } catch (error) {
+    disarmOcmInstall();
+    const message = `Falha ao instalar OpenCode + OCM: ${String(error)}`;
+    renderOcmInstallOutput(message, "", true);
+    showToast(message);
+  } finally {
+    ocmInstallBusy = false;
+    ocmInstallBtn.disabled = false;
+    ocmCheckBtn.disabled = false;
+    if (
+      ocmInstallBtn.textContent === OCM_INSTALL_BUSY_LABEL ||
+      ocmInstallBtn.textContent === "Confirmando..."
+    ) {
+      ocmInstallBtn.textContent = ocmInstallApprovalToken
+        ? OCM_INSTALL_ARMED_LABEL
+        : OCM_INSTALL_LABEL;
+    }
+    if (openCodeRuntimeReady(ocmRuntime) && !ocmInstallApprovalToken) {
+      ocmInstallBtn.hidden = true;
+    }
   }
 }
 
@@ -1222,6 +1528,25 @@ function mockVoiceStatus(): VoiceStatus {
     maxDurationMs: 30000,
     error: null,
   };
+}
+
+function mockVoiceSettings(): VoiceSettingsView {
+  return {
+    mode: "api",
+    offlineModel: "base",
+    partialEnabled: false,
+    engineReady: false,
+    models: [
+      { id: "base", label: "Base", sizeMb: 60, downloaded: false },
+      { id: "small", label: "Small", sizeMb: 190, downloaded: false },
+      { id: "turbo", label: "Turbo", sizeMb: 574, downloaded: false },
+    ],
+    detail: "Disponível apenas no app desktop.",
+  };
+}
+
+function normalizeVoiceMode(raw: string | undefined): VoiceMode {
+  return raw === "offline" ? "offline" : "api";
 }
 
 function normalizeVoiceState(raw: string | undefined): VoiceUiState {
@@ -1243,6 +1568,9 @@ function formatSttProvider(provider: string): string {
   const lower = trimmed.toLowerCase();
   if (lower === "openai") return "OpenAI";
   if (lower === "elevenlabs") return "ElevenLabs";
+  if (lower === "offline" || lower === "whisper" || lower === "local") {
+    return "Offline (Whisper local)";
+  }
   return trimmed || "não definido";
 }
 
@@ -1371,8 +1699,21 @@ function renderVoiceStatus(): void {
     voiceTimer.textContent = `${formatVoiceClock(voiceCapturedMs)} / ${formatVoiceClock(voiceMaxDurationMs())}`;
   }
 
-  sttProviderLabel.textContent = formatSttProvider(voiceStatus.sttProvider);
-  if (voiceStatus.sttConfigured) {
+  const voiceMode = normalizeVoiceMode(voiceSettings.mode);
+  sttProviderLabel.textContent =
+    voiceMode === "offline"
+      ? "Offline (Whisper local)"
+      : formatSttProvider(voiceStatus.sttProvider);
+  if (voiceMode === "offline") {
+    if (voiceStatus.sttConfigured) {
+      sttKeyState.textContent = "Voz offline pronta";
+      sttKeyState.className = "key-state ok";
+    } else {
+      sttKeyState.textContent =
+        detail || "Baixe o modelo offline em Voz / STT para usar a transcrição local";
+      sttKeyState.className = "key-state warn";
+    }
+  } else if (voiceStatus.sttConfigured) {
     sttKeyState.textContent =
       voiceStatus.sttSource === "env"
         ? "Chave STT do ambiente (STT_API_KEY)"
@@ -1572,8 +1913,7 @@ function handleVoiceTranscriptEvent(payload: VoiceTranscriptPayload): void {
   }
   voiceLiveTranscript = text;
   if (!payload.isFinal) {
-    voiceTranscript.hidden = text.length === 0;
-    voiceTranscript.textContent = text;
+    renderVoiceStatus();
     return;
   }
   if (text) {
@@ -1678,6 +2018,340 @@ async function clearSttKey(): Promise<void> {
   }
 }
 
+/* ---------- Voz: configurações offline/API, modelo e transcrição parcial ---------- */
+
+const VOICE_DESKTOP_ONLY_MESSAGE = "Disponível apenas no app desktop.";
+
+function normalizeVoiceSettingsView(raw: VoiceSettingsView | null | undefined): VoiceSettingsView {
+  const fallback = mockVoiceSettings();
+  const rawModels = Array.isArray(raw?.models) ? raw.models : [];
+  const models: VoiceModelOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawModels) {
+    if (!entry || typeof entry.id !== "string") continue;
+    const id = entry.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label =
+      typeof entry.label === "string" && entry.label.trim() ? entry.label.trim() : id;
+    const size = Number(entry.sizeMb);
+    models.push({
+      id,
+      label,
+      sizeMb: Number.isFinite(size) && size > 0 ? size : 0,
+      downloaded: Boolean(entry.downloaded),
+    });
+  }
+  const rawOfflineModel =
+    typeof raw?.offlineModel === "string" ? raw.offlineModel.trim() : "";
+  const offlineModel =
+    rawOfflineModel || models[0]?.id || fallback.offlineModel;
+  return {
+    mode: normalizeVoiceMode(raw?.mode),
+    offlineModel,
+    partialEnabled: Boolean(raw?.partialEnabled),
+    engineReady: Boolean(raw?.engineReady),
+    models,
+    detail: typeof raw?.detail === "string" ? raw.detail.trim() : "",
+  };
+}
+
+function formatVoiceModelLabel(model: VoiceModelOption): string {
+  const label = model.label.trim() || model.id;
+  if (!Number.isFinite(model.sizeMb) || model.sizeMb <= 0) return label;
+  return `${label} · ${Math.round(model.sizeMb)} MB`;
+}
+
+function clampPercent(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+function hideVoiceModelProgress(): void {
+  voiceModelProgress.hidden = true;
+  voiceModelProgress.classList.remove("error");
+  voiceModelProgressFill.style.width = "0%";
+  voiceModelProgressText.classList.remove("error");
+  voiceModelProgressText.textContent = "";
+}
+
+function setVoiceModelProgressUi(text: string, percent: number, isError: boolean): void {
+  voiceModelProgress.hidden = false;
+  voiceModelProgress.classList.toggle("error", isError);
+  voiceModelProgressFill.style.width = `${clampPercent(percent)}%`;
+  voiceModelProgressText.classList.toggle("error", isError);
+  voiceModelProgressText.textContent = text;
+}
+
+function voiceProgressPercent(payload: VoiceModelProgressPayload): number {
+  const percent = Number(payload.percent);
+  if (Number.isFinite(percent) && percent > 0) return clampPercent(percent);
+  const total = Number(payload.totalBytes);
+  const downloaded = Number(payload.downloadedBytes);
+  if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded)) {
+    return clampPercent((downloaded / total) * 100);
+  }
+  return Number.isFinite(percent) ? clampPercent(percent) : 0;
+}
+
+function voiceProgressLabel(payload: VoiceModelProgressPayload): string {
+  const stage = (payload.stage ?? "").trim().toLowerCase();
+  const pct = Math.round(voiceProgressPercent(payload));
+  const errorText = (payload.error ?? "").trim();
+  const message = (payload.message ?? "").trim();
+  if (stage === "error" || errorText) {
+    return errorText || message || "Falha no download do modelo.";
+  }
+  if (stage === "done") return message || "Download concluído.";
+  if (stage === "extract") return "Extraindo...";
+  if (stage === "engine") {
+    return pct > 0 ? `Baixando motor... ${pct}%` : "Baixando motor...";
+  }
+  if (stage === "model") return `Baixando modelo... ${pct}%`;
+  return message || "Baixando...";
+}
+
+function renderVoiceSettings(): void {
+  const settings = voiceSettings;
+  const mode = normalizeVoiceMode(settings.mode);
+  voiceModeSelect.value = mode;
+  voicePartialToggle.checked = Boolean(settings.partialEnabled);
+  voiceOfflineSection.hidden = mode !== "offline";
+  voiceApiSection.hidden = mode !== "api";
+
+  const models = Array.isArray(settings.models) ? settings.models : [];
+  voiceOfflineModel.replaceChildren();
+  for (const model of models) {
+    const option = document.createElement("option");
+    option.value = model.id;
+    option.textContent = formatVoiceModelLabel(model);
+    voiceOfflineModel.appendChild(option);
+  }
+  const preferred = (settings.offlineModel ?? "").trim();
+  const selectedId = models.some((model) => model.id === preferred)
+    ? preferred
+    : models[0]?.id ?? "";
+  if (selectedId) {
+    voiceOfflineModel.value = selectedId;
+  }
+
+  const selected = models.find((model) => model.id === selectedId) ?? null;
+  const downloaded = Boolean(selected?.downloaded);
+  const engineReady = Boolean(settings.engineReady);
+  const ready = downloaded && engineReady;
+  const detail = (settings.detail ?? "").trim();
+  const downloading = voiceModelDownloadBusy;
+
+  if (downloading) {
+    voiceModelStatus.textContent = "Baixando...";
+    voiceModelStatus.className = "key-state warn";
+  } else if (downloaded) {
+    if (engineReady) {
+      voiceModelStatus.textContent = "Baixado";
+      voiceModelStatus.className = "key-state ok";
+    } else {
+      voiceModelStatus.textContent = detail || "Baixado · motor não pronto";
+      voiceModelStatus.className = "key-state warn";
+    }
+  } else {
+    voiceModelStatus.textContent = "Não baixado";
+    voiceModelStatus.className = "key-state warn";
+  }
+  voiceModelStatus.title = detail;
+
+  const controlsBusy = voiceSettingsBusy || voiceModelDownloadBusy;
+  voiceModeSelect.disabled = controlsBusy;
+  voicePartialToggle.disabled = controlsBusy;
+  voiceOfflineModel.disabled = controlsBusy || models.length === 0;
+  voiceModelDownloadBtn.disabled = controlsBusy || ready;
+  voiceModelDownloadBtn.hidden = ready && !voiceModelDownloadBusy;
+  voiceModelDownloadBtn.textContent = voiceModelDownloadBusy
+    ? "Baixando..."
+    : "Baixar modelo (grátis)";
+
+  if (mode !== "offline" && !voiceModelDownloadBusy) {
+    hideVoiceModelProgress();
+  }
+}
+
+async function loadVoiceSettings(): Promise<void> {
+  if (!isTauri) {
+    if (!voiceSettingsLoaded) {
+      voiceSettings = mockVoiceSettings();
+      voiceSettingsLoaded = true;
+    }
+    renderVoiceSettings();
+    renderVoiceStatus();
+    return;
+  }
+  const generation = ++voiceSettingsGeneration;
+  try {
+    const settings = await invoke<VoiceSettingsView>("get_voice_settings");
+    if (generation !== voiceSettingsGeneration) return;
+    voiceSettings = normalizeVoiceSettingsView(settings);
+    voiceSettingsLoaded = true;
+    renderVoiceSettings();
+    renderVoiceStatus();
+  } catch (error) {
+    if (generation !== voiceSettingsGeneration) return;
+    if (!voiceSettingsLoaded) {
+      voiceSettings = {
+        ...mockVoiceSettings(),
+        detail: `Falha ao ler as configurações de voz: ${String(error)}`,
+      };
+    }
+    renderVoiceSettings();
+    showToast(`Falha ao ler as configurações de voz: ${String(error)}`);
+  }
+}
+
+async function updateVoiceSettingsFromControls(): Promise<void> {
+  if (voiceModelDownloadBusy || voiceSettingsBusy) {
+    renderVoiceSettings();
+    return;
+  }
+  const mode = normalizeVoiceMode(voiceModeSelect.value);
+  const offlineModel = voiceOfflineModel.value || voiceSettings.offlineModel;
+  const partialEnabled = voicePartialToggle.checked;
+  if (!isTauri) {
+    voiceSettings = {
+      ...voiceSettings,
+      mode,
+      offlineModel,
+      partialEnabled,
+    };
+    renderVoiceSettings();
+    renderVoiceStatus();
+    return;
+  }
+  voiceSettingsBusy = true;
+  renderVoiceSettings();
+  try {
+    const updated = await invoke<VoiceSettingsView>("set_voice_settings", {
+      mode,
+      offlineModel,
+      partialEnabled,
+    });
+    voiceSettings = normalizeVoiceSettingsView(updated);
+    voiceSettingsLoaded = true;
+    renderVoiceSettings();
+    renderVoiceStatus();
+    void loadVoiceStatus();
+  } catch (error) {
+    const message = `Falha ao salvar configurações de voz: ${String(error)}`;
+    renderSttOutput(message, true);
+    showToast(message);
+    renderVoiceSettings();
+    void loadVoiceSettings();
+  } finally {
+    voiceSettingsBusy = false;
+    renderVoiceSettings();
+  }
+}
+
+function handleVoiceModelProgressEvent(payload: VoiceModelProgressPayload): void {
+  if (!payload || !voiceModelDownloadBusy || !voiceModelDownloadModel) return;
+  const model = String(payload.model ?? "").trim();
+  if (model && model !== voiceModelDownloadModel) return;
+  const normalized: VoiceModelProgressPayload = {
+    model: model || voiceModelDownloadModel,
+    stage: String(payload.stage ?? ""),
+    downloadedBytes: Number(payload.downloadedBytes) || 0,
+    totalBytes: Number(payload.totalBytes) || 0,
+    percent: Number(payload.percent) || 0,
+    message: String(payload.message ?? ""),
+    error: payload.error ? String(payload.error) : null,
+  };
+  voiceModelProgressState = normalized;
+  const isError =
+    normalized.stage.toLowerCase() === "error" || Boolean(normalized.error);
+  setVoiceModelProgressUi(
+    voiceProgressLabel(normalized),
+    voiceProgressPercent(normalized),
+    isError,
+  );
+}
+
+async function downloadVoiceModel(): Promise<void> {
+  if (voiceModelDownloadBusy) return;
+  if (voiceSettingsBusy) {
+    showToast("Aguarde salvar as configurações de voz antes de baixar o modelo.");
+    return;
+  }
+  const model = (voiceOfflineModel.value || voiceSettings.offlineModel || "").trim();
+  if (!model) {
+    showToast("Selecione um modelo offline antes de baixar.");
+    return;
+  }
+  if (!isTauri) {
+    voiceModelProgressState = null;
+    setVoiceModelProgressUi(VOICE_DESKTOP_ONLY_MESSAGE, 0, true);
+    showToast(VOICE_DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  const selected = voiceSettings.models.find((item) => item.id === model);
+  if (selected?.downloaded && voiceSettings.engineReady) {
+    showToast("Modelo já baixado.");
+    renderVoiceSettings();
+    return;
+  }
+  voiceModelDownloadBusy = true;
+  voiceModelDownloadModel = model;
+  voiceModelProgressState = null;
+  setVoiceModelProgressUi("Iniciando download...", 0, false);
+  renderVoiceSettings();
+  let outcomeOk = false;
+  let outcomeIsError = false;
+  let outcomeMessage = "";
+  try {
+    const outcome = await invoke<VoiceModelOutcome>("download_voice_model", { model });
+    const status = String(outcome?.status ?? "").trim().toLowerCase();
+    outcomeOk = status === "downloaded" || status === "already_downloaded";
+    outcomeIsError = !outcomeOk && status !== "cancelled";
+    outcomeMessage =
+      String(outcome?.message ?? "").trim() ||
+      (outcomeOk
+        ? "Modelo baixado."
+        : `Download não concluído (${outcome?.status ?? "desconhecido"}).`);
+  } catch (error) {
+    outcomeIsError = true;
+    outcomeMessage = `Falha ao baixar o modelo: ${String(error)}`;
+  }
+  try {
+    await loadVoiceSettings();
+    await loadVoiceStatus();
+  } finally {
+    voiceModelDownloadBusy = false;
+    voiceModelDownloadModel = null;
+    if (outcomeOk) {
+      hideVoiceModelProgress();
+      voiceModelProgressState = null;
+      showToast(outcomeMessage || "Modelo baixado.");
+    } else {
+      const pct = voiceModelProgressState
+        ? voiceProgressPercent(voiceModelProgressState)
+        : 0;
+      setVoiceModelProgressUi(outcomeMessage, pct, outcomeIsError);
+      renderSttOutput(outcomeMessage, outcomeIsError);
+      showToast(outcomeMessage);
+    }
+    renderVoiceSettings();
+  }
+}
+
+async function setupVoiceModelEvents(): Promise<void> {
+  if (!isTauri || voiceModelEventsReady) return;
+  voiceModelEventsReady = true;
+  try {
+    await listen<VoiceModelProgressPayload>("voice://model-progress", (event) => {
+      handleVoiceModelProgressEvent(event.payload);
+    });
+  } catch (error) {
+    voiceModelEventsReady = false;
+    console.warn("Voice model progress listener unavailable:", String(error));
+  }
+}
+
 /* ---------- Onboarding ---------- */
 
 function appendOnboardingStep(
@@ -1738,7 +2412,7 @@ function renderOnboardingChecklist(status: OnboardingStatus): void {
       ? keySource === "env"
         ? "Detectada em DEEPSEEK_API_KEY (ambiente)."
         : "Salva no cofre do Windows Credential Manager."
-      : "Defina DEEPSEEK_API_KEY ou configure no cartão Modelo & Provider.",
+      : "Defina DEEPSEEK_API_KEY ou configure em Configuração.",
   );
 
   const hotkeyReady = status.globalHotkey.trim() === "Ctrl+Alt+Q";
@@ -1876,6 +2550,372 @@ async function completeOnboarding(): Promise<void> {
       onboardingCompleteBtn.focus();
     }
   }
+}
+
+/* ---------- Configurações (modal) + permissões do agente ---------- */
+
+function settingsFocusableElements(): HTMLElement[] {
+  const selector =
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
+  return Array.from(settingsCard.querySelectorAll<HTMLElement>(selector)).filter(
+    (element) =>
+      !element.hasAttribute("disabled") &&
+      !element.hidden &&
+      element.getAttribute("aria-hidden") !== "true" &&
+      element.closest("details:not([open])") === null &&
+      element.getClientRects().length > 0,
+  );
+}
+
+function trapSettingsFocus(event: KeyboardEvent): void {
+  const focusables = settingsFocusableElements();
+  if (focusables.length === 0) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  const outside = !(active instanceof Node) || !settingsCard.contains(active);
+  if (event.shiftKey) {
+    if (outside || active === first) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (outside || active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function openSettings(): void {
+  if (!settingsBackdrop.hidden) return;
+  const active = document.activeElement;
+  settingsPreviousFocus = active instanceof HTMLElement ? active : null;
+  settingsBackdrop.hidden = false;
+  appShell?.setAttribute("inert", "");
+  settingsCloseBtn.focus();
+  void loadAgentTargets();
+  void loadVoiceSettings();
+}
+
+function closeSettings(): void {
+  const wasVisible = !settingsBackdrop.hidden;
+  settingsBackdrop.hidden = true;
+  appShell?.removeAttribute("inert");
+  if (!wasVisible) return;
+  const target = settingsPreviousFocus;
+  settingsPreviousFocus = null;
+  if (target && target.isConnected) {
+    target.focus();
+  } else {
+    settingsBtn.focus();
+  }
+}
+
+function permissionMessage(message: string, isError: boolean): void {
+  permissionOutput.hidden = false;
+  permissionOutput.classList.toggle("error", isError);
+  permissionOutput.textContent = message;
+}
+
+function normalizeAgentPermissions(raw: AgentPermissions | null | undefined): AgentPermissions {
+  const allowedMonitor =
+    typeof raw?.allowedMonitor === "string" && raw.allowedMonitor.trim()
+      ? raw.allowedMonitor
+      : null;
+  const allowedTargets: AgentTargetPermission[] = [];
+  const seen = new Set<string>();
+  const entries = Array.isArray(raw?.allowedTargets) ? raw.allowedTargets : [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.processName !== "string") continue;
+    const processName = entry.processName.trim();
+    if (!processName) continue;
+    const title = typeof entry.title === "string" && entry.title.trim() ? entry.title : null;
+    const key = `${processName.toLowerCase()}\u0000${(title ?? "").toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    allowedTargets.push({ processName, title });
+  }
+  return { allowedMonitor, allowedTargets };
+}
+
+function permissionTargetKey(target: AgentTargetPermission): string {
+  return `${target.processName.toLowerCase()}\u0000${(target.title ?? "").toLowerCase()}`;
+}
+
+function currentPermissions(): AgentPermissions {
+  return normalizeAgentPermissions(agentTargets?.permissions);
+}
+
+function appendPermissionEmpty(container: HTMLElement, message: string): void {
+  const empty = document.createElement("p");
+  empty.className = "permission-empty";
+  empty.textContent = message;
+  container.appendChild(empty);
+}
+
+function renderPermissionScreens(permissions: AgentPermissions): void {
+  permissionScreens.replaceChildren();
+  if (!isTauri) {
+    appendPermissionEmpty(permissionScreens, DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  const monitors = agentTargets?.monitors ?? [];
+  const options: Array<{ value: string | null; label: string; detail: string }> = [
+    { value: null, label: "Qualquer tela", detail: "Sem restrição de monitor" },
+  ];
+  for (const monitor of monitors) {
+    const name = (monitor.name ?? "").trim() || monitor.id;
+    options.push({
+      value: monitor.id,
+      label: monitor.primary ? `${name} (principal)` : name,
+      detail: `${monitor.width}×${monitor.height}`,
+    });
+  }
+  for (const option of options) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "permission-option";
+    button.setAttribute("role", "radio");
+    const selected = (permissions.allowedMonitor ?? null) === option.value;
+    button.setAttribute("aria-checked", String(selected));
+    button.classList.toggle("selected", selected);
+    button.disabled = permissionsBusy;
+    const label = document.createElement("strong");
+    label.textContent = option.label;
+    const detail = document.createElement("span");
+    detail.textContent = option.detail;
+    button.append(label, detail);
+    button.addEventListener("click", () => {
+      if (permissionsBusy) return;
+      if ((currentPermissions().allowedMonitor ?? null) === option.value) return;
+      void saveAgentPermissions({ ...currentPermissions(), allowedMonitor: option.value });
+    });
+    permissionScreens.appendChild(button);
+  }
+}
+
+function renderPermissionWindows(permissions: AgentPermissions): void {
+  permissionWindows.replaceChildren();
+  if (!isTauri) {
+    appendPermissionEmpty(permissionWindows, DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  if (permissionsBusy && !permissionsLoaded) {
+    appendPermissionEmpty(permissionWindows, "Carregando alvos...");
+    return;
+  }
+  const windows = agentTargets?.windows ?? [];
+  if (windows.length === 0) {
+    appendPermissionEmpty(permissionWindows, "Nenhuma janela aberta encontrada.");
+    return;
+  }
+  for (const win of windows) {
+    const processName = (win.processName ?? "").trim();
+    if (!processName) continue;
+    const titleText = (win.title ?? "").trim();
+    const row = document.createElement("div");
+    row.className = "permission-window";
+
+    const info = document.createElement("div");
+    info.className = "permission-window-info";
+    const title = document.createElement("strong");
+    title.className = "permission-window-title";
+    title.textContent = titleText || processName;
+    title.title = titleText || processName;
+    const proc = document.createElement("span");
+    proc.className = "permission-window-proc";
+    proc.textContent = `${processName}${win.browser ? " · navegador" : ""}${win.pid ? ` · PID ${win.pid}` : ""}`;
+    info.append(title, proc);
+
+    const actions = document.createElement("div");
+    actions.className = "permission-window-actions";
+
+    const appAllowed = permissions.allowedTargets.some(
+      (entry) =>
+        entry.title === null && entry.processName.toLowerCase() === processName.toLowerCase(),
+    );
+    const appBtn = document.createElement("button");
+    appBtn.type = "button";
+    appBtn.className = "ghost-btn permission-add-btn";
+    appBtn.disabled = permissionsBusy || appAllowed;
+    appBtn.textContent = appAllowed ? "App permitido" : "Permitir app";
+    appBtn.addEventListener("click", () => {
+      void addAllowedTarget({ processName, title: null });
+    });
+    actions.appendChild(appBtn);
+
+    if (titleText) {
+      const windowAllowed = permissions.allowedTargets.some(
+        (entry) =>
+          entry.title !== null &&
+          entry.processName.toLowerCase() === processName.toLowerCase() &&
+          entry.title.toLowerCase() === titleText.toLowerCase(),
+      );
+      const windowBtn = document.createElement("button");
+      windowBtn.type = "button";
+      windowBtn.className = "ghost-btn permission-add-btn";
+      windowBtn.disabled = permissionsBusy || windowAllowed;
+      windowBtn.textContent = windowAllowed
+        ? "Permitido"
+        : win.browser
+          ? "Permitir aba/janela"
+          : "Permitir janela/aba";
+      windowBtn.addEventListener("click", () => {
+        void addAllowedTarget({ processName, title: titleText });
+      });
+      actions.appendChild(windowBtn);
+    }
+
+    row.append(info, actions);
+    permissionWindows.appendChild(row);
+  }
+}
+
+function renderPermissionAllowed(permissions: AgentPermissions): void {
+  permissionAllowed.replaceChildren();
+  if (!isTauri) {
+    appendPermissionEmpty(permissionAllowed, DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  if (permissions.allowedTargets.length === 0) {
+    appendPermissionEmpty(permissionAllowed, "Nenhum alvo liberado — o agente segue as regras padrão.");
+    return;
+  }
+  for (const target of permissions.allowedTargets) {
+    const chip = document.createElement("span");
+    chip.className = "permission-chip";
+    const label = document.createElement("span");
+    label.textContent = target.title
+      ? `${target.processName} · ${truncateText(target.title, 48)}`
+      : `${target.processName} (app inteiro)`;
+    label.title = target.title
+      ? `${target.processName} · ${target.title}`
+      : `${target.processName} (app inteiro)`;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "×";
+    remove.disabled = permissionsBusy;
+    const description = target.title
+      ? `${target.processName} · ${target.title}`
+      : `${target.processName} (app inteiro)`;
+    remove.title = `Remover permissão de ${description}`;
+    remove.setAttribute("aria-label", `Remover permissão de ${description}`);
+    remove.addEventListener("click", () => {
+      void removeAllowedTarget(target);
+    });
+    chip.append(label, remove);
+    permissionAllowed.appendChild(chip);
+  }
+}
+
+function renderAgentPermissionsUi(): void {
+  const permissions = currentPermissions();
+  renderPermissionScreens(permissions);
+  renderPermissionWindows(permissions);
+  renderPermissionAllowed(permissions);
+  permissionRefreshBtn.disabled = permissionsBusy;
+}
+
+async function loadAgentTargets(manual = false): Promise<void> {
+  if (permissionsBusy) return;
+  if (!isTauri) {
+    agentTargets = mockAgentTargets();
+    permissionsLoaded = true;
+    renderAgentPermissionsUi();
+    if (manual) showToast(DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  const generation = ++permissionsGeneration;
+  permissionsBusy = true;
+  permissionRefreshBtn.disabled = true;
+  if (!permissionsLoaded) {
+    renderAgentPermissionsUi();
+  }
+  try {
+    const targets = await invoke<AgentTargets>("list_agent_targets");
+    if (generation !== permissionsGeneration) return;
+    agentTargets = {
+      monitors: Array.isArray(targets?.monitors)
+        ? targets.monitors.filter((item) => item && typeof item.id === "string")
+        : [],
+      windows: Array.isArray(targets?.windows)
+        ? targets.windows.filter((item) => item && typeof item.processName === "string")
+        : [],
+      permissions: normalizeAgentPermissions(targets?.permissions),
+    };
+    permissionsLoaded = true;
+    permissionOutput.hidden = true;
+    permissionOutput.textContent = "";
+  } catch (error) {
+    if (generation !== permissionsGeneration) return;
+    agentTargets = mockAgentTargets();
+    permissionsLoaded = true;
+    permissionMessage(`Não foi possível carregar os alvos do agente: ${String(error)}`, true);
+  } finally {
+    if (generation === permissionsGeneration) {
+      permissionsBusy = false;
+      permissionRefreshBtn.disabled = false;
+      renderAgentPermissionsUi();
+    }
+  }
+}
+
+async function saveAgentPermissions(next: AgentPermissions): Promise<void> {
+  if (permissionsBusy) return;
+  if (!isTauri) {
+    permissionMessage(DESKTOP_ONLY_MESSAGE, true);
+    showToast(DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  const normalized = normalizeAgentPermissions(next);
+  permissionsBusy = true;
+  renderAgentPermissionsUi();
+  permissionRefreshBtn.disabled = true;
+  try {
+    const saved = await invoke<AgentPermissions>("set_agent_permissions", {
+      permissions: normalized,
+    });
+    if (agentTargets) {
+      agentTargets = {
+        ...agentTargets,
+        permissions: normalizeAgentPermissions(saved ?? normalized),
+      };
+    }
+    permissionOutput.hidden = true;
+    permissionOutput.textContent = "";
+    showToast("Permissões atualizadas.");
+  } catch (error) {
+    const message = `Não foi possível salvar as permissões: ${String(error)}`;
+    permissionMessage(message, true);
+    showToast(message);
+  } finally {
+    permissionsBusy = false;
+    permissionRefreshBtn.disabled = false;
+    renderAgentPermissionsUi();
+  }
+}
+
+async function addAllowedTarget(target: AgentTargetPermission): Promise<void> {
+  const permissions = currentPermissions();
+  const key = permissionTargetKey(target);
+  if (permissions.allowedTargets.some((entry) => permissionTargetKey(entry) === key)) return;
+  await saveAgentPermissions({
+    ...permissions,
+    allowedTargets: [...permissions.allowedTargets, target],
+  });
+}
+
+async function removeAllowedTarget(target: AgentTargetPermission): Promise<void> {
+  const permissions = currentPermissions();
+  const key = permissionTargetKey(target);
+  await saveAgentPermissions({
+    ...permissions,
+    allowedTargets: permissions.allowedTargets.filter(
+      (entry) => permissionTargetKey(entry) !== key,
+    ),
+  });
 }
 
 /* ---------- OCM Automação & MCP ---------- */
@@ -2198,62 +3238,84 @@ async function launchOcmProject(): Promise<void> {
   }
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+const OCM_NATIVE_BUTTON_LABEL = "Executar no OpenCode";
+const OCM_NATIVE_BUSY_LABEL = "Executando OpenCode...";
+const OCM_NATIVE_DESKTOP_ONLY_MESSAGE =
+  "Execução nativa do OpenCode disponível apenas no app desktop.";
+
+function renderOcmNativeOutput(message: string, isError: boolean): void {
+  ocmNativeOutput.hidden = false;
+  ocmNativeOutput.classList.toggle("error", isError);
+  ocmNativeOutput.textContent = message;
 }
 
-function renderCaptureMeta(monitor: MonitorView | null, preview: CapturePreview): void {
-  const backendLabel = preview.backend === "wgc" ? "WGC · D3D11" : "GDI · fallback";
-  const monitorLabel = monitor
-    ? `${preview.monitorId}${monitor.name ? ` (${monitor.name.replace(/^[\\\\.]+/, "")})` : ""}`
-    : preview.monitorId;
-  captureMeta.hidden = false;
-  captureMeta.innerHTML = `
-    <span class="meta-chip ${preview.backend === "wgc" ? "mint" : "amber"}">${escapeHtml(backendLabel)}</span>
-    <span class="meta-chip">${escapeHtml(monitorLabel)}</span>
-    <span class="meta-chip">${preview.sourceWidth}×${preview.sourceHeight} → ${preview.width}×${preview.height}</span>
-    <span class="meta-chip">${preview.durationMs} ms</span>
-    <span class="meta-chip">${formatBytes(preview.jpegBytes)} JPEG</span>
-  `;
+function setOcmNativeBusy(busy: boolean): void {
+  ocmNativeBusy = busy;
+  ocmNativeRunBtn.disabled = busy;
+  ocmNativeScreenToggle.disabled = busy;
 }
 
-async function captureScreen(): Promise<void> {
-  captureBtn.disabled = true;
-  const labelSpan = captureBtn.querySelector("span");
-  const originalLabel = labelSpan?.textContent ?? "Capturar tela agora";
-  if (labelSpan) labelSpan.textContent = "Capturando...";
+function renderOcmNativeOutcome(outcome: OpenCodeNativeOutcome): void {
+  const lines: string[] = [];
+  if (outcome.message) lines.push(outcome.message);
+  const meta: string[] = [`status: ${outcome.status}`];
+  if (typeof outcome.exitCode === "number") meta.push(`exit code: ${outcome.exitCode}`);
+  if (typeof outcome.durationMs === "number") meta.push(`${outcome.durationMs} ms`);
+  meta.push(outcome.screenContextIncluded ? "contexto da tela: incluído" : "contexto da tela: omitido");
+  lines.push(meta.join(" · "));
+  if (outcome.commandPreview) lines.push(`$ ${outcome.commandPreview}`);
+  const stdout = (outcome.stdout ?? "").trimEnd();
+  if (stdout) lines.push("", "stdout:", stdout);
+  const stderr = (outcome.stderr ?? "").trimEnd();
+  if (stderr) lines.push("", "stderr:", stderr);
+  renderOcmNativeOutput(lines.join("\n"), outcome.status !== "executed");
+}
+
+async function runOcmNative(): Promise<void> {
+  if (ocmNativeBusy) return;
+  const projectDir = ocmProjectDir.value.trim();
+  if (!projectDir) {
+    ocmNativeOutput.hidden = true;
+    ocmNativeOutput.textContent = "";
+    ocmNativeOutput.classList.remove("error");
+    showToast("Informe o caminho absoluto do projeto (ex.: C:\\projetos\\meu-app).");
+    ocmProjectDir.focus();
+    return;
+  }
+  if (!isTauri) {
+    renderOcmNativeOutput(OCM_NATIVE_DESKTOP_ONLY_MESSAGE, true);
+    showToast(OCM_NATIVE_DESKTOP_ONLY_MESSAGE);
+    return;
+  }
+  const profile = ocmProfileSelect.value;
+  const taskRaw = ocmProfileTask.value.trim();
+  const task = taskRaw.length > 0 ? taskRaw : null;
+  const includeScreenContext = ocmNativeScreenToggle.checked;
+  const hadFocus = document.activeElement === ocmNativeRunBtn;
+  setOcmNativeBusy(true);
+  ocmNativeRunBtn.textContent = OCM_NATIVE_BUSY_LABEL;
+  ocmNativeOutput.hidden = true;
+  ocmNativeOutput.textContent = "";
+  ocmNativeOutput.classList.remove("error");
   try {
-    if (!isTauri) {
-      showToast("A captura nativa WGC/GDI só funciona dentro do app Tauri no Windows.");
-      return;
-    }
-    let monitor: MonitorView | null = null;
-    try {
-      const monitors = await invoke<MonitorView[]>("list_displays");
-      monitor =
-        monitors.find((item) => item.primary) ?? monitors[0] ?? null;
-    } catch {
-      monitor = null;
-    }
-    const preview = await invoke<CapturePreview>("capture_screen_preview", {
-      monitorId: monitor?.id ?? null,
-      maxEdge: 1280,
-      quality: 78,
+    const outcome = await invoke<OpenCodeNativeOutcome>("run_opencode_native", {
+      projectDir,
+      profile,
+      task,
+      includeScreenContext,
     });
-    captureImage.src = preview.dataUrl;
-    captureImage.hidden = false;
-    capturePlaceholder.hidden = true;
-    renderCaptureMeta(monitor, preview);
-    showToast(
-      `Captura ${preview.backend.toUpperCase()} em ${preview.durationMs} ms (${preview.width}×${preview.height}).`,
-    );
+    renderOcmNativeOutcome(outcome);
+    showToast(outcome.message || `OpenCode nativo: ${outcome.status}`);
   } catch (error) {
-    showToast(`Falha na captura: ${String(error)}`);
+    const message = `Falha ao executar OpenCode (nativo): ${String(error)}`;
+    renderOcmNativeOutput(message, true);
+    showToast(message);
   } finally {
-    captureBtn.disabled = false;
-    if (labelSpan) labelSpan.textContent = originalLabel;
+    setOcmNativeBusy(false);
+    ocmNativeRunBtn.textContent = OCM_NATIVE_BUTTON_LABEL;
+    if (hadFocus && !ocmNativeRunBtn.disabled) {
+      ocmNativeRunBtn.focus();
+    }
   }
 }
 
@@ -2313,64 +3375,44 @@ interface CurrentPlan {
   targetTitle: string | null;
 }
 
-const REASON_LABELS: Record<string, string> = {
-  first: "primeiro frame",
-  changed: "mudança detectada",
-  heartbeat: "heartbeat",
-  stopped: "parada",
-  error: "erro",
-};
-
-function reasonLabel(reason: string): string {
-  return REASON_LABELS[reason] ?? reason;
-}
+const VISION_STOPPED_TEXT = "Visão desligada";
+const VISION_RUNNING_TEXT = "O agente está vendo sua tela";
 
 function applyPerceptionState(running: boolean, text?: string): void {
   perceptionRunning = running;
   liveBtn.classList.toggle("running", running);
   liveBtn.setAttribute("aria-pressed", String(running));
-  liveBtnLabel.textContent = running ? "Parar percepção" : "Iniciar percepção";
+  liveBtnLabel.textContent = running ? "Parar Dive AI" : "Iniciar Dive AI";
+  visionWarning.hidden = !running;
   liveState.classList.remove("error");
   liveState.classList.toggle("running", running);
-  liveState.textContent = running ? "Ao vivo" : "Parada";
+  liveState.textContent = running ? "Ativa" : "Desligada";
   if (text !== undefined) {
     liveStatusText.textContent = text;
   } else if (!running) {
-    liveStatusText.textContent =
-      "Percepção contínua parada · 4 fps change-gated · heartbeat 2 s";
+    liveStatusText.textContent = VISION_STOPPED_TEXT;
+  } else {
+    liveStatusText.textContent = VISION_RUNNING_TEXT;
   }
 }
 
-function renderPerceptionFrame(frame: PerceptionFrameEvent): void {
-  captureImage.src = frame.dataUrl;
-  captureImage.hidden = false;
-  capturePlaceholder.hidden = true;
+function showPerceptionError(message: string): void {
+  applyPerceptionState(false, message);
+  liveState.classList.add("error");
+  liveState.textContent = "Erro";
+  visionWarning.hidden = true;
+}
 
-  const backendText = frame.backend === "wgc" ? "WGC · D3D11" : "GDI · fallback";
-  const stats = frame.stats;
-  captureMeta.hidden = false;
-  captureMeta.innerHTML = `
-    <span class="meta-chip ${frame.backend === "wgc" ? "mint" : "amber"}">${backendText}</span>
-    <span class="meta-chip">${escapeHtml(frame.monitorId)}</span>
-    <span class="meta-chip">${frame.sourceWidth}×${frame.sourceHeight} → ${frame.width}×${frame.height}</span>
-    <span class="meta-chip">#${frame.seq} · ${escapeHtml(reasonLabel(frame.reason))}</span>
-    <span class="meta-chip">capture ${frame.captureMs} ms · encode ${frame.encodeMs} ms</span>
-    <span class="meta-chip">${stats.framesEmitted}/${stats.framesSeen} emitidos · ${stats.framesSkipped} ignorados</span>
-    <span class="meta-chip">diff ${frame.diff}</span>
-    <span class="meta-chip">${formatBytes(frame.jpegBytes)} JPEG</span>
-  `;
-
+function handlePerceptionFrame(): void {
+  if (!perceptionRunning) {
+    applyPerceptionState(true, VISION_RUNNING_TEXT);
+    return;
+  }
   liveState.classList.remove("error");
   liveState.classList.add("running");
-  liveState.textContent = "Ao vivo";
-  liveBtn.classList.add("running");
-  liveBtn.setAttribute("aria-pressed", "true");
-  liveBtnLabel.textContent = "Parar percepção";
-  perceptionRunning = true;
-  liveStatusText.textContent =
-    `#${frame.seq} ${reasonLabel(frame.reason)} · diff ${frame.diff} · ` +
-    `${stats.framesSeen} amostras · ${stats.framesEmitted} frames emitidos · ` +
-    `${stats.framesSkipped} ignorados · tick médio ${stats.avgTickMs.toFixed(1)} ms`;
+  liveState.textContent = "Ativa";
+  visionWarning.hidden = false;
+  liveStatusText.textContent = VISION_RUNNING_TEXT;
 }
 
 interface GlobalStopPayload {
@@ -2389,6 +3431,7 @@ async function setupGlobalStopEvents(): Promise<void> {
       const payload = event.payload;
       disarmOcmApproval();
       disarmProfileApproval();
+      disarmOcmInstallApproval();
       disarmExecButtons();
       refreshExecUi();
       document
@@ -2419,8 +3462,8 @@ async function setupPerceptionEvents(): Promise<void> {
   if (!isTauri || perceptionEventsReady) return;
   perceptionEventsReady = true;
   try {
-    await listen<PerceptionFrameEvent>("perception://frame", (event) => {
-      renderPerceptionFrame(event.payload);
+    await listen<PerceptionFrameEvent>("perception://frame", () => {
+      handlePerceptionFrame();
     });
     await listen<PerceptionEnded>("perception://ended", (event) => {
       const ended = event.payload;
@@ -2429,18 +3472,10 @@ async function setupPerceptionEvents(): Promise<void> {
           // Ignore a late `ended` event if a newer session is already running.
           if (status.running) return;
           if (ended.ok) {
-            const summary = ended.summary;
-            applyPerceptionState(
-              false,
-              summary
-                ? `Sessão encerrada · ${summary.framesEmitted}/${summary.framesSeen} frames emitidos em ${(summary.durationMs / 1000).toFixed(1)} s`
-                : "Percepção contínua parada",
-            );
+            applyPerceptionState(false, VISION_STOPPED_TEXT);
           } else {
-            applyPerceptionState(false, ended.error ?? "Falha na captura contínua");
-            liveState.classList.add("error");
-            liveState.textContent = "Erro";
-            showToast(`Percepção parada: ${ended.error ?? "erro desconhecido"}`);
+            showPerceptionError("A visão do agente parou inesperadamente.");
+            showToast("A visão do agente parou inesperadamente.");
           }
         })
         .catch(() => {
@@ -2449,54 +3484,42 @@ async function setupPerceptionEvents(): Promise<void> {
     });
   } catch (error) {
     perceptionEventsReady = false;
-    showToast(`Não foi possível assinar eventos de percepção: ${String(error)}`);
+    showToast(`Não foi possível preparar a visão do agente: ${String(error)}`);
   }
 }
 
 async function restorePerception(): Promise<void> {
-  if (!isTauri) return;
+  if (!isTauri) {
+    applyPerceptionState(false);
+    return;
+  }
   try {
     const status = await invoke<PerceptionStatus>("get_perception_status");
     if (status.running) {
-      applyPerceptionState(
-        true,
-        `Sessão ativa · ${status.fps} fps · ${status.backend ?? "iniciando"} · change gate ${status.changeThreshold} · heartbeat ${status.heartbeatMs} ms`,
-      );
-      const latest = await invoke<PerceptionFrameEvent | null>("get_latest_frame");
-      if (latest) {
-        renderPerceptionFrame(latest);
-      }
+      applyPerceptionState(true, VISION_RUNNING_TEXT);
     } else if (status.lastError) {
-      liveState.classList.add("error");
-      liveState.textContent = "Erro";
-      liveStatusText.textContent = status.lastError;
-    } else if (status.stats) {
-      liveStatusText.textContent =
-        `Última sessão: ${status.stats.framesEmitted}/${status.stats.framesSeen} frames emitidos · tick médio ${status.stats.avgTickMs.toFixed(1)} ms`;
+      showPerceptionError("Não foi possível ligar a visão do agente.");
+    } else {
+      applyPerceptionState(false);
     }
   } catch (error) {
-    showToast(`Não foi possível ler o estado da percepção: ${String(error)}`);
+    showToast(`Não foi possível ler o estado da visão: ${String(error)}`);
   }
 }
 
 async function togglePerception(): Promise<void> {
   if (!isTauri) {
-    showToast("A percepção contínua só funciona dentro do app Tauri no Windows.");
+    showToast("A visão do agente só funciona dentro do app desktop.");
     return;
   }
   liveBtn.disabled = true;
   try {
     if (perceptionRunning) {
-      const status = await invoke<PerceptionStatus>("stop_perception");
-      applyPerceptionState(
-        false,
-        status.stats
-          ? `Percepção contínua parada · ${status.stats.framesEmitted}/${status.stats.framesSeen} frames emitidos · ${status.stats.framesSkipped} ignorados`
-          : "Percepção contínua parada",
-      );
+      await invoke<PerceptionStatus>("stop_perception");
+      applyPerceptionState(false, VISION_STOPPED_TEXT);
       return;
     }
-    applyPerceptionState(true, "Iniciando sessão WGC/D3D11 e aguardando o primeiro frame...");
+    applyPerceptionState(true, VISION_RUNNING_TEXT);
     try {
       const status = await invoke<PerceptionStatus>("start_perception", {
         config: {
@@ -2507,16 +3530,18 @@ async function togglePerception(): Promise<void> {
           heartbeatMs: 2000,
         },
       });
-      applyPerceptionState(
-        status.running,
-        `Sessão ativa · ${status.fps} fps · change gate ${status.changeThreshold} · heartbeat ${status.heartbeatMs} ms`,
-      );
+      if (status.running) {
+        applyPerceptionState(true, VISION_RUNNING_TEXT);
+      } else {
+        applyPerceptionState(false, VISION_STOPPED_TEXT);
+      }
     } catch (error) {
-      applyPerceptionState(false, `Falha ao iniciar: ${String(error)}`);
-      liveState.classList.add("error");
-      liveState.textContent = "Erro";
-      showToast(`Falha ao iniciar percepção: ${String(error)}`);
+      showPerceptionError("Não foi possível ligar a visão do agente.");
+      showToast(`Não foi possível ligar a visão do agente: ${String(error)}`);
     }
+  } catch (error) {
+    showPerceptionError("Não foi possível parar a visão do agente.");
+    showToast(`Não foi possível parar a visão do agente: ${String(error)}`);
   } finally {
     liveBtn.disabled = false;
   }
@@ -2955,7 +3980,7 @@ function setPlanRunningUi(running: boolean): void {
     planSteps.innerHTML = "";
     planNarrative.textContent = "";
     planSummary.innerHTML = "";
-    planHint.textContent = "Streaming de deepseek-flash · classificando ações...";
+    planHint.textContent = "Streaming do plano DeepSeek · classificando ações...";
   }
 }
 
@@ -3287,14 +4312,16 @@ async function bootstrap(): Promise<void> {
     renderAppInfo(mockAppInfo());
     showToast(`Não foi possível ler o estado do app: ${String(error)}`);
   }
-  void checkOcm();
+  void refreshOcmRuntime(false);
   void loadPrivacyState();
   void loadAppSettings();
   void loadOnboardingStatus();
   void loadMcpStatus();
   void setupGlobalStopEvents();
   void setupVoiceEvents();
+  void setupVoiceModelEvents();
   void loadVoiceStatus();
+  void loadVoiceSettings();
   void setupPerceptionEvents().then(restorePerception);
   void setupPlanEvents().then(() => {
     refreshExecUi();
@@ -3303,13 +4330,28 @@ async function bootstrap(): Promise<void> {
 
 sendBtn.addEventListener("click", () => void runDryRun());
 previewSwitch.addEventListener("click", () => void togglePreview());
-ocmCheckBtn.addEventListener("click", () => void checkOcm());
+ocmCheckBtn.addEventListener("click", () => void refreshOcmRuntime(true));
+ocmInstallBtn.addEventListener("click", () => void installOpenCodeRuntime());
 secretSaveBtn.addEventListener("click", () => void saveDeepSeekKey());
 secretClearBtn.addEventListener("click", () => void clearDeepSeekKey());
 voiceBtn.addEventListener("click", () => void toggleVoiceCapture());
 voiceStopBtn.addEventListener("click", () => void stopVoiceCapture());
 sttSaveBtn.addEventListener("click", () => void saveSttKey());
 sttClearBtn.addEventListener("click", () => void clearSttKey());
+voiceModeSelect.addEventListener("change", () => {
+  void updateVoiceSettingsFromControls();
+});
+voicePartialToggle.addEventListener("change", () => {
+  void updateVoiceSettingsFromControls();
+});
+voiceOfflineModel.addEventListener("change", () => {
+  if (!voiceModelDownloadBusy) {
+    voiceModelProgressState = null;
+    hideVoiceModelProgress();
+  }
+  void updateVoiceSettingsFromControls();
+});
+voiceModelDownloadBtn.addEventListener("click", () => void downloadVoiceModel());
 sttKeyInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     event.preventDefault();
@@ -3339,20 +4381,39 @@ ocmArgsInput.addEventListener("input", () => {
 });
 onboardingCompleteBtn.addEventListener("click", () => void completeOnboarding());
 onboardingDismissBtn.addEventListener("click", () => dismissOnboardingForSession());
-onboardingPrivacyLink.addEventListener("click", () => {
-  if (!onboardingBusy) {
-    dismissOnboardingForSession();
+onboardingPrivacyLink.addEventListener("click", (event) => {
+  event.preventDefault();
+  if (onboardingBusy) return;
+  dismissOnboardingForSession();
+  openSettings();
+});
+settingsBtn.addEventListener("click", () => openSettings());
+settingsCloseBtn.addEventListener("click", () => closeSettings());
+settingsBackdrop.addEventListener("click", (event) => {
+  if (event.target === settingsBackdrop) {
+    closeSettings();
   }
 });
+permissionRefreshBtn.addEventListener("click", () => void loadAgentTargets(true));
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing) return;
   if (event.key === "Escape") {
+    if (!settingsBackdrop.hidden) {
+      event.preventDefault();
+      closeSettings();
+      return;
+    }
     if (onboardingBackdrop.hidden || onboardingBusy) return;
     event.preventDefault();
     dismissOnboardingForSession();
     return;
   }
-  if (event.key !== "Tab" || onboardingBackdrop.hidden) return;
+  if (event.key !== "Tab") return;
+  if (!settingsBackdrop.hidden) {
+    trapSettingsFocus(event);
+    return;
+  }
+  if (onboardingBackdrop.hidden) return;
   trapOnboardingFocus(event);
 });
 mcpStartBtn.addEventListener("click", () => void controlMcpServer("start"));
@@ -3361,14 +4422,8 @@ mcpPresetBtn.addEventListener("click", () => void generateOcmPreset());
 mcpPresetRevealBtn.addEventListener("click", () => revealFullOcmPreset());
 ocmProfileSelect.addEventListener("change", () => disarmProfileApproval());
 ocmProfileTask.addEventListener("input", () => disarmProfileApproval());
-ocmProfileTask.addEventListener("keydown", (event) => {
-  if (event.key !== "Enter") return;
-  event.preventDefault();
-  if (!ocmProfileRunBtn.disabled) {
-    void runOcmProfile();
-  }
-});
 ocmProfileRunBtn.addEventListener("click", () => void runOcmProfile());
+ocmNativeRunBtn.addEventListener("click", () => void runOcmNative());
 ocmProjectLaunchBtn.addEventListener("click", () => void launchOcmProject());
 ocmProjectDir.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
@@ -3376,7 +4431,6 @@ ocmProjectDir.addEventListener("keydown", (event) => {
     void launchOcmProject();
   }
 });
-captureBtn.addEventListener("click", () => void captureScreen());
 liveBtn.addEventListener("click", () => void togglePerception());
 planBtn.addEventListener("click", () => void runPlan());
 planCancelBtn.addEventListener("click", () => void cancelPlan());
@@ -3413,16 +4467,6 @@ planEmptyCta.addEventListener("click", () => {
 
 promptInput.addEventListener("input", updatePromptCount);
 updatePromptCount();
-
-document.querySelectorAll<HTMLButtonElement>(".quick-chip").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    const prompt = chip.dataset.prompt ?? "";
-    promptInput.value = prompt;
-    updatePromptCount();
-    promptInput.focus();
-    void runDryRun(prompt);
-  });
-});
 
 document.querySelectorAll<HTMLButtonElement>(".mode-btn").forEach((button) => {
   button.addEventListener("click", () => {

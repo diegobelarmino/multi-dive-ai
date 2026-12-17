@@ -77,8 +77,44 @@ code comments, commit messages, and technical docs are in English unless noted.
   when not private mode and not busy (planning never executes; approvals still require the
   UI). Automated tests are pure (WAV/RMS/downmix/resampler/mix-format validation;
   STT config/URL/key/multipart/parser/sanitized error with local TCP mock servers; pure
-  VAD/voice state/shutdown/redaction tests); never record a real microphone or call a
+  VAD/voice state/shutdown/redaction tests; offline settings/download URL/size/percent/
+  whisper args/partial-worker/public-status tests); never record a real microphone or call a
   real STT provider in automated tests.
+- **Offline voice (local Whisper) and partial transcription (`mda-provider/src/download.rs`,
+  `stt.rs`, Tauri + UI):** `VoiceSettings` (`mode:"api"|"offline"`, `offlineModel`,
+  `partialEnabled:false`) persists in `settings.json`; `get_voice_settings`,
+  `set_voice_settings`, `download_voice_model` are `ensure_main_webview`;
+  `voice://model-progress` is main-only and throttled ~200 ms. Offline data lives in
+  `%LOCALAPPDATA%\MultiDiveAI\voice` (fallbacks) with `engine/` and `models/`. Downloads use
+  fixed pinned HTTPS constants only (`WHISPER_ENGINE_URL`:
+  `https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip`,
+  models `ggml-base-q5_1.bin` 59,707,625 B, `ggml-small-q5_1.bin` 190,085,487 B,
+  `ggml-large-v3-turbo-q5_0.bin` 574,041,195 B from HuggingFace `ggerganov/whisper.cpp`);
+  `download_to_file` accepts HTTPS or loopback HTTP, rejects query/fragment/userinfo,
+  redirects(5) for fixed URLs, connect/read/write timeouts, exact-size validation, 64 KiB
+  chunks, `<file>.part` + atomic rename/cleanup, chunked progress, sanitized errors. The
+  engine zip is extracted with Windows `tar.exe -xf` (no shell, System32/PATH, zip deleted
+  after extraction, `Release/whisper-server.exe`). Single-flight download; cancellation via
+  global stop. The local engine runs `whisper-server.exe -m <model> --host 127.0.0.1 --port
+  <ephemeral> -l pt -nt -t <=4` (single-flight, readiness poll ≤20 s, drained stdout/bounded
+  stderr tail, `ProcessTreeGuard`, cached per model, stopped on mode/model change, private
+  mode enable, download start and app exit). `transcribe_local_whisper` POSTs multipart
+  `file`/`audio.wav` + `response_format=json` + `temperature=0.0` to
+  `http://127.0.0.1:<port>/inference` in memory (no audio files, redirects off, timeouts/
+  caps, text ≤4000 chars, buffers zeroized). Offline `VoiceStatus` uses
+  `sttProvider:"offline"`, `sttSource:"local"`, `sttConfigured` = engine+model ready, with
+  clear PT error details for missing model/engine and no fake listening. `start_voice_capture`
+  ensures the engine in `spawn_blocking` and rechecks private/excluded/settings. Partial live
+  transcription is opt-in (`partialEnabled`): ~900 ms interval, ≥700 ms new samples, 15 s /
+  240,000 sample snapshot cap, single latest-wins background worker emitting
+  `voice://transcript { isFinal:false }` only for non-empty changed text, ignoring errors,
+  never changing status and never triggering a plan, with cancel/private/ownership checks
+  and zeroized snapshots. Final transcript remains `isFinal:true` and still drives the existing
+  `runPlan()` dry-run path; API mode behavior (OpenAI/ElevenLabs/env/vault/redaction) is
+  unchanged. UI lives in Configuração › Voz / STT (mode select, partial toggle, offline model
+  select/size/status/download/progress, API provider/key manager); browser mock never fakes
+  download/progress. Do not claim real download/engine execution in automated tests; those
+  remain manual Windows validation.
 - **Dry-run planner (`mda-session` + Tauri):** `run_dry_run`/`run_dry_run_messages` stream
   into `ActionStreamParser` and classify each action with `SafetyGate` only — dry-run must
   never inject input or execute actions. In Tauri, the async network task feeds chunks over
@@ -110,12 +146,35 @@ code comments, commit messages, and technical docs are in English unless noted.
   geometry changed; planner coordinates are normalized against that monitor (not always
   the primary). `mda-session` prompt text reflects the target monitor.
 - **Settings persistence:** `PrivacyState` loads/saves `PersistedSettings` at
-  `%APPDATA%\MultiDiveAI\settings.json` (or XDG/HOME fallback) containing only
+  `%APPDATA%\MultiDiveAI\settings.json` (or XDG/HOME fallback) containing
   `excluded_processes` (normalized/deduped; invalid entries dropped on load),
-  `auto_replan` and `onboarding_completed`; private mode is intentionally not persisted.
-  `set_excluded_apps`, `set_auto_replan` and `set_onboarding_completed` persist; failures
-  are surfaced as command errors (and `set_onboarding_completed` rolls back in-memory
-  state).
+  `auto_replan`, `onboarding_completed`, `permissions` (`allowed_monitor` +
+  `allowed_targets`, each `{ process_name, title? }`, normalized/bounded: max 32 targets,
+  title ≤200 chars, monitor id ≤120 chars) and `voice` (`mode:"api"|"offline"`,
+  `offline_model:"base"|"small"|"turbo"`, `partial_enabled:false`); private mode is
+  intentionally not persisted. `set_excluded_apps`, `set_auto_replan`,
+  `set_onboarding_completed`, `set_agent_permissions` and `set_voice_settings` persist;
+  failures are surfaced as command errors (and `set_onboarding_completed` rolls back
+  in-memory state). APIs that write settings never persist secrets.
+- **Agent permissions (`list_agent_targets`/`set_agent_permissions` + Tauri gates):**
+  both commands are `ensure_main_webview`; `list_agent_targets` refuses private mode and
+  returns bounded monitors + visible windows/apps (`crates/mda-win/src/windows_list.rs`:
+  browser windows first, title/process/PID/id, `win:<pid>:<hwnd-hex>` ids, max 64 windows
+  / 512 scanned, titles sanitized to 200 chars; browser windows/tabs listed by their
+  active-tab title) plus current permissions. When `allowed_targets` is non-empty, planning,
+  execution, MCP `observe`/`screenshot`, UIA snapshot, capture preview, continuous
+  perception, OCM window profile and native screen context only accept permitted targets
+  (process name or process+title match, case-insensitive); `allowed_monitor` (stable
+  device ids) restricts monitors/screens via `apply_allowed_monitor` and target monitor
+  checks. Private mode and excluded apps are always checked first and take precedence over
+  any allowance. Permission changes clear cached target/caches/overlay state. Keep these
+  gates fail-closed; do not widen them in command handlers or frontend.
+- **Process-tree guard (`crates/mda-win/src/process_tree.rs`):** `ProcessTreeGuard` assigns
+  spawned child processes to a Windows Job Object with
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; `terminate()` calls `TerminateJobObject` with a
+  direct-PID fallback and `Drop` closes the job handle (killing remaining descendants).
+  Used for npm install/version probes, native `opencode run`, and the local
+  `whisper-server.exe` process. Never spawn without the guard on cancel/timeout paths.
 - **Approved execution (`mda-win/src/input.rs`, `uia.rs` + Tauri):** `run_dry_run_plan`
   itself never injects input; execution is the separate `execute_plan_step` command and
   only works in executable modes (`ExecutionMode::{Preview,Guide,Background,Drive}`;
@@ -172,6 +231,9 @@ code comments, commit messages, and technical docs are in English unless noted.
 - **Local MCP server (`crates/mda-mcp` + Tauri):** transport/UI-agnostic JSON-RPC 2.0
   core (`initialize` protocol `2025-06-18`, `ping`, `tools/list`, `tools/call`,
   notifications) exposing `observe`, `screenshot`, `act`, `run_goal`, `status`, `stop`.
+  `ensure_mcp_server_running` auto-starts the loopback server for a native OpenCode run;
+  an `AutoStartedMcpGuard` RAII guard stops it again on drop only if that run started it and
+  the URL still matches, leaving pre-existing servers untouched.
   `LoopbackHttpServer` serves `POST /mcp` on `127.0.0.1` only with
   `Authorization: Bearer <token>` (constant-time compare, min 16 chars, token never
   logged or returned in status), 1 MiB body / 8 KiB header caps, 5 s connection-read
@@ -233,46 +295,56 @@ code comments, commit messages, and technical docs are in English unless noted.
   (private mode is never persisted); the first-run dialog can be dismissed for the
   current session only, and this Windows build shows no OS capture/accessibility
   prompt.
-- **Main window UI, theme, compact layout and collapsible sidebar (`src/`):** light theme
-  is the default (`<html data-theme="light">`; light tokens in `:root`: background
-  `#f4f7fb`, surface `#ffffff`, border `#dce5f0`, text `#0f1b2d`, muted `#5c6e86`) and
-  dark is an override (`html[data-theme="dark"]`) keeping the dark navy palette
-  (background `#080E1B`, sidebar `#0B1424`, surface `#111C30`, border `#243651`, primary
-  `#0878F9`, cyan `#34D9E8`, success `#16C784`, warning `#F5B942`, danger `#F05D67`,
-  text `#F1F5FC`, muted `#91A1B8`). `#theme-toggle-btn` toggles light/dark and persists
-  only `localStorage["multidive.theme"]` (`"dark"` selects dark, anything else = light;
-  UI-only, never security state). Keep the compact minimalist layout: 220px sidebar with
-  active nav, two-column content grid responsive from 1280×720 to 1920×1080/DPI, compact
-  spacing, hidden verbose prose/notes, height-aware compact media query
-  (`@media (min-width: 1101px) and (max-height: 940px)`), and the standardized
-  card/control system; the onboarding modal and overlay palette follow the same theme.
-  Visual QA screenshots (light/dark at 1920×1080, 1366×768 and 1280×720) showed no
-  horizontal overflow, collapsed STT details and the voice panel hidden at idle;
-  1920×1080 and 1600×900 fit without scroll, 1366×768 has minimal scroll. The "O que já
-  está pronto nesta build" (Roteiro) section, sidebar Roteiro link and
-  feature-grid/engine-pill UI were intentionally removed; `get_app_info` still returns
-  `features` (API unchanged) and the `voice` feature status is `"ready"` on Windows
-  (`"partial"` off-Windows) with detail about WASAPI 16 kHz mono + configurable STT and
-  no persistent recording. All original IDs/handlers/IPC stay intact except the
-  intentionally removed features/feature-grid/engine-pill elements; `prompt-count`
-  (0/2000 counter), `plan-empty-cta` ("Gerar plano agora", wired to the same plan flow),
-  theme/sidebar/voice IDs (`theme-toggle-btn`, `sidebar-collapse-btn`, `voice-btn`,
-  `voice-panel`, `voice-status-text`, `voice-level`, `voice-level-fill`, `voice-timer`,
-  `voice-stop-btn`, `voice-transcript`, `stt-config`, `stt-provider-label`,
-  `stt-key-state`, `stt-key-input`, `stt-save-btn`, `stt-clear-btn`, `stt-output`) are
-  additive. `#sidebar-collapse-btn` toggles `.shell.sidebar-collapsed` (68px icon-only
-  sidebar; hides labels, build-meta and the compact preview pill), persists the
-  preference only in `localStorage["multidive.sidebarCollapsed"]` (UI-only, never
-  security state), and updates `aria-expanded`/`aria-label`; the toggle is hidden at
-  ≤900px where the sidebar becomes horizontal. Voice UI invariants: `#voice-btn` is the
-  mic toggle; compact `#voice-panel` shows status, a level meter fed by real
-  `voice://level`, timer `capturedMs/maxDurationMs`, stop and transcript; the
-  `<details class="stt-config">` block inside Modelo & Provider holds the password
-  `#stt-key-input` with save/clear/output. The frontend ignores voice events/transcripts
+- **Main window UI, theme, single-screen layout, settings modal and collapsible sidebar
+  (`src/`):** light theme is the default (`<html data-theme="light">`; light tokens in
+  `:root`: background `#f4f7fb`, surface `#ffffff`, border `#dce5f0`, text `#0f1b2d`,
+  muted `#5c6e86`) and dark is an override (`html[data-theme="dark"]`) keeping the dark
+  navy palette (background `#080E1B`, sidebar `#0B1424`, surface `#111C30`, border
+  `#243651`, primary `#0878F9`, cyan `#34D9E8`, success `#16C784`, warning `#F5B942`,
+  danger `#F05D67`, text `#F1F5FC`, muted `#91A1B8`). `#theme-toggle-btn` toggles
+  light/dark and persists only `localStorage["multidive.theme"]` (`"dark"` selects dark,
+  anything else = light; UI-only, never security state). Keep the final single-screen,
+  no-scroll layout: page overflow is hidden and it must fit without page scroll at
+  1280×720, 1366×768, 1600×900 and 1920×1080/DPI; only the settings modal body and output
+  blocks scroll internally. The sidebar is a 220px bar (collapsible to 68px via
+  `#sidebar-collapse-btn`, `.shell.sidebar-collapsed`, `localStorage["multidive.sidebarCollapsed"]`,
+  hidden ≤900px) whose menu is reduced to a single **Configuração** button `#settings-btn`
+  (brand and footer/preview pill kept); onboarding link and settings button open the
+  settings modal. `#settings-backdrop`/`#settings-card` is `role="dialog"`, `aria-modal`,
+  Esc closes, Tab is trapped inside, background is `inert`, focus is restored on close and
+  the body scrolls internally; it contains DeepSeek (a single display line "DeepSeek V4.1
+  Flash 1214", key state/manager and Configuração › Voz / STT), Privacidade & Exclusões
+  (private mode + excluded apps) and **Permissões do agente** `#permissions` (allowed
+  monitor/screens, open windows/apps list via `list_agent_targets`, add/remove allowed
+  app/process or specific window/title via `set_agent_permissions`), plus advanced
+  details with UIA (`#uia-section`). The model is shown once in the compact top chip
+  ("DeepSeek"/key status) and once in settings (keep the single model display line). The
+  Vision card `#capture` is intentionally simplified: a single `#live-btn`
+  ("Iniciar Dive AI"/"Parar Dive AI") plus persistent `#vision-warning` "O agente está
+  vendo sua tela agora"; all technical metadata/preview (WGC/D3D11, GDI, fps, backend,
+  monitor, resolution, seq/reason, timings, emitted/skipped, diff, JPEG bytes) are removed
+  from the DOM and must not be reintroduced. The Safety card uses friendlier copy
+  (Segurança / Você está no controle / Protegido) with the same preview switch and info;
+  policy quick-test chips are removed. `get_app_info` still returns `features` (API
+  unchanged) and `voice` is `"ready"` on Windows (`"partial"` off-Windows). Preserve
+  existing IDs/handlers/IPC (including `prompt-count`, `plan-empty-cta`) and voice IDs
+  (`voice-btn`, `voice-panel`, `voice-status-text`, `voice-level`, `voice-level-fill`,
+  `voice-timer`, `voice-stop-btn`, `voice-transcript`, `stt-config`,
+  `stt-provider-label`, `stt-key-state`, `stt-key-input`, `stt-save-btn`, `stt-clear-btn`,
+  `stt-output`) plus the new settings/permissions/voice-settings IDs (`settings-btn`,
+  `settings-backdrop`, `settings-card`, `settings-close-btn`, `permissions`,
+  `permission-screens`, `permission-windows`, `permission-allowed`,
+  `permission-refresh-btn`, `voice-mode-select`, `voice-partial-toggle`,
+  `voice-offline-section`, `voice-offline-model`, `voice-model-status`,
+  `voice-model-download-btn`, `voice-model-progress`). Voice UI invariants: `#voice-btn`
+  is the mic toggle; compact `#voice-panel` shows status, level meter from real
+  `voice://level`, timer `capturedMs/maxDurationMs`, stop and transcript; voice config
+  lives in Configuração › Voz / STT (mode select, partial toggle, offline model/size/
+  status/download/progress, API key manager). The frontend ignores voice events/transcripts
   in private mode, clears transcript/UI on private mode, hides stale `lastTranscript`
-  while listening/processing, shows the backend detail/hint for private/missing STT and
-  disables the mic in private mode; the browser mock never pretends to be listening or
-  configured; all UI writes use `textContent` only.
+  while listening/processing, shows backend detail/hints for private/missing STT and
+  disables the mic in private mode; the browser mock never pretends to be listening,
+  configured or downloading; all UI writes use `textContent` only.
 - **Floating minimized HUD (`hud` window + Tauri):** new `hud` window (`hud.html`,
   `src/hud.ts`, `src/hud.css`, Vite multi-entry) is 480×88, transparent, decorations
   off, always-on-top, skipTaskbar, hidden while idle and non-focusable (`focusable=false`,
@@ -308,6 +380,29 @@ code comments, commit messages, and technical docs are in English unless noted.
   non-focusable so its buttons are mouse-only (keyboard users use main/tray/hotkey),
   terminal HUD states stay visible until the next plan/stop/private mode, and not all
   legacy custom commands are webview-label-gated (pre-existing).
+- **OCM/OpenCode UI, self-install and native runner (`mda-ocm` + Tauri):** the single
+  `#ocm` card ("OCM · OpenCode") merges the old opencode-master/MCP cards; `#ocm-advanced`
+  collapsed details keeps MCP/Drive/CLI OCM/launcher controls. `get_opencode_runtime_status`
+  (main only) probes npm/opencode/ocm versions bounded with friendly detail; `check_ocm`
+  has friendly missing detail. `install_opencode_runtime` (`#ocm-install-btn`) uses a
+  backend two-step nonce (single-use, 10 s TTL) and runs
+  `npm install -g @opencode/cli@2.5.1 opencode-master@0.12.0` with no shell, pinned
+  versions, 5 min timeout, single-flight, cancel on global stop/private mode, bounded/
+  redacted output (256 KiB capture / 12,000 chars), blocked in private mode, npm resolution
+  via env/PATH/npm prefix (`crates/mda-ocm` `resolve_*_program_detailed`, `invalidate_npm_prefix_cache`),
+  and disarms the install token on private mode/global stop. `run_opencode_native` (main
+  only) spawns `opencode run <prompt>` (no `--auto`/`--yolo`), reuses project dir/task/
+  profile validation, and sends opt-in screen context (default OFF; bounded redacted
+  summary ≤1200 chars, omitted for private/excluded foreground). It auto-starts the
+  loopback MCP server (`ensure_mcp_server_running`), passes config via
+  `OPENCODE_CONFIG_CONTENT` merged with any existing JSON object (`mcp.multidive`), keeps
+  the bearer token only in the child env (never argv/logs/output), fails open if MCP
+  start fails, and auto-stops a server it started via an RAII guard. Recheck private mode
+  before registration/spawn; single-flight/cancel/global-stop/private/exit; 120 s timeout;
+  process-tree kill via `ProcessTreeGuard` (Windows Job Object, also used for npm install
+  and version probes); bounded/redacted output. Enter auto-run was removed: Enter in the
+  project directory field launches the project, and the task runs only through the
+  explicit button.
 - **OCM automation, preset and launcher (`mda-ocm` + Tauri):** `classify_args` is
   fail-closed: mixed commands (`rules`, `skills`, `mcp`, `worktree`) are `Allow` only
   bare or with a safe read subcommand (`SAFE_READ_SUBCOMMANDS`) whose trailing tokens
@@ -348,7 +443,8 @@ code comments, commit messages, and technical docs are in English unless noted.
 ## Layout
 
 - `src/` — Vite + TypeScript frontend (main window with light default/theme toggle,
-  compact layout, collapsible sidebar and voice controls; `overlay.ts`/`overlay.css`
+  single-screen no-scroll layout, collapsible sidebar with single Configuração settings
+  modal, permissions, OCM/OpenCode card and voice controls; `overlay.ts`/`overlay.css`
   rendering Guide annotations from `overlay://annotations` and `get_overlay_payload`,
   and `hud.ts`/`hud.css` for the floating minimized HUD `hud.html`; Vite multi-entry
   builds `index.html`, `overlay.html` and `hud.html`)
@@ -360,7 +456,9 @@ code comments, commit messages, and technical docs are in English unless noted.
   `client_async.rs`: cancellable `DeepSeekAsyncClient`; shared URL policy,
   byte/deadline limits, error sanitization), plus the voice STT client (`stt.rs`:
   OpenAI/ElevenLabs providers, env/key precedence, multipart upload, bounded/sanitized
-  errors)
+  errors, `transcribe_local_whisper` local loopback client) and the bounded HTTPS
+  download helper for offline Whisper engine/models (`download.rs`: fixed pinned URLs,
+  exact-size validation, `.part` atomic rename)
 - `crates/mda-session` — strict planner prompt, `build_dry_run_messages`,
   `PlannerTransport` trait (`flush_trailing`) and `run_dry_run`/`run_dry_run_messages`
   dry-run orchestrator (parser + safety classification, bounded steps/stream; never
@@ -372,7 +470,10 @@ code comments, commit messages, and technical docs are in English unless noted.
   (`POST /mcp` on `127.0.0.1`) and library-only `serve_stdio`
 - `crates/mda-platform` — portable traits for capture, input, accessibility, audio, overlay,
   secret storage and process integration
-- `crates/mda-win` — Windows perception, input and audio backend: WGC + D3D11 staging,
+- `crates/mda-win` — Windows perception, input and audio backend: `process_tree.rs`
+  (`ProcessTreeGuard` Job Object `KILL_ON_JOB_CLOSE` for child process trees),
+  `windows_list.rs` (bounded visible-window listing for agent permissions, browser-aware
+  sorting and title sanitization), WGC + D3D11 staging,
   GDI fallback, persistent change-gated capture loop (`run_capture_stream`), BGRA→JPEG
   downscale, luma-thumbnail change gate and latest-frame-wins ring buffer (pure pipeline
   logic stays platform-independent and unit-tested); `audio.rs` provides `WasapiCapture`
@@ -411,16 +512,17 @@ skills when developing:
 - Rust: `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings`.
 - Frontend: `npm run build` (`tsc --noEmit` + Vite build when configured).
 - After UI/Tauri changes: `npm run tauri build` on Windows when the toolchain is available.
-- Current tree verified on 2026-12-16: `cargo test --workspace` 294 passed, 0 failed,
+- Current tree verified on 2026-12-16: `cargo test --workspace` 345 passed, 0 failed,
   1 ignored (manual real-desktop capture); `cargo clippy --workspace --all-targets -- -D
   warnings` and `cargo fmt --all -- --check` clean; `npm run build` passed and emits
   `dist/index.html`, `dist/hud.html` and `dist/overlay.html`. `npm run tauri build` was
   verified on the earlier tree (HEAD 081c922: release `multidive.exe` plus NSIS
   3.59 MiB / MSI 5.24 MiB, release smoke opened the main window with HUD/overlay hidden
-  at idle) but was not re-run in this pass; real WASAPI microphone capture and a real
-  STT provider upload/transcription remain pending/manual validation on Windows desktop.
-  Real HUD visibility/click-through/transparency and Drive interaction still require
-  manual desktop validation. Dependency policy (`cargo deny`/`cargo audit`,
-  0 vulnerabilities) was verified earlier and is unchanged (no lockfile/dependency
-  changes).
+  at idle) but was not re-run for this newest tree (pending/manual). Real WASAPI
+  microphone capture, a real STT provider upload/transcription, real offline Whisper
+  downloads/local transcription and real `opencode`/`npm` runs remain pending/manual
+  validation on Windows desktop. Real HUD visibility/click-through/transparency and Drive
+  interaction still require manual desktop validation. Dependency policy (`cargo deny`/
+  `cargo audit`, 0 vulnerabilities) was verified earlier and is unchanged (no
+  lockfile/dependency changes).
 - Never claim a check passed unless you ran it and saw the result.

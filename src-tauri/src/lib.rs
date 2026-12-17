@@ -1,12 +1,18 @@
 use base64::Engine as _;
 use mda_core::{Action, ActionKind, NormalizedPoint};
 use mda_ocm::{
-    build_ocm_mcp_preset, build_ocm_slash_command, classify_args, redact_sensitive,
-    resolve_project_dir, validate_mcp_token, OcmAccess, OcmAutomationProfile, OcmBridge, OcmError,
-    OcmOutput,
+    build_ocm_mcp_preset, build_ocm_slash_command, classify_args, invalidate_npm_prefix_cache,
+    redact_sensitive, resolve_npm_program_detailed, resolve_ocm_program_detailed,
+    resolve_opencode_program, resolve_opencode_program_detailed, resolve_project_dir,
+    validate_mcp_token, OcmAccess, OcmAutomationProfile, OcmBridge, OcmError, OcmOutput,
 };
 use mda_platform::{AudioCapture, CaptureConfig, MonitorInfo, SecretKind, SecretStore};
-use mda_provider::stt::{transcribe as transcribe_audio, SttConfig};
+use mda_provider::download::{
+    download_percent, download_to_file, find_offline_model, normalize_offline_model,
+    DownloadOutcome, ExpectedSize, OfflineModelSpec, OFFLINE_MODELS, WHISPER_ENGINE_EXPECTED_BYTES,
+    WHISPER_ENGINE_SHA256, WHISPER_ENGINE_URL,
+};
+use mda_provider::stt::{transcribe as transcribe_audio, transcribe_local_whisper, SttConfig};
 use mda_provider::{
     ChatMessage, DeepSeekAsyncClient, DeepSeekConfig, ProviderError, StreamAction, StreamChunk,
     DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
@@ -24,15 +30,19 @@ use mda_win::input::{
 use mda_win::pipeline::EmitReason;
 use mda_win::secret::{validate_api_key, validate_stt_api_key, WindowsSecretStore};
 use mda_win::uia::{execute_action_background, snapshot_target, AccessibilitySnapshot};
+use mda_win::windows_list::VisibleWindow;
 use mda_win::{
-    encode_wav_pcm16, rms_level, run_capture_stream, CaptureBackend, StreamControl, StreamOptions,
-    StreamStats, StreamSummary, WasapiCapture, WindowsCapture,
+    encode_wav_pcm16, rms_level, run_capture_stream, CaptureBackend, ProcessTreeGuard,
+    StreamControl, StreamOptions, StreamStats, StreamSummary, WasapiCapture, WindowsCapture,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -79,12 +89,257 @@ impl ExecutionMode {
     }
 }
 
+const MAX_ALLOWED_TARGETS: usize = 32;
+const MAX_ALLOWED_PROCESS_CHARS: usize = 80;
+const MAX_ALLOWED_TITLE_CHARS: usize = 200;
+const MAX_ALLOWED_MONITOR_CHARS: usize = 120;
+const MAX_AGENT_MONITORS: usize = 16;
+const MAX_LISTED_WINDOWS: usize = 64;
+const MONITOR_NOT_ALLOWED_ERROR: &str =
+    "Este alvo está em uma tela não permitida. Ajuste em Configuração › Permissões.";
+const TARGET_NOT_ALLOWED_ERROR: &str =
+    "Este alvo não está nas permissões do agente. Ajuste em Configuração › Permissões.";
+const MONITOR_CHECK_FAILED_ERROR: &str =
+    "Não foi possível verificar a tela permitida. Ajuste em Configuração › Permissões.";
+const CAPTURE_PERMISSIONS_ERROR: &str =
+    "Captura bloqueada pelas permissões do agente. Ajuste em Configuração › Permissões.";
+const PRIVATE_OPENCODE_ERROR: &str =
+    "Modo privado ativo: execução do OpenCode bloqueada. Desative o modo privado primeiro.";
+const PRIVATE_INSTALL_ERROR: &str =
+    "Modo privado ativo: instalação bloqueada. Desative o modo privado primeiro.";
+const PRIVATE_TARGET_LIST_ERROR: &str = "Modo privado ativo: lista de alvos bloqueada.";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AgentPermissions {
+    allowed_monitor: Option<String>,
+    allowed_targets: Vec<AllowedTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct AllowedTarget {
+    process_name: String,
+    title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMonitor {
+    id: String,
+    name: String,
+    width: u32,
+    height: u32,
+    primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentTargets {
+    monitors: Vec<AgentMonitor>,
+    windows: Vec<VisibleWindow>,
+    permissions: AgentPermissions,
+}
+
+fn normalize_allowed_monitor(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.chars().any(char::is_control) {
+        return Err("Monitor permitido contém caracteres de controle.".to_string());
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_ALLOWED_MONITOR_CHARS {
+        return Err(format!(
+            "Identificador de monitor muito longo (máximo {MAX_ALLOWED_MONITOR_CHARS} caracteres)."
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn is_allowed_process_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.')
+}
+
+fn normalize_allowed_target(target: &AllowedTarget) -> Result<Option<AllowedTarget>, String> {
+    let process_raw = target.process_name.trim();
+    if process_raw.is_empty() {
+        return Ok(None);
+    }
+    if process_raw
+        .chars()
+        .any(|ch| ch.is_control() || !is_allowed_process_char(ch))
+    {
+        return Err("Nome de processo permitido contém caracteres inválidos.".to_string());
+    }
+    if process_raw.chars().count() > MAX_ALLOWED_PROCESS_CHARS {
+        return Err(format!(
+            "Nome de processo muito longo (máximo {MAX_ALLOWED_PROCESS_CHARS} caracteres)."
+        ));
+    }
+    let process_name = process_raw.to_ascii_lowercase();
+    let title = match target.title.as_deref() {
+        None => None,
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err("Título permitido contém caracteres de controle.".to_string());
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_ALLOWED_TITLE_CHARS {
+                return Err(format!(
+                    "Título permitido muito longo (máximo {MAX_ALLOWED_TITLE_CHARS} caracteres)."
+                ));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+    Ok(Some(AllowedTarget {
+        process_name,
+        title,
+    }))
+}
+
+fn allowed_target_key(target: &AllowedTarget) -> (String, Option<String>) {
+    (
+        target.process_name.trim().to_ascii_lowercase(),
+        target
+            .title
+            .as_deref()
+            .map(|title| title.trim().to_lowercase()),
+    )
+}
+
+fn normalize_agent_permissions_strict(
+    permissions: &AgentPermissions,
+) -> Result<AgentPermissions, String> {
+    let allowed_monitor = normalize_allowed_monitor(permissions.allowed_monitor.as_deref())?;
+    let mut allowed_targets: Vec<AllowedTarget> = Vec::new();
+    for raw in &permissions.allowed_targets {
+        let Some(target) = normalize_allowed_target(raw)? else {
+            continue;
+        };
+        let key = allowed_target_key(&target);
+        if !allowed_targets
+            .iter()
+            .any(|existing| allowed_target_key(existing) == key)
+        {
+            allowed_targets.push(target);
+            if allowed_targets.len() > MAX_ALLOWED_TARGETS {
+                return Err(format!("Máximo de {MAX_ALLOWED_TARGETS} alvos permitidos."));
+            }
+        }
+    }
+    Ok(AgentPermissions {
+        allowed_monitor,
+        allowed_targets,
+    })
+}
+
+fn normalize_agent_permissions_lenient(permissions: &AgentPermissions) -> AgentPermissions {
+    let allowed_monitor =
+        normalize_allowed_monitor(permissions.allowed_monitor.as_deref()).unwrap_or(None);
+    let mut allowed_targets: Vec<AllowedTarget> = Vec::new();
+    for raw in &permissions.allowed_targets {
+        if allowed_targets.len() >= MAX_ALLOWED_TARGETS {
+            break;
+        }
+        let Ok(Some(target)) = normalize_allowed_target(raw) else {
+            continue;
+        };
+        let key = allowed_target_key(&target);
+        if !allowed_targets
+            .iter()
+            .any(|existing| allowed_target_key(existing) == key)
+        {
+            allowed_targets.push(target);
+        }
+    }
+    AgentPermissions {
+        allowed_monitor,
+        allowed_targets,
+    }
+}
+
+const VOICE_MODE_API: &str = "api";
+const VOICE_MODE_OFFLINE: &str = "offline";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct VoiceSettings {
+    mode: String,
+    offline_model: String,
+    partial_enabled: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            mode: VOICE_MODE_API.to_string(),
+            offline_model: "base".to_string(),
+            partial_enabled: false,
+        }
+    }
+}
+
+fn normalize_voice_settings_lenient(settings: &VoiceSettings) -> VoiceSettings {
+    let mode = if settings
+        .mode
+        .trim()
+        .eq_ignore_ascii_case(VOICE_MODE_OFFLINE)
+    {
+        VOICE_MODE_OFFLINE
+    } else {
+        VOICE_MODE_API
+    };
+    VoiceSettings {
+        mode: mode.to_string(),
+        offline_model: normalize_offline_model(&settings.offline_model).to_string(),
+        partial_enabled: settings.partial_enabled,
+    }
+}
+
+fn normalize_voice_settings_strict(
+    mode: &str,
+    offline_model: &str,
+    partial_enabled: bool,
+) -> Result<VoiceSettings, String> {
+    let normalized_mode = match mode.trim().to_ascii_lowercase().as_str() {
+        VOICE_MODE_API => VOICE_MODE_API,
+        VOICE_MODE_OFFLINE => VOICE_MODE_OFFLINE,
+        _ => return Err("Modo de voz inválido (use api ou offline).".to_string()),
+    };
+    let spec = find_offline_model(offline_model)
+        .ok_or_else(|| "Modelo offline inválido (use base, small ou turbo).".to_string())?;
+    Ok(VoiceSettings {
+        mode: normalized_mode.to_string(),
+        offline_model: spec.id.to_string(),
+        partial_enabled,
+    })
+}
+
+fn read_voice_settings(privacy: &PrivacyState) -> VoiceSettings {
+    privacy
+        .voice
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 struct PersistedSettings {
     excluded_processes: Vec<String>,
     auto_replan: bool,
     onboarding_completed: bool,
+    permissions: AgentPermissions,
+    #[serde(default)]
+    voice: VoiceSettings,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -119,6 +374,8 @@ fn load_settings_from_path(path: &Path) -> PersistedSettings {
         .flatten()
         .collect();
     settings.excluded_processes = normalize_excluded_apps(&valid).unwrap_or_default();
+    settings.permissions = normalize_agent_permissions_lenient(&settings.permissions);
+    settings.voice = normalize_voice_settings_lenient(&settings.voice);
     settings
 }
 
@@ -138,6 +395,8 @@ struct PrivacyState {
     excluded_processes: Mutex<Vec<String>>,
     auto_replan: Mutex<bool>,
     onboarding_completed: Mutex<bool>,
+    permissions: Mutex<AgentPermissions>,
+    voice: Mutex<VoiceSettings>,
     settings_path: PathBuf,
 }
 
@@ -150,6 +409,8 @@ impl Default for PrivacyState {
             excluded_processes: Mutex::new(persisted.excluded_processes),
             auto_replan: Mutex::new(persisted.auto_replan),
             onboarding_completed: Mutex::new(persisted.onboarding_completed),
+            permissions: Mutex::new(persisted.permissions),
+            voice: Mutex::new(persisted.voice),
             settings_path,
         }
     }
@@ -170,12 +431,20 @@ impl PrivacyState {
             .onboarding_completed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let permissions = self
+            .permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let voice = read_voice_settings(self);
         save_settings_to_path(
             &self.settings_path,
             &PersistedSettings {
                 excluded_processes,
                 auto_replan,
                 onboarding_completed,
+                permissions,
+                voice,
             },
         )
     }
@@ -296,12 +565,15 @@ fn ensure_ocm_target_not_excluded(
     Ok(())
 }
 
-fn is_private_mode(state: &AppState) -> bool {
-    *state
-        .privacy
+fn privacy_private_mode(privacy: &PrivacyState) -> bool {
+    *privacy
         .private_mode
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn is_private_mode(state: &AppState) -> bool {
+    privacy_private_mode(&state.privacy)
 }
 
 /// Private mode blocks every capture/observation path (snapshot re-checked at
@@ -395,6 +667,385 @@ fn clear_target_and_caches(state: &AppState) {
     }
 }
 
+fn current_agent_permissions(state: &AppState) -> AgentPermissions {
+    state
+        .privacy
+        .permissions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn permissions_snapshot(privacy: &PrivacyState) -> AgentPermissions {
+    privacy
+        .permissions
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn allowed_target_matches(allowed: &AllowedTarget, process: &str, title: &str) -> bool {
+    let process_norm = process.trim().to_ascii_lowercase();
+    if process_norm.is_empty() || allowed.process_name.trim().to_ascii_lowercase() != process_norm {
+        return false;
+    }
+    match allowed
+        .title
+        .as_deref()
+        .map(|title| title.trim().to_lowercase())
+    {
+        None => true,
+        Some(pattern) => {
+            let title_norm = title.trim().to_lowercase();
+            !title_norm.is_empty() && pattern == title_norm
+        }
+    }
+}
+
+fn permissions_allow_target(
+    process: &str,
+    title: &str,
+    permissions: &AgentPermissions,
+) -> Result<(), String> {
+    if permissions.allowed_targets.is_empty() {
+        return Ok(());
+    }
+    if permissions
+        .allowed_targets
+        .iter()
+        .any(|allowed| allowed_target_matches(allowed, process, title))
+    {
+        Ok(())
+    } else {
+        Err(TARGET_NOT_ALLOWED_ERROR.to_string())
+    }
+}
+
+fn enforce_allowed_plan_monitor(
+    selected: Option<PlanMonitor>,
+    monitors: &[MonitorInfo],
+    has_target: bool,
+    permissions: &AgentPermissions,
+) -> Result<Option<PlanMonitor>, String> {
+    let Some(allowed) = permissions
+        .allowed_monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(selected);
+    };
+    if has_target {
+        let selected = selected.ok_or_else(|| MONITOR_CHECK_FAILED_ERROR.to_string())?;
+        if selected.id == allowed {
+            Ok(Some(selected))
+        } else {
+            Err(MONITOR_NOT_ALLOWED_ERROR.to_string())
+        }
+    } else {
+        monitors
+            .iter()
+            .find(|monitor| monitor.id == allowed)
+            .map(|monitor| Some(PlanMonitor::from_info(monitor)))
+            .ok_or_else(|| MONITOR_CHECK_FAILED_ERROR.to_string())
+    }
+}
+
+fn permissions_allow_monitor(
+    permissions: &AgentPermissions,
+    bounds: Option<(i32, i32, i32, i32)>,
+    monitors: &[MonitorInfo],
+) -> Result<(), String> {
+    let Some(allowed) = permissions
+        .allowed_monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(bounds) = bounds else {
+        return Err(MONITOR_NOT_ALLOWED_ERROR.to_string());
+    };
+    if monitors.is_empty() {
+        return Err(MONITOR_CHECK_FAILED_ERROR.to_string());
+    }
+    let monitor = select_monitor_for_target(monitors, Some(bounds))
+        .ok_or_else(|| MONITOR_CHECK_FAILED_ERROR.to_string())?;
+    if monitor.id == allowed {
+        Ok(())
+    } else {
+        Err(MONITOR_NOT_ALLOWED_ERROR.to_string())
+    }
+}
+
+fn ensure_target_permitted_with(
+    permissions: &AgentPermissions,
+    target: &ExternalTarget,
+) -> Result<(), String> {
+    if permissions
+        .allowed_monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some()
+    {
+        let monitors = WindowsCapture::new()
+            .list_monitors()
+            .map_err(|_| MONITOR_CHECK_FAILED_ERROR.to_string())?;
+        permissions_allow_monitor(permissions, Some(target.bounds()), &monitors)?;
+    }
+    permissions_allow_target(
+        target.process_name().unwrap_or(""),
+        target.title(),
+        permissions,
+    )
+}
+
+/// Enforce agent target permissions. Private mode and excluded apps are always
+/// checked first so an allowed target can never bypass them.
+fn ensure_target_permitted(state: &AppState, target: &ExternalTarget) -> Result<(), String> {
+    if is_private_mode(state) {
+        return Err(
+            "Modo privado ativo: ação bloqueada. Desative o modo privado primeiro.".to_string(),
+        );
+    }
+    let excluded = state
+        .privacy
+        .excluded_processes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if target_is_excluded(target, &excluded) {
+        return Err(EXCLUDED_CAPTURE_ERROR.to_string());
+    }
+    let permissions = current_agent_permissions(state);
+    ensure_target_permitted_with(&permissions, target)
+}
+
+/// Gate screen captures (MCP screenshot, UI preview, continuous perception)
+/// against agent target permissions. Monitor-only restrictions are handled by
+/// `apply_allowed_monitor`; when `allowed_targets` is non-empty the current
+/// foreground target (or the last known valid target) must be permitted.
+fn capture_target_gate(
+    permissions: &AgentPermissions,
+    target: Option<&ExternalTarget>,
+) -> Result<(), String> {
+    if permissions.allowed_targets.is_empty() {
+        return Ok(());
+    }
+    let Some(target) = target else {
+        return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
+    };
+    ensure_target_permitted_with(permissions, target)
+        .map_err(|_| CAPTURE_PERMISSIONS_ERROR.to_string())
+}
+
+fn resolve_capture_permission_target(state: &AppState) -> Option<ExternalTarget> {
+    external_foreground_target().or_else(|| {
+        state
+            .execution
+            .last_target
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|target| target.handle_is_valid())
+    })
+}
+
+fn capture_target_gate_for_state(
+    state: &AppState,
+    permissions: &AgentPermissions,
+) -> Result<(), String> {
+    if permissions.allowed_targets.is_empty() {
+        return Ok(());
+    }
+    let target = resolve_capture_permission_target(state);
+    capture_target_gate(permissions, target.as_ref())
+}
+
+/// Re-check the active perception frame against the current permissions
+/// snapshot (captured monitor id and target allow-list).
+fn perception_frame_permitted(
+    permissions: &AgentPermissions,
+    monitor_id: &str,
+    target: Option<&ExternalTarget>,
+) -> Result<(), String> {
+    if let Some(allowed) = permissions
+        .allowed_monitor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if allowed != monitor_id.trim() {
+            return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
+        }
+    }
+    if permissions.allowed_targets.is_empty() {
+        return Ok(());
+    }
+    let Some(target) = target else {
+        return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
+    };
+    permissions_allow_target(
+        target.process_name().unwrap_or(""),
+        target.title(),
+        permissions,
+    )
+    .map_err(|_| CAPTURE_PERMISSIONS_ERROR.to_string())
+}
+
+fn permissions_restrict_observation(permissions: &AgentPermissions) -> bool {
+    !permissions.allowed_targets.is_empty()
+        || permissions
+            .allowed_monitor
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+}
+
+/// Pure gate for MCP `observe`: when agent permissions restrict targets or
+/// monitors, every displayed target (fresh foreground and cached target/plan
+/// target) must be verifiable as permitted; fail closed when no target can be
+/// verified or the checker rejects one.
+fn observation_blocked_by_permissions<F>(
+    permissions: &AgentPermissions,
+    fresh_target: Option<&ExternalTarget>,
+    cached_targets: &[&ExternalTarget],
+    mut target_permitted: F,
+) -> bool
+where
+    F: FnMut(&AgentPermissions, &ExternalTarget) -> bool,
+{
+    if !permissions_restrict_observation(permissions) {
+        return false;
+    }
+    if fresh_target.is_none() && cached_targets.is_empty() {
+        return true;
+    }
+    if let Some(target) = fresh_target {
+        if !target_permitted(permissions, target) {
+            return true;
+        }
+    }
+    cached_targets
+        .iter()
+        .any(|target| !target_permitted(permissions, target))
+}
+
+/// Apply the allowed-monitor restriction to a requested capture/perception
+/// monitor: default to the allowed monitor when none is requested and reject a
+/// mismatched explicit request.
+fn apply_allowed_monitor(
+    requested: Option<&str>,
+    allowed: Option<&str>,
+) -> Result<Option<String>, String> {
+    let requested = requested.map(str::trim).filter(|value| !value.is_empty());
+    let allowed = allowed.map(str::trim).filter(|value| !value.is_empty());
+    match allowed {
+        None => Ok(requested.map(str::to_string)),
+        Some(allowed) => match requested {
+            None => Ok(Some(allowed.to_string())),
+            Some(requested) if requested == allowed => Ok(Some(allowed.to_string())),
+            Some(_) => Err(MONITOR_NOT_ALLOWED_ERROR.to_string()),
+        },
+    }
+}
+
+#[tauri::command]
+async fn list_agent_targets(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+) -> Result<AgentTargets, String> {
+    ensure_main_webview(&webview)?;
+    if is_private_mode(&state) {
+        return Err(PRIVATE_TARGET_LIST_ERROR.to_string());
+    }
+    let permissions = current_agent_permissions(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let monitors = WindowsCapture::new()
+            .list_monitors()
+            .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
+        let monitors = monitors
+            .into_iter()
+            .enumerate()
+            .take(MAX_AGENT_MONITORS)
+            .map(|(index, monitor)| AgentMonitor {
+                id: monitor.id,
+                name: monitor
+                    .name
+                    .unwrap_or_else(|| format!("Tela {}", index + 1)),
+                width: monitor.width,
+                height: monitor.height,
+                primary: monitor.primary,
+            })
+            .collect();
+        let windows = mda_win::list_visible_windows(MAX_LISTED_WINDOWS);
+        Ok(AgentTargets {
+            monitors,
+            windows,
+            permissions,
+        })
+    })
+    .await
+    .map_err(|err| format!("Tarefa de listagem de alvos falhou: {err}"))?
+}
+
+#[tauri::command]
+fn set_agent_permissions(
+    permissions: AgentPermissions,
+    webview: tauri::Webview,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<AgentPermissions, String> {
+    ensure_main_webview(&webview)?;
+    let normalized = normalize_agent_permissions_strict(&permissions)?;
+    let previous = {
+        let mut guard = state
+            .privacy
+            .permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = guard.clone();
+        *guard = normalized.clone();
+        previous
+    };
+    if let Err(err) = state.privacy.persist() {
+        let mut guard = state
+            .privacy
+            .permissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = previous;
+        return Err(err);
+    }
+    if normalized != previous {
+        clear_state_after_permission_change(&app, &state);
+    }
+    Ok(normalized)
+}
+
+/// Fail-closed cleanup after agent permissions change: stop continuous
+/// perception and drop cached target/UIA/overlay/plan data that may now be
+/// outside the allowed target or monitor.
+fn clear_state_after_permission_change(app: &AppHandle, state: &AppState) {
+    let _ = stop_capture_thread(state);
+    let shared = state.perception.clone();
+    if let Ok(mut latest) = shared.latest.lock() {
+        *latest = None;
+    }
+    if let Ok(mut status) = shared.status.lock() {
+        status.running = false;
+        status.last_reason = Some("permissions_changed".to_string());
+    }
+    clear_target_and_caches(state);
+    if let Ok(mut plan) = state.execution.last_plan.lock() {
+        *plan = None;
+    }
+    clear_overlay_state(state, app);
+    emit_hud_state(app, state);
+}
+
 struct AppState {
     safety: Mutex<SafetyGate>,
     execution_mode: Mutex<ExecutionMode>,
@@ -412,6 +1063,7 @@ struct AppState {
     hooks_error: Mutex<Option<String>>,
     mcp: Arc<McpState>,
     voice: Arc<VoiceState>,
+    opencode_native: Arc<OpenCodeNativeState>,
 }
 
 impl Default for AppState {
@@ -433,6 +1085,7 @@ impl Default for AppState {
             hooks_error: Mutex::new(None),
             mcp: Arc::new(McpState::default()),
             voice: Arc::new(VoiceState::default()),
+            opencode_native: Arc::new(OpenCodeNativeState::default()),
         }
     }
 }
@@ -471,6 +1124,10 @@ fn set_private_mode(enabled: bool, app: AppHandle, state: State<AppState>) -> Pr
             status.last_reason = Some("private_mode".to_string());
         };
         cancel_voice_capture_hard(&app, &state, VOICE_CANCELLED_DETAIL);
+        stop_offline_engine(&state.voice);
+        cancel_opencode_native(&state);
+        cancel_opencode_install(&state);
+        clear_pending_install(&state.ocm);
         clear_voice_transcript(&state);
         clear_target_and_caches(&state);
         clear_overlay_state(&state, &app);
@@ -560,6 +1217,10 @@ fn trigger_global_stop(app: &AppHandle, reason: &str) {
         };
     }
     cancel_voice_capture_hard(app, &state, VOICE_CANCELLED_DETAIL);
+    cancel_voice_download(&state.voice);
+    cancel_opencode_native(&state);
+    cancel_opencode_install(&state);
+    clear_pending_install(&state.ocm);
     clear_overlay_state(&state, app);
     clear_pending_profile(&state.ocm);
     clear_pending_plan_confirmation(&state.execution);
@@ -1316,6 +1977,15 @@ struct OcmState {
     lock: Mutex<()>,
     pending: Mutex<Option<PendingOcmApproval>>,
     pending_profile: Mutex<Option<PendingProfileApproval>>,
+    pending_install: Mutex<Option<PendingOcmInstall>>,
+    install_active: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+/// Pending two-step confirmation for the global npm install of OpenCode + OCM.
+#[derive(Clone)]
+struct PendingOcmInstall {
+    nonce: String,
+    expires_at_ms: u64,
 }
 
 #[derive(Clone)]
@@ -1341,6 +2011,12 @@ const PROFILE_APPROVAL_TTL_MS: u64 = 5_000;
 
 fn clear_pending_profile(ocm: &OcmState) {
     if let Ok(mut pending) = ocm.pending_profile.lock() {
+        *pending = None;
+    }
+}
+
+fn clear_pending_install(ocm: &OcmState) {
+    if let Ok(mut pending) = ocm.pending_install.lock() {
         *pending = None;
     }
 }
@@ -2266,6 +2942,7 @@ fn apply_execution_mode(mode: ExecutionMode, state: &AppState) -> Result<Executi
         *pending = None;
     }
     clear_pending_profile(&state.ocm);
+    clear_pending_install(&state.ocm);
     // Any pending two-step confirmation belongs to the previous mode/gate
     // snapshot and must not survive a mode transition (Drive -> Guide ->
     // Drive within the nonce TTL).
@@ -2540,7 +3217,8 @@ struct OcmCheck {
 
 #[tauri::command]
 fn check_ocm() -> OcmCheck {
-    let bridge = OcmBridge::from_env();
+    let resolution = resolve_ocm_program_detailed();
+    let bridge = OcmBridge::new(resolution.program.clone());
     let args = vec!["version".to_string()];
     match bridge.run(&args) {
         Ok(output) => {
@@ -2565,13 +3243,523 @@ fn check_ocm() -> OcmCheck {
                 exit_code: output.exit_code,
             }
         }
-        Err(err) => OcmCheck {
-            available: false,
-            detail: format!("{err}. Defina MDA_OCM_BIN ou instale o CLI `ocm` no PATH."),
-            version_line: None,
+        Err(err) => {
+            let raw_error = truncate_safe_text(&err.to_string(), 140);
+            OcmCheck {
+                available: false,
+                detail: if resolution.found {
+                    format!("CLI ocm encontrado, mas falhou ao executar: {raw_error}")
+                } else {
+                    format!(
+                        "OCM não encontrado — use Instalar OpenCode + OCM na Configuração. ({raw_error})"
+                    )
+                },
+                version_line: None,
+                exit_code: None,
+            }
+        }
+    }
+}
+
+const VERSION_PROBE_TIMEOUT_MS: u64 = 3_000;
+const VERSION_PROBE_POLL_MS: u64 = 25;
+const VERSION_PROBE_MAX_BYTES: usize = 8 * 1024;
+const VERSION_LINE_MAX_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeRuntimeStatus {
+    npm_available: bool,
+    opencode_available: bool,
+    ocm_available: bool,
+    opencode_version: Option<String>,
+    ocm_version: Option<String>,
+    detail: String,
+}
+
+struct VersionProbe {
+    stdout: String,
+    stderr: String,
+}
+
+/// Run `<program> --version` with a short wall-clock bound, killing the child
+/// on timeout. Returns `None` only when the process could not be spawned.
+fn run_version_probe(program: &Path, args: &[&str]) -> Option<VersionProbe> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let tree = ProcessTreeGuard::attach(&child);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| drain_bounded_channel(pipe, VERSION_PROBE_MAX_BYTES));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| drain_bounded_channel(pipe, VERSION_PROBE_MAX_BYTES));
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if started.elapsed() >= Duration::from_millis(VERSION_PROBE_TIMEOUT_MS) {
+                    tree.terminate();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(VERSION_PROBE_POLL_MS));
+            }
+            Err(_) => {
+                tree.terminate();
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    let stdout_bytes = collect_bounded_channel(stdout_rx);
+    let stderr_bytes = collect_bounded_channel(stderr_rx);
+    drop(tree);
+    Some(VersionProbe {
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
+}
+
+fn first_version_line(stdout: &str, stderr: &str) -> Option<String> {
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| truncate_safe_text(line, VERSION_LINE_MAX_CHARS))
+}
+
+fn probe_program_runtime(program: &Path, found: bool) -> (bool, Option<String>) {
+    let probe = run_version_probe(program, &["--version"]);
+    let available = found || probe.is_some();
+    let version = probe
+        .as_ref()
+        .and_then(|probe| first_version_line(&probe.stdout, &probe.stderr));
+    (available, version)
+}
+
+fn build_opencode_runtime_status(
+    npm_available: bool,
+    opencode_available: bool,
+    ocm_available: bool,
+    opencode_version: Option<String>,
+    ocm_version: Option<String>,
+) -> OpenCodeRuntimeStatus {
+    let missing = match (opencode_available, ocm_available) {
+        (true, true) => None,
+        (false, false) => Some("OpenCode e OCM não encontrados — clique em Instalar."),
+        (false, true) => Some("OpenCode não encontrado — clique em Instalar."),
+        (true, false) => Some("OCM não encontrado — clique em Instalar."),
+    };
+    let detail = match (missing, npm_available) {
+        (Some(detail), true) => detail.to_string(),
+        (Some(detail), false) => format!("{detail} npm não encontrado no PATH."),
+        (None, true) => "OpenCode e OCM prontos.".to_string(),
+        (None, false) => "npm não encontrado no PATH.".to_string(),
+    };
+    OpenCodeRuntimeStatus {
+        npm_available,
+        opencode_available,
+        ocm_available,
+        opencode_version,
+        ocm_version,
+        detail,
+    }
+}
+
+fn collect_opencode_runtime_status() -> OpenCodeRuntimeStatus {
+    let npm_resolution = resolve_npm_program_detailed();
+    let opencode_resolution = resolve_opencode_program_detailed();
+    let ocm_resolution = resolve_ocm_program_detailed();
+    let npm_probe = run_version_probe(&npm_resolution.program, &["--version"]);
+    let npm_available = npm_resolution.found || npm_probe.is_some();
+    let (opencode_available, opencode_version) =
+        probe_program_runtime(&opencode_resolution.program, opencode_resolution.found);
+    let (ocm_available, ocm_version) =
+        probe_program_runtime(&ocm_resolution.program, ocm_resolution.found);
+    build_opencode_runtime_status(
+        npm_available,
+        opencode_available,
+        ocm_available,
+        opencode_version,
+        ocm_version,
+    )
+}
+
+#[tauri::command]
+async fn get_opencode_runtime_status(
+    webview: tauri::Webview,
+) -> Result<OpenCodeRuntimeStatus, String> {
+    ensure_main_webview(&webview)?;
+    tauri::async_runtime::spawn_blocking(collect_opencode_runtime_status)
+        .await
+        .map_err(|err| format!("Falha ao verificar o runtime OpenCode/OCM: {err}"))
+}
+
+const OPENCODE_INSTALL_APPROVAL_TTL_MS: u64 = 10_000;
+const OPENCODE_INSTALL_TIMEOUT_MS: u64 = 300_000;
+const OPENCODE_INSTALL_POLL_MS: u64 = 100;
+const OPENCODE_INSTALL_MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const OPENCODE_INSTALL_MAX_OUTPUT_CHARS: usize = 12_000;
+const OPENCODE_CLI_VERSION: &str = "2.5.1";
+const OPENCODE_MASTER_VERSION: &str = "0.12.0";
+const OPENCODE_CLI_SPEC: &str = "@opencode/cli@2.5.1";
+const OPENCODE_MASTER_SPEC: &str = "opencode-master@0.12.0";
+const OPENCODE_INSTALL_ARGS: &[&str] = &["install", "-g", OPENCODE_CLI_SPEC, OPENCODE_MASTER_SPEC];
+
+fn remaining_install_approval_ms(issued_at_ms: u64, now_ms: u64) -> u64 {
+    issued_at_ms
+        .saturating_add(OPENCODE_INSTALL_APPROVAL_TTL_MS)
+        .saturating_sub(now_ms)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeInstallOutcome {
+    /// "approval_required" | "executed" | "failed" | "cancelled" | "timed_out"
+    status: String,
+    message: String,
+    approval_token: Option<String>,
+    expires_in_ms: Option<u64>,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    duration_ms: u64,
+    runtime: OpenCodeRuntimeStatus,
+}
+
+impl std::fmt::Debug for OpenCodeInstallOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let approval_token = self.approval_token.as_ref().map(|_| "<redacted>");
+        f.debug_struct("OpenCodeInstallOutcome")
+            .field("status", &self.status)
+            .field("message", &self.message)
+            .field("approval_token", &approval_token)
+            .field("expires_in_ms", &self.expires_in_ms)
+            .field("exit_code", &self.exit_code)
+            .field("stdout", &self.stdout)
+            .field("stderr", &self.stderr)
+            .field("duration_ms", &self.duration_ms)
+            .field("runtime", &self.runtime)
+            .finish()
+    }
+}
+
+enum InstallApprovalDecision {
+    ApprovalRequired { nonce: String, expires_in_ms: u64 },
+    Approved,
+}
+
+impl std::fmt::Debug for InstallApprovalDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ApprovalRequired { expires_in_ms, .. } => f
+                .debug_struct("ApprovalRequired")
+                .field("nonce", &"<redacted>")
+                .field("expires_in_ms", expires_in_ms)
+                .finish(),
+            Self::Approved => f.write_str("Approved"),
+        }
+    }
+}
+
+fn evaluate_install_approval(
+    ocm: &OcmState,
+    approval_token: Option<&str>,
+    now: u64,
+) -> Result<InstallApprovalDecision, String> {
+    let provided = approval_token
+        .map(str::trim)
+        .filter(|token| !token.is_empty());
+    if let Some(token) = provided {
+        let valid = {
+            let mut pending = ocm
+                .pending_install
+                .lock()
+                .map_err(|_| "Estado de confirmação de instalação indisponível.".to_string())?;
+            match pending.take() {
+                Some(entry) => {
+                    !entry.nonce.is_empty() && entry.nonce == token && now <= entry.expires_at_ms
+                }
+                None => false,
+            }
+        };
+        if !valid {
+            return Err(
+                "Confirmação de instalação inválida ou expirada. Clique em Instalar novamente para gerar uma nova confirmação."
+                    .to_string(),
+            );
+        }
+        return Ok(InstallApprovalDecision::Approved);
+    }
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|err| format!("Falha ao gerar confirmação de instalação: {err}"))?;
+    let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    {
+        let mut pending = ocm
+            .pending_install
+            .lock()
+            .map_err(|_| "Estado de confirmação de instalação indisponível.".to_string())?;
+        *pending = Some(PendingOcmInstall {
+            nonce: nonce.clone(),
+            expires_at_ms: now.saturating_add(OPENCODE_INSTALL_APPROVAL_TTL_MS),
+        });
+    }
+    Ok(InstallApprovalDecision::ApprovalRequired {
+        nonce,
+        expires_in_ms: OPENCODE_INSTALL_APPROVAL_TTL_MS,
+    })
+}
+
+struct OpenCodeInstallRegistration {
+    ocm: Arc<OcmState>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl OpenCodeInstallRegistration {
+    fn begin(ocm: Arc<OcmState>) -> Result<Self, String> {
+        let cancel = {
+            let mut active = ocm
+                .install_active
+                .lock()
+                .map_err(|_| "Estado de instalação indisponível.".to_string())?;
+            if active.is_some() {
+                return Err("Já existe uma instalação em andamento.".to_string());
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            *active = Some(cancel.clone());
+            cancel
+        };
+        Ok(Self { ocm, cancel })
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for OpenCodeInstallRegistration {
+    fn drop(&mut self) {
+        let mut active = self
+            .ocm
+            .install_active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+        {
+            *active = None;
+        }
+    }
+}
+
+fn cancel_opencode_install(state: &AppState) {
+    if let Ok(active) = state.ocm.install_active.lock() {
+        if let Some(cancel) = active.as_ref() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct InstallProcessResult {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    cancelled: bool,
+    timed_out: bool,
+}
+
+fn run_npm_install(
+    program: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<InstallProcessResult, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(InstallProcessResult {
             exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            cancelled: true,
+            timed_out: false,
+        });
+    }
+    let mut child = Command::new(program)
+        .args(OPENCODE_INSTALL_ARGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            format!(
+                "Falha ao iniciar o npm: {}",
+                truncate_safe_text(&err.to_string(), 300)
+            )
+        })?;
+    let tree = ProcessTreeGuard::attach(&child);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| drain_bounded_channel(pipe, OPENCODE_INSTALL_MAX_CAPTURE_BYTES));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| drain_bounded_channel(pipe, OPENCODE_INSTALL_MAX_CAPTURE_BYTES));
+    let started = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let exit_status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            tree.terminate();
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        if started.elapsed() >= Duration::from_millis(OPENCODE_INSTALL_TIMEOUT_MS) {
+            timed_out = true;
+            tree.terminate();
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(OPENCODE_INSTALL_POLL_MS)),
+            Err(_) => {
+                tree.terminate();
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    let stdout_bytes = collect_bounded_channel(stdout_rx);
+    let stderr_bytes = collect_bounded_channel(stderr_rx);
+    drop(tree);
+    Ok(InstallProcessResult {
+        exit_code: exit_status.and_then(|status| status.code()),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        cancelled,
+        timed_out,
+    })
+}
+
+fn install_status(cancelled: bool, timed_out: bool, exit_code: Option<i32>) -> &'static str {
+    if cancelled {
+        "cancelled"
+    } else if timed_out {
+        "timed_out"
+    } else if exit_code == Some(0) {
+        "executed"
+    } else {
+        "failed"
+    }
+}
+
+fn install_status_message(status: &str, exit_code: Option<i32>) -> String {
+    match status {
+        "executed" => format!(
+            "OpenCode {OPENCODE_CLI_VERSION} e OCM {OPENCODE_MASTER_VERSION} instalados globalmente via npm. Reabra janelas do OpenCode já abertas, se houver."
+        ),
+        "cancelled" => "Instalação cancelada.".to_string(),
+        "timed_out" => format!(
+            "Instalação excedeu o tempo limite ({} s) e foi encerrada.",
+            OPENCODE_INSTALL_TIMEOUT_MS / 1000
+        ),
+        _ => match exit_code {
+            Some(code) => format!("Instalação falhou (npm retornou código {code})."),
+            None => "Instalação falhou (npm encerrado sem código de saída).".to_string(),
         },
     }
+}
+
+fn build_opencode_install_outcome(
+    result: InstallProcessResult,
+    duration_ms: u64,
+    runtime: OpenCodeRuntimeStatus,
+) -> OpenCodeInstallOutcome {
+    let status = install_status(result.cancelled, result.timed_out, result.exit_code);
+    OpenCodeInstallOutcome {
+        status: status.to_string(),
+        message: install_status_message(status, result.exit_code),
+        approval_token: None,
+        expires_in_ms: None,
+        exit_code: result.exit_code,
+        stdout: truncate_safe_text(&result.stdout, OPENCODE_INSTALL_MAX_OUTPUT_CHARS),
+        stderr: truncate_safe_text(&result.stderr, OPENCODE_INSTALL_MAX_OUTPUT_CHARS),
+        duration_ms,
+        runtime,
+    }
+}
+
+#[tauri::command]
+async fn install_opencode_runtime(
+    approval_token: Option<String>,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+) -> Result<OpenCodeInstallOutcome, String> {
+    ensure_main_webview(&webview)?;
+    if is_private_mode(&state) {
+        return Err(PRIVATE_INSTALL_ERROR.to_string());
+    }
+    let ocm = state.ocm.clone();
+    let privacy = state.privacy.clone();
+    let registration = OpenCodeInstallRegistration::begin(ocm.clone())?;
+    let cancel = registration.cancel_flag();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _registration = registration;
+        if privacy_private_mode(&privacy) {
+            return Err(PRIVATE_INSTALL_ERROR.to_string());
+        }
+        let started = Instant::now();
+        let npm_resolution = resolve_npm_program_detailed();
+        let npm_probe = run_version_probe(&npm_resolution.program, &["--version"]);
+        let npm_available = npm_resolution.found || npm_probe.is_some();
+        if !npm_available {
+            return Err("npm não encontrado. Instale o Node.js/npm e tente novamente.".to_string());
+        }
+        let approval_issued_at = monotonic_ms();
+        let decision =
+            evaluate_install_approval(&ocm, approval_token.as_deref(), approval_issued_at)?;
+        match decision {
+            InstallApprovalDecision::ApprovalRequired { nonce, .. } => {
+                let runtime = collect_opencode_runtime_status();
+                let expires_in_ms = remaining_install_approval_ms(approval_issued_at, monotonic_ms());
+                Ok(OpenCodeInstallOutcome {
+                    status: "approval_required".to_string(),
+                    message: format!(
+                        "Confirme para instalar OpenCode {OPENCODE_CLI_VERSION} e OCM {OPENCODE_MASTER_VERSION} globalmente via npm."
+                    ),
+                    approval_token: Some(nonce),
+                    expires_in_ms: Some(expires_in_ms),
+                    exit_code: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    runtime,
+                })
+            }
+            InstallApprovalDecision::Approved => {
+                let result = run_npm_install(&npm_resolution.program, &cancel)?;
+                invalidate_npm_prefix_cache();
+                let runtime = collect_opencode_runtime_status();
+                let duration_ms = started.elapsed().as_millis() as u64;
+                Ok(build_opencode_install_outcome(result, duration_ms, runtime))
+            }
+        }
+    })
+    .await
+    .map_err(|err| format!("Tarefa de instalação falhou: {err}"))?
 }
 
 const OCM_MAX_ARGS: usize = 16;
@@ -2899,11 +4087,26 @@ async fn capture_screen_preview(
     if foreground_excluded(&state) {
         return Err(EXCLUDED_PREVIEW_ERROR.to_string());
     }
-    capture_screen_preview_impl(Some(state.privacy.clone()), monitor_id, max_edge, quality).await
+    let permissions = current_agent_permissions(&state);
+    let target = resolve_capture_permission_target(&state);
+    capture_target_gate(&permissions, target.as_ref())?;
+    let monitor_id = apply_allowed_monitor(
+        monitor_id.as_deref(),
+        permissions.allowed_monitor.as_deref(),
+    )?;
+    capture_screen_preview_impl(
+        Some(state.privacy.clone()),
+        target,
+        monitor_id,
+        max_edge,
+        quality,
+    )
+    .await
 }
 
 async fn capture_screen_preview_impl(
     privacy: Option<Arc<PrivacyState>>,
+    fallback_target: Option<ExternalTarget>,
     monitor_id: Option<String>,
     max_edge: Option<u32>,
     quality: Option<u8>,
@@ -2912,10 +4115,13 @@ async fn capture_screen_preview_impl(
     let quality = quality.unwrap_or(78).clamp(40, 90);
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(privacy) = privacy.as_deref() {
-            // Re-check private mode and excluded foreground right before the
-            // capture to narrow the TOCTOU window.
+            // Re-check private mode, exclusions and agent permissions right
+            // before the capture to narrow the TOCTOU window.
             let raw_target = external_foreground_target();
             capture_privacy_gate(privacy, raw_target.as_ref()).map_err(str::to_string)?;
+            let permissions_now = permissions_snapshot(privacy);
+            let effective_target = raw_target.as_ref().or(fallback_target.as_ref());
+            capture_target_gate(&permissions_now, effective_target)?;
         }
         let mut capture = WindowsCapture::new();
         let config = CaptureConfig {
@@ -2978,7 +4184,12 @@ fn start_perception(
     let jpeg_quality = cfg.jpeg_quality.unwrap_or(78).clamp(30, 95);
     let change_threshold = cfg.change_threshold.unwrap_or(4).max(1);
     let heartbeat_ms = cfg.heartbeat_ms.unwrap_or(2000).clamp(200, 10_000);
-    let monitor_id = cfg.monitor_id.filter(|id| !id.trim().is_empty());
+    let permissions = current_agent_permissions(&state);
+    capture_target_gate_for_state(&state, &permissions)?;
+    let monitor_id = apply_allowed_monitor(
+        cfg.monitor_id.as_deref(),
+        permissions.allowed_monitor.as_deref(),
+    )?;
 
     stop_capture_thread(&state)?;
 
@@ -3016,6 +4227,7 @@ fn start_perception(
     let stop_cb = stop.clone();
     let shared_thread = shared.clone();
     let privacy_thread = state.privacy.clone();
+    let execution_thread = state.execution.clone();
     let app_worker = app.clone();
     let options = StreamOptions {
         monitor_id,
@@ -3032,6 +4244,7 @@ fn start_perception(
         .spawn(move || {
             let shared_cb = shared_thread.clone();
             let privacy_cb = privacy_thread.clone();
+            let execution_cb = execution_thread.clone();
             let app_cb = app_worker.clone();
             let outcome = run_capture_stream(options, move |update| {
                 if stop_cb.load(Ordering::Relaxed) {
@@ -3055,6 +4268,26 @@ fn start_perception(
                     }),
                 ) {
                     return StreamControl::Continue;
+                }
+                // Re-check current agent permissions on every emitted frame
+                // (captured monitor + permitted target) and stop perception if
+                // they no longer allow this frame.
+                let permissions_now = permissions_snapshot(&privacy_cb);
+                let cached_target = execution_cb
+                    .last_target
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone())
+                    .filter(|target| target.handle_is_valid());
+                let permission_target = raw_target.as_ref().or(cached_target.as_ref());
+                if perception_frame_permitted(
+                    &permissions_now,
+                    &update.monitor_id,
+                    permission_target,
+                )
+                .is_err()
+                {
+                    return StreamControl::Stop;
                 }
                 let backend = backend_label(update.backend);
                 let reason = emit_reason_label(update.reason);
@@ -3849,6 +5082,8 @@ async fn run_dry_run_plan_inner(
                     if target_is_excluded(&target, &excluded_snapshot()) {
                         return Err(EXCLUDED_CAPTURE_ERROR.to_string());
                     }
+                    let permissions_now = permissions_snapshot(&privacy_capture);
+                    ensure_target_permitted_with(&permissions_now, &target)?;
                     if let Ok(mut slot) = execution_capture.last_target.lock() {
                         *slot = Some(target.clone());
                     }
@@ -3867,8 +5102,25 @@ async fn run_dry_run_plan_inner(
         let monitor_target = observed_target.clone().or(fallback_target);
         let target_bounds = monitor_target.as_ref().map(|target| target.bounds());
         let monitors = WindowsCapture::new().list_monitors().unwrap_or_default();
-        let plan_monitor =
-            select_monitor_for_target(&monitors, target_bounds).map(PlanMonitor::from_info);
+        let permissions_now = permissions_snapshot(&privacy_capture);
+        // Fail closed before any screenshot/upload: when agent permissions
+        // restrict `allowed_targets`, a missing target is rejected here even
+        // though the target-specific block below is skipped for `None`.
+        capture_target_gate(&permissions_now, monitor_target.as_ref())?;
+        if let Some(target) = monitor_target.as_ref() {
+            permissions_allow_monitor(&permissions_now, Some(target.bounds()), &monitors)?;
+            permissions_allow_target(
+                target.process_name().unwrap_or(""),
+                target.title(),
+                &permissions_now,
+            )?;
+        }
+        let plan_monitor = enforce_allowed_plan_monitor(
+            select_monitor_for_target(&monitors, target_bounds).map(PlanMonitor::from_info),
+            &monitors,
+            monitor_target.is_some(),
+            &permissions_now,
+        )?;
         if cancel_capture.load(Ordering::Relaxed) || is_private() {
             return Ok((None, None, None));
         }
@@ -3911,6 +5163,13 @@ async fn run_dry_run_plan_inner(
     let plan_target = observed_target
         .or(target_at_plan_start)
         .filter(|target| !target_is_excluded(target, &excluded_now));
+    if let Some(target) = plan_target.as_ref() {
+        let permissions_now = permissions_snapshot(&state.privacy);
+        if let Err(err) = ensure_target_permitted_with(&permissions_now, target) {
+            emit_hud_error(app, state, &err, Some(goal.clone()));
+            return Err(err);
+        }
+    }
 
     if cancel.load(Ordering::Relaxed) {
         drop(registration);
@@ -4134,6 +5393,14 @@ async fn get_uia_snapshot(
         .lock()
         .ok()
         .and_then(|guard| guard.clone());
+    if let Some(target) = current_target.as_ref() {
+        if let Err(err) = ensure_target_permitted(&state, target) {
+            if let Ok(mut cache) = execution.last_uia_snapshot.lock() {
+                *cache = None;
+            }
+            return Err(err);
+        }
+    }
     if !refresh.unwrap_or(false) {
         if let Some(current) = &current_target {
             if current.handle_is_valid() {
@@ -4295,6 +5562,7 @@ fn show_step_overlay(
             "A janela alvo mudou desde o plano aprovado. Gere um novo plano com a janela correta em foco."
                 .to_string()
         })?;
+    ensure_target_permitted(state, &target)?;
     let target_bounds = Some(target.bounds());
     let target_title = Some(target.title().to_string());
     let monitors = WindowsCapture::new()
@@ -4550,6 +5818,7 @@ async fn execute_plan_step_inner(
                 .to_string(),
         );
     }
+    ensure_target_permitted(state, &target)?;
     let target_title = Some(target.title().to_string());
 
     let action = match decision {
@@ -4882,76 +6151,107 @@ impl TauriMcpBackend {
             .execution_mode
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fresh_target = external_foreground_target();
+        let excluded_foreground = {
+            let excluded = state
+                .privacy
+                .excluded_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            fresh_target
+                .as_ref()
+                .is_some_and(|target| target_is_excluded(target, &excluded))
+        };
         // Private mode must never expose stale cached target, plan or
         // perception state, even if a race could leave values in memory.
-        let excluded_foreground = foreground_excluded(&state);
-        // Private mode or an excluded foreground app must never expose stale
-        // cached target, plan or perception state.
-        let (perception, target, plan) =
-            if observation_should_redact(private_mode, excluded_foreground) {
-                (
-                    json!({
-                        "running": false,
-                        "monitorId": null,
-                        "lastSeq": null,
-                    }),
-                    Value::Null,
-                    Value::Null,
-                )
-            } else {
-                let perception = {
-                    let status = state
-                        .perception
-                        .status
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    json!({
-                        "running": status.running,
-                        "monitorId": status.monitor_id.clone(),
-                        "lastSeq": status.last_seq,
-                    })
-                };
-                let target = state
-                    .execution
-                    .last_target
+        let cached_target = state
+            .execution
+            .last_target
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|target| target.handle_is_valid());
+        let cached_plan = state
+            .execution
+            .last_plan
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let base_redact = observation_should_redact(private_mode, excluded_foreground);
+        // Agent permissions: when targets or monitors are restricted, redact
+        // target and plan unless every displayed target is verifiably permitted
+        // (fail closed when unsure).
+        let permissions_block = if base_redact {
+            false
+        } else {
+            let permissions = current_agent_permissions(&state);
+            let mut cached_targets: Vec<&ExternalTarget> = Vec::new();
+            if let Some(target) = cached_target.as_ref() {
+                cached_targets.push(target);
+            }
+            if let Some(target) = cached_plan.as_ref().and_then(|plan| plan.target.as_ref()) {
+                cached_targets.push(target);
+            }
+            let fresh = fresh_target.as_ref();
+            observation_blocked_by_permissions(
+                &permissions,
+                fresh,
+                &cached_targets,
+                |permissions, target| ensure_target_permitted_with(permissions, target).is_ok(),
+            )
+        };
+        let (perception, target, plan) = if base_redact || permissions_block {
+            (
+                json!({
+                    "running": false,
+                    "monitorId": null,
+                    "lastSeq": null,
+                }),
+                Value::Null,
+                Value::Null,
+            )
+        } else {
+            let perception = {
+                let status = state
+                    .perception
+                    .status
                     .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone())
-                    .filter(|target| target.handle_is_valid())
-                    .map(|target| {
-                        json!({
-                            "title": target.title(),
-                            "processName": target.process_name(),
-                        })
-                    });
-                let plan = state
-                    .execution
-                    .last_plan
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.clone())
-                    .map(|plan| {
-                        let steps: Vec<Value> = plan
-                            .steps
-                            .iter()
-                            .take(48)
-                            .map(|step| {
-                                json!({
-                                    "sequence": step.sequence,
-                                    "kind": step.action.kind.as_str(),
-                                    "risk": risk_label(step.risk),
-                                    "executed": step.executed,
-                                })
-                            })
-                            .collect();
-                        json!({
-                            "planId": plan.plan_id,
-                            "goal": truncate_chars(&plan.goal, 200),
-                            "steps": steps,
-                        })
-                    });
-                (perception, json!(target), json!(plan))
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                json!({
+                    "running": status.running,
+                    "monitorId": status.monitor_id.clone(),
+                    "lastSeq": status.last_seq,
+                })
             };
+            let target = cached_target.as_ref().map(|target| {
+                json!({
+                    "title": target.title(),
+                    "processName": target.process_name(),
+                })
+            });
+            let plan = cached_plan.as_ref().map(|plan| {
+                let steps: Vec<Value> = plan
+                    .steps
+                    .iter()
+                    .take(48)
+                    .map(|step| {
+                        json!({
+                            "sequence": step.sequence,
+                            "kind": step.action.kind.as_str(),
+                            "risk": risk_label(step.risk),
+                            "executed": step.executed,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "planId": plan.plan_id,
+                    "goal": truncate_chars(&plan.goal, 200),
+                    "steps": steps,
+                })
+            });
+            (perception, json!(target), json!(plan))
+        };
         Ok(json!({
             "privateMode": private_mode,
             "executionMode": execution_mode.as_str(),
@@ -4966,15 +6266,26 @@ impl TauriMcpBackend {
         let state = self.app.state::<AppState>();
         mcp_screenshot_gate(is_private_mode(&state), foreground_excluded(&state))
             .map_err(|err| err.to_string())?;
-        let monitor_id = request.monitor_id;
+        let permissions = current_agent_permissions(&state);
+        capture_target_gate_for_state(&state, &permissions)?;
+        let _ = apply_allowed_monitor(
+            request.monitor_id.as_deref(),
+            permissions.allowed_monitor.as_deref(),
+        )?;
         let mut capture = WindowsCapture::new();
+        // Narrow the TOCTOU window right before the actual capture.
+        mcp_screenshot_gate(is_private_mode(&state), foreground_excluded(&state))
+            .map_err(|err| err.to_string())?;
+        let permissions_now = current_agent_permissions(&state);
+        capture_target_gate_for_state(&state, &permissions_now)?;
+        let monitor_id = apply_allowed_monitor(
+            request.monitor_id.as_deref(),
+            permissions_now.allowed_monitor.as_deref(),
+        )?;
         let config = CaptureConfig {
             monitor_id: monitor_id.clone(),
             ..CaptureConfig::default()
         };
-        // Narrow the TOCTOU window right before the actual capture.
-        mcp_screenshot_gate(is_private_mode(&state), foreground_excluded(&state))
-            .map_err(|err| err.to_string())?;
         let frame = capture
             .capture_encoded(monitor_id.as_deref(), &config)
             .map_err(|err| format!("Falha ao capturar a tela: {err}"))?;
@@ -5098,21 +6409,23 @@ impl mda_mcp::AgentBackend for TauriMcpBackend {
     }
 }
 
-#[tauri::command]
-fn start_mcp_server(
-    webview: tauri::Webview,
-    app: AppHandle,
-    state: State<AppState>,
-) -> Result<McpServerStatus, String> {
-    ensure_main_webview(&webview)?;
+/// Ensure the loopback MCP server is running and return `(url, token, started)`
+/// where `started` is `true` only when this call auto-started the server.
+/// Reuses an existing server when already started; otherwise starts one on an
+/// ephemeral loopback port with a fresh 32-byte token. The token is never
+/// logged. Shared by the `start_mcp_server` command and the native OpenCode
+/// runner (MCP auto-wiring).
+fn ensure_mcp_server_running(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<(String, String, bool), String> {
     let mut running = state
         .mcp
         .running
         .lock()
         .map_err(|_| "Estado do servidor MCP indisponível.".to_string())?;
-    if running.is_some() {
-        drop(running);
-        return Ok(mcp_status_of(&state));
+    if let Some(server) = running.as_ref() {
+        return Ok((server.url.clone(), server.token.clone(), false));
     }
     let mut random = [0u8; 32];
     getrandom::fill(&mut random)
@@ -5127,11 +6440,59 @@ fn start_mcp_server(
     let url = server.url();
     *running = Some(RunningMcpServer {
         _server: server,
-        token,
+        token: token.clone(),
         port,
-        url,
+        url: url.clone(),
     });
-    drop(running);
+    Ok((url, token, true))
+}
+
+/// Removes an MCP server that was auto-started for a single native OpenCode
+/// run, leaving pre-existing servers untouched. Only removes the server if the
+/// currently running server matches the URL that this run started.
+struct AutoStartedMcpGuard {
+    mcp: Option<Arc<McpState>>,
+    expected_url: String,
+}
+
+impl AutoStartedMcpGuard {
+    fn new(mcp: Arc<McpState>, auto_started: bool, url: Option<&str>) -> Self {
+        Self {
+            mcp: (auto_started && url.is_some()).then_some(mcp),
+            expected_url: url.unwrap_or_default().to_string(),
+        }
+    }
+}
+
+impl Drop for AutoStartedMcpGuard {
+    fn drop(&mut self) {
+        let Some(mcp) = self.mcp.take() else {
+            return;
+        };
+        let taken = mcp.running.lock().ok().and_then(|mut running| {
+            let matches = running
+                .as_ref()
+                .is_some_and(|server| server.url == self.expected_url);
+            if matches {
+                running.take()
+            } else {
+                None
+            }
+        });
+        if let Some(server) = taken {
+            drop(server);
+        }
+    }
+}
+
+#[tauri::command]
+fn start_mcp_server(
+    webview: tauri::Webview,
+    app: AppHandle,
+    state: State<AppState>,
+) -> Result<McpServerStatus, String> {
+    ensure_main_webview(&webview)?;
+    let _ = ensure_mcp_server_running(&app, &state)?;
     Ok(mcp_status_of(&state))
 }
 
@@ -5468,6 +6829,7 @@ async fn run_ocm_window_profile(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     ensure_ocm_target_not_excluded(&target, &excluded_now)?;
+    ensure_target_permitted(&state, &target)?;
     let decision = evaluate_profile_confirmation(
         &state.ocm,
         &actions,
@@ -5512,6 +6874,7 @@ async fn run_ocm_window_profile(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
     ensure_ocm_target_not_excluded(&target, &excluded_now)?;
+    ensure_target_permitted(&state, &target)?;
     let monitors = WindowsCapture::new()
         .list_monitors()
         .map_err(|err| format!("Falha ao listar monitores: {err}"))?;
@@ -5604,12 +6967,7 @@ fn launch_ocm_project(
     }
     let dir = resolve_project_dir(&project_dir)
         .map_err(|err| format!("Diretório de projeto inválido: {err}"))?;
-    let program = std::env::var("MDA_OPENCODE_BIN")
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("opencode"));
+    let program = resolve_opencode_program();
     launch_ocm_project_with(&dir, &program, |program, dir| {
         std::process::Command::new(program)
             .current_dir(dir)
@@ -5619,6 +6977,742 @@ fn launch_ocm_project(
                 format!("{err}. Instale o CLI `opencode` no PATH ou defina MDA_OPENCODE_BIN.")
             })
     })
+}
+
+const OPENCODE_NATIVE_TIMEOUT_MS: u64 = 120_000;
+const OPENCODE_NATIVE_POLL_MS: u64 = 100;
+const OPENCODE_NATIVE_MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const OPENCODE_NATIVE_MAX_OUTPUT_CHARS: usize = 12_000;
+const OPENCODE_NATIVE_CONTEXT_MAX_CHARS: usize = 1_200;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeNativeOutcome {
+    status: String,
+    command_preview: String,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    duration_ms: u64,
+    cancelled: bool,
+    timed_out: bool,
+    screen_context_included: bool,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct OpenCodeNativeProcessResult {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    cancelled: bool,
+    timed_out: bool,
+}
+
+/// Single-flight slot for native non-interactive `opencode run` executions.
+#[derive(Default)]
+struct OpenCodeNativeState {
+    active: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+struct OpenCodeNativeRegistration {
+    shared: Arc<OpenCodeNativeState>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl OpenCodeNativeRegistration {
+    fn begin(shared: Arc<OpenCodeNativeState>) -> Result<Self, String> {
+        let cancel = {
+            let mut active = shared
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.is_some() {
+                return Err(
+                    "Já existe uma tarefa do OpenCode em execução. Aguarde ou use a parada global."
+                        .to_string(),
+                );
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            *active = Some(cancel.clone());
+            cancel
+        };
+        Ok(Self { shared, cancel })
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for OpenCodeNativeRegistration {
+    fn drop(&mut self) {
+        let mut active = self
+            .shared
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+        {
+            *active = None;
+        }
+    }
+}
+
+fn cancel_opencode_native(state: &AppState) {
+    let active = state
+        .opencode_native
+        .active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cancel) = active.as_ref() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+fn opencode_program_display_name(program: &Path) -> String {
+    program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("opencode")
+        .to_string()
+}
+
+fn truncate_text_chars(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if input.chars().count() <= max_chars {
+        return input.to_string();
+    }
+    let mut out: String = input.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_safe_text(input: &str, max_chars: usize) -> String {
+    let redacted = redact_sensitive(input);
+    truncate_text_chars(&redacted, max_chars)
+}
+
+fn opencode_native_command_preview(
+    program: &Path,
+    command_text: &str,
+    has_context: bool,
+) -> String {
+    let program_name = opencode_program_display_name(program);
+    let first_line = command_text.lines().next().unwrap_or(command_text);
+    let raw = if has_context {
+        format!("{program_name} run {first_line} …")
+    } else {
+        format!("{program_name} run {first_line}")
+    };
+    truncate_safe_text(&raw, 160)
+}
+
+fn build_opencode_native_prompt(command_text: &str, context: Option<&str>) -> String {
+    match context.map(str::trim).filter(|ctx| !ctx.is_empty()) {
+        Some(context) => {
+            format!("{command_text}\n\nContexto atual da tela (MultiDive):\n{context}")
+        }
+        None => command_text.to_string(),
+    }
+}
+
+/// Build the native prompt with an optional screen context and a separate MCP
+/// note. The MCP note is appended as its own line only when no screen context
+/// is included so it is never mislabeled as captured screen context.
+fn build_opencode_native_prompt_with_mcp(
+    command_text: &str,
+    screen_context: Option<&str>,
+    mcp_note: Option<&str>,
+) -> String {
+    let mut prompt = build_opencode_native_prompt(command_text, screen_context);
+    if screen_context
+        .map(str::trim)
+        .filter(|context| !context.is_empty())
+        .is_none()
+    {
+        if let Some(note) = mcp_note.map(str::trim).filter(|note| !note.is_empty()) {
+            if !prompt.is_empty() {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(note);
+        }
+    }
+    prompt
+}
+
+/// Merge the MultiDive MCP preset into an existing `OPENCODE_CONFIG_CONTENT`
+/// JSON string (preserving existing keys and other MCP servers), or return the
+/// preset when no existing content is set. Rejects invalid/existing non-object
+/// JSON so the caller can fail-open without passing a corrupted config.
+fn merge_mcp_config_content(existing: Option<&str>, preset_json: &str) -> Result<String, String> {
+    let preset: Value =
+        serde_json::from_str(preset_json).map_err(|err| format!("preset MCP inválido: {err}"))?;
+    let preset_multidive = preset
+        .get("mcp")
+        .and_then(Value::as_object)
+        .and_then(|mcp| mcp.get("multidive"))
+        .cloned()
+        .ok_or_else(|| "preset MCP sem `mcp.multidive`".to_string())?;
+    let Some(existing_text) = existing.map(str::trim).filter(|text| !text.is_empty()) else {
+        return serde_json::to_string(&preset)
+            .map_err(|err| format!("Falha ao serializar config MCP: {err}"));
+    };
+    let mut existing_value: Value = serde_json::from_str(existing_text)
+        .map_err(|err| format!("OPENCODE_CONFIG_CONTENT existente não é JSON válido: {err}"))?;
+    let root = existing_value
+        .as_object_mut()
+        .ok_or_else(|| "OPENCODE_CONFIG_CONTENT existente deve ser um objeto JSON".to_string())?;
+    let mcp_entry = root
+        .entry("mcp".to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let mcp_object = mcp_entry.as_object_mut().ok_or_else(|| {
+        "`mcp` existente em OPENCODE_CONFIG_CONTENT deve ser um objeto".to_string()
+    })?;
+    mcp_object.insert("multidive".to_string(), preset_multidive);
+    serde_json::to_string(&existing_value)
+        .map_err(|err| format!("Falha ao serializar config MCP: {err}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScreenContextPlan {
+    plan_id: u64,
+    goal: String,
+    total_steps: usize,
+    executed_steps: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScreenContextInput {
+    private_mode: bool,
+    excluded_foreground: bool,
+    mode: String,
+    foreground_title: Option<String>,
+    foreground_process: Option<String>,
+    plan: Option<ScreenContextPlan>,
+    perception_running: bool,
+    perception_monitor_id: Option<String>,
+    mcp_url: Option<String>,
+    mcp_available: Option<bool>,
+}
+
+/// Pure target filter for `run_opencode_native` screen context. When agent
+/// permissions restrict targets or monitors, a target must be verified by
+/// `permitted`; if no candidate reconciles with the restrictions, the caller
+/// omits all target/plan/perception screen context (fail closed).
+fn select_screen_context_target<F>(
+    permissions: &AgentPermissions,
+    live_target: Option<ExternalTarget>,
+    cached_target: Option<ExternalTarget>,
+    mut permitted: F,
+) -> (Option<ExternalTarget>, bool)
+where
+    F: FnMut(&AgentPermissions, &ExternalTarget) -> bool,
+{
+    let restricted = permissions_restrict_observation(permissions);
+    let mut filter = |candidate: Option<ExternalTarget>| -> Option<ExternalTarget> {
+        let target = candidate?;
+        if restricted && !permitted(permissions, &target) {
+            return None;
+        }
+        Some(target)
+    };
+    let live = filter(live_target);
+    let target = live.or_else(|| filter(cached_target));
+    let omitted = restricted && target.is_none();
+    (target, omitted)
+}
+
+fn build_screen_context(input: &ScreenContextInput) -> Option<String> {
+    if input.private_mode || input.excluded_foreground {
+        return None;
+    }
+    let mut lines = Vec::new();
+    let mode = input.mode.trim();
+    let mode = if mode.is_empty() { "preview" } else { mode };
+    lines.push(format!("Modo de execução: {mode}."));
+    let title = input
+        .foreground_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let Some(title) = title {
+        let safe_title = truncate_safe_text(title, 120);
+        let process = input
+            .foreground_process
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match process {
+            Some(process) => lines.push(format!(
+                "Janela em foco: \"{safe_title}\" ({}).",
+                truncate_safe_text(process, 60)
+            )),
+            None => lines.push(format!("Janela em foco: \"{safe_title}\".")),
+        }
+    }
+    if let Some(plan) = input.plan.as_ref() {
+        let goal = truncate_safe_text(plan.goal.trim(), 160);
+        lines.push(format!(
+            "Último plano: id {} — objetivo \"{}\" ({} passos, {} executados).",
+            plan.plan_id, goal, plan.total_steps, plan.executed_steps
+        ));
+    }
+    if input.perception_running {
+        let monitor = input
+            .perception_monitor_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        match monitor {
+            Some(monitor_id) => lines.push(format!(
+                "Percepção contínua ativa (monitor {}).",
+                truncate_safe_text(monitor_id, 60)
+            )),
+            None => lines.push("Percepção contínua ativa.".to_string()),
+        }
+    }
+    if let Some(url) = input
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(format!(
+            "Servidor MCP local: {}.",
+            truncate_safe_text(url, 100)
+        ));
+    }
+    match input.mcp_available {
+        Some(true) => lines.push(
+            "Ferramentas MCP locais do MultiDive disponíveis para observar/agir na tela."
+                .to_string(),
+        ),
+        Some(false) => lines.push("MCP indisponível nesta execução.".to_string()),
+        None => {}
+    }
+    lines.push(
+        "Para observar ou agir na tela, use as ferramentas MCP locais do MultiDive quando configuradas."
+            .to_string(),
+    );
+    // Each dynamic field above passed through `truncate_safe_text` (redaction
+    // before truncation); only the final length bound is applied here so the
+    // redacted values are not re-processed.
+    let joined = lines.join("\n");
+    let context = truncate_text_chars(&joined, OPENCODE_NATIVE_CONTEXT_MAX_CHARS);
+    if context.trim().is_empty() {
+        None
+    } else {
+        Some(context)
+    }
+}
+
+struct BoundedCapture {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedCapture {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(limit.min(8192)),
+            limit,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let remaining = self.limit.saturating_sub(self.bytes.len());
+        if remaining == 0 {
+            return;
+        }
+        let take = remaining.min(chunk.len());
+        self.bytes.extend_from_slice(&chunk[..take]);
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+fn drain_bounded_reader<R: std::io::Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut capture = BoundedCapture::new(limit);
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => capture.push(&buffer[..read]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    capture.into_bytes()
+}
+
+const BOUNDED_OUTPUT_JOIN_MS: u64 = 500;
+
+/// Drain a child pipe on a detached thread and send the bounded bytes back
+/// over a channel. Using a bounded receive after process exit prevents a
+/// killed `.cmd` shim whose grandchild still holds the pipe from blocking the
+/// command past its timeout/cancel bound.
+fn drain_bounded_channel<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let bytes = drain_bounded_reader(&mut reader, limit);
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+fn collect_bounded_channel(receiver: Option<mpsc::Receiver<Vec<u8>>>) -> Vec<u8> {
+    match receiver {
+        Some(receiver) => receiver
+            .recv_timeout(Duration::from_millis(BOUNDED_OUTPUT_JOIN_MS))
+            .unwrap_or_default(),
+        None => Vec::new(),
+    }
+}
+
+fn format_opencode_native_output(raw: &str) -> String {
+    truncate_safe_text(raw, OPENCODE_NATIVE_MAX_OUTPUT_CHARS)
+}
+
+fn opencode_native_status(
+    cancelled: bool,
+    timed_out: bool,
+    exit_code: Option<i32>,
+) -> &'static str {
+    if cancelled {
+        "cancelled"
+    } else if timed_out {
+        "timed_out"
+    } else if exit_code == Some(0) {
+        "executed"
+    } else {
+        "failed"
+    }
+}
+
+fn opencode_native_message(status: &str, exit_code: Option<i32>) -> String {
+    match status {
+        "executed" => "OpenCode concluiu a execução (código 0).".to_string(),
+        "timed_out" => format!(
+            "OpenCode excedeu o tempo limite ({} s) e foi encerrado.",
+            OPENCODE_NATIVE_TIMEOUT_MS / 1000
+        ),
+        "cancelled" => "Execução do OpenCode cancelada.".to_string(),
+        _ => match exit_code {
+            Some(code) => format!("OpenCode retornou código {code}."),
+            None => "OpenCode foi encerrado sem código de saída.".to_string(),
+        },
+    }
+}
+
+fn opencode_native_spawn_error(err: &str) -> String {
+    format!("Falha ao iniciar o OpenCode (instale o CLI ou defina MDA_OPENCODE_BIN): {err}")
+}
+
+fn build_opencode_native_outcome(
+    command_preview: &str,
+    duration_ms: u64,
+    screen_context_included: bool,
+    message_suffix: Option<&str>,
+    result: OpenCodeNativeProcessResult,
+) -> OpenCodeNativeOutcome {
+    let status = opencode_native_status(result.cancelled, result.timed_out, result.exit_code);
+    let base_message = opencode_native_message(status, result.exit_code);
+    let message = match message_suffix
+        .map(str::trim)
+        .filter(|suffix| !suffix.is_empty())
+    {
+        Some(suffix) => format!("{base_message} {suffix}"),
+        None => base_message,
+    };
+    OpenCodeNativeOutcome {
+        status: status.to_string(),
+        command_preview: truncate_safe_text(command_preview, 160),
+        exit_code: result.exit_code,
+        stdout: format_opencode_native_output(&result.stdout),
+        stderr: format_opencode_native_output(&result.stderr),
+        duration_ms,
+        cancelled: result.cancelled,
+        timed_out: result.timed_out,
+        screen_context_included,
+        message,
+    }
+}
+
+/// Build the shell-free `opencode run <prompt>` command. When `mcp_config` is
+/// provided it is passed via `OPENCODE_CONFIG_CONTENT` (never in argv/logs).
+fn build_opencode_native_command(
+    program: &Path,
+    dir: &Path,
+    prompt: &str,
+    mcp_config: Option<&str>,
+) -> Command {
+    let mut command = Command::new(program);
+    command
+        .arg("run")
+        .arg(prompt)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(config) = mcp_config {
+        command.env("OPENCODE_CONFIG_CONTENT", config);
+    }
+    command
+}
+
+fn spawn_opencode_native_process(
+    program: &Path,
+    dir: &Path,
+    prompt: &str,
+    cancel: &Arc<AtomicBool>,
+    mcp_config: Option<&str>,
+) -> Result<OpenCodeNativeProcessResult, String> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(OpenCodeNativeProcessResult {
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            cancelled: true,
+            timed_out: false,
+        });
+    }
+    let mut child = build_opencode_native_command(program, dir, prompt, mcp_config)
+        .spawn()
+        .map_err(|err| truncate_safe_text(&err.to_string(), 300))?;
+    let tree = ProcessTreeGuard::attach(&child);
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|pipe| drain_bounded_channel(pipe, OPENCODE_NATIVE_MAX_CAPTURE_BYTES));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|pipe| drain_bounded_channel(pipe, OPENCODE_NATIVE_MAX_CAPTURE_BYTES));
+    let started = Instant::now();
+    let mut cancelled = false;
+    let mut timed_out = false;
+    let exit_status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            tree.terminate();
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        if started.elapsed() >= Duration::from_millis(OPENCODE_NATIVE_TIMEOUT_MS) {
+            timed_out = true;
+            tree.terminate();
+            let _ = child.kill();
+            break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(OPENCODE_NATIVE_POLL_MS)),
+            Err(_) => {
+                tree.terminate();
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+    let stdout_bytes = collect_bounded_channel(stdout_rx);
+    let stderr_bytes = collect_bounded_channel(stderr_rx);
+    drop(tree);
+    Ok(OpenCodeNativeProcessResult {
+        exit_code: exit_status.and_then(|status| status.code()),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        cancelled,
+        timed_out,
+    })
+}
+
+/// Native, non-interactive OpenCode CLI execution (`opencode run <prompt>`).
+/// Only the main window may call it; private mode refuses before spawning and
+/// concurrent runs are rejected by the single-flight registration. The prompt
+/// is passed as one argument (no shell) and optional screen context is omitted
+/// for excluded foreground apps.
+#[tauri::command]
+async fn run_opencode_native(
+    project_dir: String,
+    profile: String,
+    task: Option<String>,
+    include_screen_context: bool,
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<OpenCodeNativeOutcome, String> {
+    ensure_main_webview(&webview)?;
+    if is_private_mode(&state) {
+        return Err(PRIVATE_OPENCODE_ERROR.to_string());
+    }
+    let dir = resolve_project_dir(&project_dir)
+        .map_err(|err| format!("Diretório de projeto inválido: {err}"))?;
+    let command_text = build_ocm_slash_command(&profile, task.as_deref())?;
+    // Auto-wire the local MultiDive MCP server so OpenCode/OCM gets the
+    // observe/screenshot/act/run_goal/status/stop tools without manual copy.
+    // MCP failure is fail-open for the rest of the native run; the token is
+    // never logged or included in the prompt/preview. If this run auto-started
+    // the server, the guard stops it again when the run ends or fails.
+    let mut mcp_server_url: Option<String> = None;
+    let mut mcp_config_json: Option<String> = None;
+    let mut mcp_auto_started = false;
+    if let Ok((url, token, started)) = ensure_mcp_server_running(&app, &state) {
+        mcp_server_url = Some(url.clone());
+        mcp_auto_started = started;
+        if let Ok(preset) = build_ocm_mcp_preset(&url, &token) {
+            let existing = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+            if let Ok(config_json) =
+                merge_mcp_config_content(existing.as_deref(), &preset.config_json)
+            {
+                mcp_config_json = Some(config_json);
+            }
+        }
+    }
+    let mcp_guard = AutoStartedMcpGuard::new(
+        state.mcp.clone(),
+        mcp_auto_started,
+        mcp_server_url.as_deref(),
+    );
+    let mcp_url = mcp_server_url;
+    let mcp_available = mcp_config_json.is_some();
+    let mut excluded_foreground = false;
+    let mut permissions_omitted_screen_context = false;
+    let mut screen_context: Option<String> = None;
+    if include_screen_context {
+        excluded_foreground = foreground_excluded(&state);
+        if !excluded_foreground {
+            let excluded_now = state
+                .privacy
+                .excluded_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let live_target = external_foreground_target()
+                .filter(|target| !target_is_excluded(target, &excluded_now));
+            let cached_target = state
+                .execution
+                .last_target
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .filter(|target| {
+                    target.handle_is_valid() && !target_is_excluded(target, &excluded_now)
+                });
+            let permissions = current_agent_permissions(&state);
+            let (target, permissions_omitted) = select_screen_context_target(
+                &permissions,
+                live_target,
+                cached_target,
+                |permissions, target| ensure_target_permitted_with(permissions, target).is_ok(),
+            );
+            permissions_omitted_screen_context = permissions_omitted;
+            if !permissions_omitted {
+                let mode = *state
+                    .execution_mode
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let plan = state.execution.last_plan.lock().ok().and_then(|guard| {
+                    guard.as_ref().map(|plan| ScreenContextPlan {
+                        plan_id: plan.plan_id,
+                        goal: plan.goal.clone(),
+                        total_steps: plan.steps.len(),
+                        executed_steps: plan.steps.iter().filter(|step| step.executed).count(),
+                    })
+                });
+                let (perception_running, perception_monitor_id) = {
+                    let status = state
+                        .perception
+                        .status
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (status.running, status.monitor_id.clone())
+                };
+                let input = ScreenContextInput {
+                    private_mode: is_private_mode(&state),
+                    excluded_foreground: false,
+                    mode: mode.as_str().to_string(),
+                    foreground_title: target.as_ref().map(|target| target.title().to_string()),
+                    foreground_process: target
+                        .as_ref()
+                        .and_then(|target| target.process_name().map(str::to_string)),
+                    plan,
+                    perception_running,
+                    perception_monitor_id,
+                    mcp_url: mcp_url.clone(),
+                    mcp_available: Some(mcp_available),
+                };
+                screen_context = build_screen_context(&input);
+            }
+        }
+    }
+    let screen_context_included = screen_context.is_some();
+    let mcp_note = mcp_available
+        .then_some("Ferramentas MCP locais do MultiDive disponíveis para observar/agir na tela.");
+    let prompt =
+        build_opencode_native_prompt_with_mcp(&command_text, screen_context.as_deref(), mcp_note);
+    let program = resolve_opencode_program();
+    let command_preview =
+        opencode_native_command_preview(&program, &command_text, screen_context_included);
+    let message_suffix = if include_screen_context && !screen_context_included {
+        if excluded_foreground {
+            Some("Contexto da tela omitido: o app em foco está na lista de exclusões.")
+        } else if permissions_omitted_screen_context {
+            Some(
+                "Contexto da tela omitido: as permissões do agente não permitem o alvo/tela atual.",
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if is_private_mode(&state) {
+        return Err(PRIVATE_OPENCODE_ERROR.to_string());
+    }
+    let registration = OpenCodeNativeRegistration::begin(state.opencode_native.clone())?;
+    let cancel = registration.cancel_flag();
+    let privacy = state.privacy.clone();
+    let started = Instant::now();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let _registration = registration;
+        let _mcp_guard = mcp_guard;
+        if privacy_private_mode(&privacy) {
+            return Err(PRIVATE_OPENCODE_ERROR.to_string());
+        }
+        let result = spawn_opencode_native_process(
+            &program,
+            &dir,
+            &prompt,
+            &cancel,
+            mcp_config_json.as_deref(),
+        );
+        let duration_ms = started.elapsed().as_millis() as u64;
+        result
+            .map(|result| {
+                build_opencode_native_outcome(
+                    &command_preview,
+                    duration_ms,
+                    screen_context_included,
+                    message_suffix,
+                    result,
+                )
+            })
+            .map_err(|err| opencode_native_spawn_error(&err))
+    })
+    .await
+    .map_err(|err| format!("Tarefa do OpenCode falhou: {err}"))??;
+    Ok(outcome)
 }
 
 #[derive(Serialize)]
@@ -5796,6 +7890,9 @@ pub fn run() {
             save_deepseek_api_key,
             clear_deepseek_api_key,
             get_voice_status,
+            get_voice_settings,
+            set_voice_settings,
+            download_voice_model,
             save_stt_api_key,
             clear_stt_api_key,
             start_voice_capture,
@@ -5814,8 +7911,13 @@ pub fn run() {
             stop_mcp_server,
             get_mcp_server_status,
             get_ocm_mcp_preset,
+            get_opencode_runtime_status,
+            install_opencode_runtime,
+            list_agent_targets,
+            set_agent_permissions,
             run_ocm_window_profile,
             launch_ocm_project,
+            run_opencode_native,
             hide_overlay,
             get_overlay_payload,
             get_hud_state,
@@ -5845,7 +7947,10 @@ pub fn run() {
                 // reference cycle on exit so hooks uninstall and worker threads
                 // join. Take the guards out, release each mutex, then drop.
                 let state = app_handle.state::<AppState>();
+                cancel_opencode_native(&state);
                 shutdown_voice_capture(&state);
+                cancel_voice_download(&state.voice);
+                stop_offline_engine(&state.voice);
                 let hook_guard = state
                     .input_hook
                     .lock()
@@ -5881,6 +7986,20 @@ const VOICE_NO_SPEECH_TIMEOUT_MS: u64 = 15_000;
 const VOICE_LEVEL_EMIT_INTERVAL_MS: u64 = 60;
 const VOICE_PRIVACY_RECHECK_INTERVAL_MS: u64 = 500;
 const VOICE_ERROR_MAX_CHARS: usize = 300;
+const VOICE_PARTIAL_INTERVAL_MS: u64 = 900;
+const VOICE_PARTIAL_MIN_NEW_MS: u64 = 700;
+const VOICE_PARTIAL_MIN_NEW_SAMPLES: usize =
+    (VOICE_TARGET_RATE as usize / 1000) * (VOICE_PARTIAL_MIN_NEW_MS as usize);
+const VOICE_PARTIAL_MAX_SAMPLES: usize = (VOICE_TARGET_RATE as usize / 1000) * 15_000;
+const VOICE_MODEL_PROGRESS_INTERVAL_MS: u64 = 200;
+const VOICE_ENGINE_READY_TIMEOUT_MS: u64 = 20_000;
+const VOICE_ENGINE_READY_POLL_MS: u64 = 100;
+const VOICE_ENGINE_STDERR_TAIL_BYTES: usize = 4 * 1024;
+const WHISPER_ENGINE_EXTRACT_TIMEOUT_MS: u64 = 90_000;
+const WHISPER_ENGINE_EXTRACT_POLL_MS: u64 = 50;
+const WHISPER_ENGINE_EXTRACT_STDERR_LIMIT: usize = 4 * 1024;
+const WHISPER_ENGINE_PROBE_TIMEOUT_MS: u64 = 750;
+const WHISPER_SERVER_EXE: &str = "whisper-server.exe";
 
 const VOICE_PRIVATE_ERROR: &str = "Modo privado ativo: captura de voz bloqueada.";
 const VOICE_EXCLUDED_ERROR: &str =
@@ -5889,12 +8008,65 @@ const VOICE_ALREADY_ERROR: &str = "Já existe uma captura de voz em andamento.";
 const VOICE_STT_MISSING_ERROR: &str = "STT não configurado: defina STT_API_KEY ou salve a chave do provedor de voz no cofre do Windows.";
 const VOICE_NO_SPEECH_ERROR: &str = "Nenhuma fala detectada.";
 const VOICE_CANCELLED_DETAIL: &str = "Captura de voz interrompida.";
+const VOICE_CAPTURE_CANCELLED_ERROR: &str = "Captura de voz cancelada.";
+const VOICE_SETTINGS_CHANGED_CANCEL_DETAIL: &str =
+    "Captura de voz interrompida: configuração alterada.";
 const VOICE_EXCLUDED_CANCELLED_DETAIL: &str =
     "Captura de voz interrompida: app excluído em primeiro plano.";
 const VOICE_TRANSCRIPT_DONE_DETAIL: &str = "Transcrição concluída.";
 const VOICE_IDLE_DETAIL: &str = "Pronto para capturar voz (máx. 30 s).";
 const VOICE_LISTENING_DETAIL: &str = "Ouvindo...";
 const VOICE_PROCESSING_DETAIL: &str = "Transcrevendo áudio...";
+const VOICE_OFFLINE_UNAVAILABLE_ERROR: &str = "Modo offline disponível apenas no Windows.";
+const VOICE_OFFLINE_MODEL_MISSING_ERROR: &str = "Modelo offline não baixado — abra Configuração › Voz e clique em Baixar modelo (grátis), ou use o modo API.";
+const VOICE_OFFLINE_ENGINE_MISSING_ERROR: &str =
+    "Motor offline ausente — baixe em Configuração › Voz.";
+const VOICE_OFFLINE_ENGINE_NOT_FOUND_ERROR: &str = "Motor/modelo offline não encontrado. Abra Configuração › Voz e clique em Baixar modelo (grátis).";
+const VOICE_DOWNLOAD_IN_PROGRESS_ERROR: &str = "Já existe um download em andamento.";
+const VOICE_OFFLINE_SETTINGS_CHANGED_ERROR: &str =
+    "Configurações de voz alteradas durante a inicialização. Tente novamente.";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceModelView {
+    id: String,
+    label: String,
+    size_mb: u32,
+    downloaded: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceSettingsView {
+    mode: String,
+    offline_model: String,
+    partial_enabled: bool,
+    engine_ready: bool,
+    models: Vec<VoiceModelView>,
+    detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceModelOutcome {
+    status: String,
+    model: String,
+    message: String,
+    downloaded_bytes: u64,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceModelProgress {
+    model: String,
+    stage: String,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    percent: u8,
+    message: String,
+    error: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -5964,12 +8136,1438 @@ impl Default for VoiceInner {
 
 struct VoiceState {
     inner: Mutex<VoiceInner>,
+    engine: Mutex<Option<OfflineEngine>>,
+    engine_start: Mutex<()>,
+    download: Mutex<Option<Arc<AtomicBool>>>,
+    cancel_epoch: AtomicU64,
 }
 
 impl Default for VoiceState {
     fn default() -> Self {
         Self {
             inner: Mutex::new(VoiceInner::default()),
+            engine: Mutex::new(None),
+            engine_start: Mutex::new(()),
+            download: Mutex::new(None),
+            cancel_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+fn offline_model_spec_or_default(raw: &str) -> &'static OfflineModelSpec {
+    find_offline_model(raw).unwrap_or(&OFFLINE_MODELS[0])
+}
+
+fn voice_data_dir() -> PathBuf {
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            return PathBuf::from(local).join("MultiDiveAI").join("voice");
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+        return PathBuf::from(appdata).join("MultiDiveAI").join("voice");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home).join(".multidive").join("voice");
+    }
+    PathBuf::from("multidive-voice")
+}
+
+fn voice_models_dir_in(base: &Path) -> PathBuf {
+    base.join("models")
+}
+
+fn voice_model_path_in(base: &Path, spec: &OfflineModelSpec) -> PathBuf {
+    voice_models_dir_in(base).join(spec.file_name)
+}
+
+fn whisper_server_in_engine_dir(engine_dir: &Path) -> Option<PathBuf> {
+    let preferred = engine_dir.join("Release").join(WHISPER_SERVER_EXE);
+    if preferred.is_file() {
+        return Some(preferred);
+    }
+    let flat = engine_dir.join(WHISPER_SERVER_EXE);
+    if flat.is_file() {
+        return Some(flat);
+    }
+    let entries = std::fs::read_dir(engine_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let candidate = path.join(WHISPER_SERVER_EXE);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Locate `whisper-server.exe` at `engine/Release/whisper-server.exe`, flat in
+/// `engine/`, or one directory level below `engine/`.
+fn find_whisper_server_exe_in(base: &Path) -> Option<PathBuf> {
+    whisper_server_in_engine_dir(&base.join("engine"))
+}
+
+fn voice_engine_ready_in(base: &Path) -> bool {
+    find_whisper_server_exe_in(base).is_some()
+}
+
+fn voice_model_downloaded_in(base: &Path, spec: &OfflineModelSpec) -> bool {
+    std::fs::metadata(voice_model_path_in(base, spec))
+        .map(|meta| meta.is_file() && meta.len() == spec.expected_bytes)
+        .unwrap_or(false)
+}
+
+struct VoiceOfflineReadiness {
+    configured: bool,
+    config_error: Option<String>,
+    idle_detail: String,
+}
+
+fn voice_offline_readiness(
+    spec: &OfflineModelSpec,
+    engine_ready: bool,
+    model_downloaded: bool,
+) -> VoiceOfflineReadiness {
+    let idle_detail = format!("Voz offline pronta (modelo {}).", spec.label);
+    if !cfg!(windows) {
+        return VoiceOfflineReadiness {
+            configured: false,
+            config_error: Some(VOICE_OFFLINE_UNAVAILABLE_ERROR.to_string()),
+            idle_detail,
+        };
+    }
+    if !model_downloaded {
+        return VoiceOfflineReadiness {
+            configured: false,
+            config_error: Some(VOICE_OFFLINE_MODEL_MISSING_ERROR.to_string()),
+            idle_detail,
+        };
+    }
+    if !engine_ready {
+        return VoiceOfflineReadiness {
+            configured: false,
+            config_error: Some(VOICE_OFFLINE_ENGINE_MISSING_ERROR.to_string()),
+            idle_detail,
+        };
+    }
+    VoiceOfflineReadiness {
+        configured: true,
+        config_error: None,
+        idle_detail,
+    }
+}
+
+fn voice_offline_ready_check(base: &Path, spec: &OfflineModelSpec) -> Result<(), String> {
+    let readiness = voice_offline_readiness(
+        spec,
+        voice_engine_ready_in(base),
+        voice_model_downloaded_in(base, spec),
+    );
+    match readiness.config_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn voice_settings_detail(
+    settings: &VoiceSettings,
+    spec: &OfflineModelSpec,
+    engine_ready: bool,
+    model_downloaded: bool,
+) -> String {
+    if settings.mode != VOICE_MODE_OFFLINE {
+        return "Modo API: usa o provedor STT online configurado (chave em Configuração › Voz)."
+            .to_string();
+    }
+    if !cfg!(windows) {
+        return VOICE_OFFLINE_UNAVAILABLE_ERROR.to_string();
+    }
+    if !model_downloaded {
+        return VOICE_OFFLINE_MODEL_MISSING_ERROR.to_string();
+    }
+    if !engine_ready {
+        return VOICE_OFFLINE_ENGINE_MISSING_ERROR.to_string();
+    }
+    format!("Voz offline pronta (modelo {}).", spec.label)
+}
+
+fn build_voice_settings_view(
+    settings: &VoiceSettings,
+    engine_ready: bool,
+    mut downloaded: impl FnMut(&OfflineModelSpec) -> bool,
+) -> VoiceSettingsView {
+    let spec = offline_model_spec_or_default(&settings.offline_model);
+    let model_downloaded = downloaded(spec);
+    let models = OFFLINE_MODELS
+        .iter()
+        .map(|model| VoiceModelView {
+            id: model.id.to_string(),
+            label: model.label.to_string(),
+            size_mb: model.size_mb,
+            downloaded: downloaded(model),
+        })
+        .collect();
+    VoiceSettingsView {
+        mode: if settings.mode == VOICE_MODE_OFFLINE {
+            VOICE_MODE_OFFLINE.to_string()
+        } else {
+            VOICE_MODE_API.to_string()
+        },
+        offline_model: spec.id.to_string(),
+        partial_enabled: settings.partial_enabled,
+        engine_ready,
+        models,
+        detail: voice_settings_detail(settings, spec, engine_ready, model_downloaded),
+    }
+}
+
+fn voice_settings_view(state: &AppState) -> VoiceSettingsView {
+    let settings = read_voice_settings(&state.privacy);
+    let base = voice_data_dir();
+    let engine_ready = voice_engine_ready_in(&base);
+    build_voice_settings_view(&settings, engine_ready, |spec| {
+        voice_model_downloaded_in(&base, spec)
+    })
+}
+
+#[tauri::command]
+fn get_voice_settings(
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceSettingsView, String> {
+    ensure_main_webview(&webview)?;
+    Ok(voice_settings_view(&state))
+}
+
+fn voice_settings_interrupts_capture(previous: &VoiceSettings, next: &VoiceSettings) -> bool {
+    previous.mode != next.mode || previous.offline_model != next.offline_model
+}
+
+fn voice_settings_stops_engine(previous: &VoiceSettings, next: &VoiceSettings) -> bool {
+    next.mode == VOICE_MODE_API || previous.offline_model != next.offline_model
+}
+
+#[tauri::command]
+fn set_voice_settings(
+    mode: String,
+    offline_model: String,
+    partial_enabled: bool,
+    app: AppHandle,
+    state: State<AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceSettingsView, String> {
+    ensure_main_webview(&webview)?;
+    let normalized = normalize_voice_settings_strict(&mode, &offline_model, partial_enabled)?;
+    let previous = {
+        let mut guard = state
+            .privacy
+            .voice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = guard.clone();
+        *guard = normalized.clone();
+        previous
+    };
+    if let Err(err) = state.privacy.persist() {
+        let mut guard = state
+            .privacy
+            .voice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = previous;
+        return Err(err);
+    }
+    // Changing mode/model invalidates any active capture/partial worker before
+    // the engine is replaced, so no listener/processing state or stale
+    // transcript survives the configuration change.
+    if voice_settings_interrupts_capture(&previous, &normalized) {
+        cancel_voice_capture_hard(&app, &state, VOICE_SETTINGS_CHANGED_CANCEL_DETAIL);
+        clear_voice_transcript(&state);
+    }
+    if voice_settings_stops_engine(&previous, &normalized) {
+        stop_offline_engine(&state.voice);
+    }
+    Ok(voice_settings_view(&state))
+}
+
+// ---------------------------------------------------------------------------
+// Offline Whisper engine (whisper.cpp `whisper-server.exe`)
+// ---------------------------------------------------------------------------
+
+fn voice_engine_thread_count(available: usize) -> u32 {
+    (available.max(1) as u32).min(4)
+}
+
+fn whisper_server_args(
+    model_path: &Path,
+    port: u16,
+    threads: u32,
+    inference_path: &str,
+) -> Vec<String> {
+    vec![
+        "-m".to_string(),
+        model_path.display().to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "--inference-path".to_string(),
+        inference_path.to_string(),
+        "-l".to_string(),
+        "pt".to_string(),
+        "-nt".to_string(),
+        "-t".to_string(),
+        threads.to_string(),
+    ]
+}
+
+fn whisper_inference_path_from_bytes(bytes: &[u8; 8]) -> String {
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("/inference-{hex}")
+}
+
+fn random_hex_16() -> Result<String, String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|_| "Falha ao gerar valor aleatório local.".to_string())?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn random_whisper_inference_path() -> Result<String, String> {
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random)
+        .map_err(|_| "Falha ao gerar caminho local do motor offline.".to_string())?;
+    Ok(whisper_inference_path_from_bytes(&random))
+}
+
+fn whisper_engine_tmp_dir_in(base: &Path, token: &str) -> PathBuf {
+    base.join(format!("engine.tmp-{token}"))
+}
+
+/// Parse the 64-hex SHA-256 line printed by `certutil.exe -hashfile <path>
+/// SHA256`, ignoring header/footer lines, whitespace and optional byte spaces.
+fn parse_certutil_sha256(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let cleaned: String = line.chars().filter(|ch| ch.is_ascii_hexdigit()).collect();
+        if cleaned.len() != 64 {
+            continue;
+        }
+        let other_chars = line
+            .chars()
+            .any(|ch| !ch.is_ascii_hexdigit() && !ch.is_whitespace());
+        if !other_chars {
+            return Some(cleaned.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn push_bounded_tail(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) {
+    if limit == 0 {
+        return;
+    }
+    if chunk.len() >= limit {
+        buffer.clear();
+        buffer.extend_from_slice(&chunk[chunk.len() - limit..]);
+        return;
+    }
+    let overflow = buffer
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(limit);
+    if overflow > 0 {
+        let drain = overflow.min(buffer.len());
+        buffer.drain(..drain);
+    }
+    buffer.extend_from_slice(chunk);
+}
+
+struct OfflineEngine {
+    model: String,
+    port: u16,
+    inference_path: String,
+    child: std::process::Child,
+    tree: ProcessTreeGuard,
+}
+
+// `ProcessTreeGuard` wraps a Win32 job handle that is safe to terminate/close
+// from any thread; the engine is only mutated while holding `VoiceState.engine`.
+unsafe impl Send for OfflineEngine {}
+
+fn cached_offline_engine_endpoint(voice: &VoiceState, model_id: &str) -> Option<(u16, String)> {
+    let mut guard = voice
+        .engine
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let engine = guard.as_mut()?;
+    if engine.model != model_id {
+        return None;
+    }
+    match engine.child.try_wait() {
+        Ok(None) => Some((engine.port, engine.inference_path.clone())),
+        _ => None,
+    }
+}
+
+fn stop_offline_engine(voice: &VoiceState) {
+    let engine = {
+        let mut guard = voice
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.take()
+    };
+    let Some(mut engine) = engine else {
+        return;
+    };
+    engine.tree.terminate();
+    let _ = engine.child.kill();
+    let started = Instant::now();
+    loop {
+        match engine.child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if started.elapsed() < Duration::from_millis(1_000) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => break,
+        }
+    }
+    drop(engine);
+}
+
+fn resolve_system32_program(program: &str) -> Option<PathBuf> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let candidate = system_root.join("System32").join(program);
+    candidate.is_file().then_some(candidate)
+}
+
+fn resolve_tar_program() -> Option<PathBuf> {
+    resolve_system32_program("tar.exe")
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    let certutil = resolve_system32_program("certutil.exe").ok_or_else(|| {
+        "certutil.exe não encontrado em System32 (necessário para verificar o motor offline)."
+            .to_string()
+    })?;
+    let output = Command::new(&certutil)
+        .arg("-hashfile")
+        .arg(path)
+        .arg("SHA256")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| {
+            sanitize_voice_error(&format!("Falha ao executar certutil.exe: {err}"), None)
+        })?;
+    if !output.status.success() {
+        return Err(
+            "Falha ao calcular o SHA-256 do motor offline (certutil retornou erro).".to_string(),
+        );
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_certutil_sha256(&stdout).ok_or_else(|| {
+        "Saída inválida do certutil ao calcular o SHA-256 do motor offline.".to_string()
+    })
+}
+
+fn install_whisper_engine_dir(base: &Path, tmp: &Path) -> Result<(), String> {
+    let engine_dir = base.join("engine");
+    if engine_dir.exists() {
+        std::fs::remove_dir_all(&engine_dir).map_err(|err| {
+            sanitize_voice_error(
+                &format!("Falha ao remover o motor offline anterior: {err}"),
+                None,
+            )
+        })?;
+    }
+    std::fs::rename(tmp, &engine_dir).map_err(|err| {
+        sanitize_voice_error(&format!("Falha ao instalar o motor offline: {err}"), None)
+    })
+}
+
+fn whisper_engine_exited_message(status: &std::process::ExitStatus, detail: &str) -> String {
+    let code = status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "desconhecido".to_string());
+    if detail.is_empty() {
+        format!("Motor offline encerrou durante a inicialização (código {code}).")
+    } else {
+        format!("Motor offline encerrou durante a inicialização (código {code}): {detail}")
+    }
+}
+
+/// Extract the whisper.cpp release zip with the built-in System32 `tar.exe`
+/// (no PATH fallback, no shell) into a fresh `engine.tmp-<random>` directory
+/// under the voice directory, verify `whisper-server.exe`, then swap it into
+/// `engine/` only after a successful extraction.
+fn extract_whisper_engine(zip: &Path, base: &Path) -> Result<(), String> {
+    let tar =
+        resolve_tar_program().ok_or_else(|| "tar.exe não encontrado em System32.".to_string())?;
+    let token = random_hex_16()?;
+    let tmp = whisper_engine_tmp_dir_in(base, &token);
+    if tmp.exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    std::fs::create_dir_all(&tmp)
+        .map_err(|err| format!("Falha ao criar diretório temporário do motor offline: {err}"))?;
+    let extract_result = (|| -> Result<(), String> {
+        let mut child = Command::new(&tar)
+            .arg("-xf")
+            .arg(zip)
+            .arg("-C")
+            .arg(&tmp)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                sanitize_voice_error(&format!("Falha ao executar tar.exe: {err}"), None)
+            })?;
+        let tree = ProcessTreeGuard::attach(&child);
+        let stderr_rx = child
+            .stderr
+            .take()
+            .map(|pipe| drain_bounded_channel(pipe, WHISPER_ENGINE_EXTRACT_STDERR_LIMIT));
+        let started = Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            if started.elapsed() >= Duration::from_millis(WHISPER_ENGINE_EXTRACT_TIMEOUT_MS) {
+                timed_out = true;
+                tree.terminate();
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    std::thread::sleep(Duration::from_millis(WHISPER_ENGINE_EXTRACT_POLL_MS))
+                }
+                Err(_) => {
+                    tree.terminate();
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+            }
+        };
+        let stderr_bytes = collect_bounded_channel(stderr_rx);
+        drop(tree);
+        if timed_out {
+            return Err(format!(
+                "Tempo esgotado ao extrair o motor offline ({} s).",
+                WHISPER_ENGINE_EXTRACT_TIMEOUT_MS / 1000
+            ));
+        }
+        let Some(status) = status else {
+            return Err("Falha ao aguardar a extração do motor offline.".to_string());
+        };
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let snippet = truncate_voice_error(stderr.trim(), VOICE_ERROR_MAX_CHARS);
+            let detail = if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(": {snippet}")
+            };
+            let code = status
+                .code()
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "desconhecido".to_string());
+            return Err(sanitize_voice_error(
+                &format!("Falha ao extrair o motor offline (código {code}){detail}"),
+                None,
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(err) = extract_result {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    if whisper_server_in_engine_dir(&tmp).is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(
+            "Motor offline inválido: whisper-server.exe não encontrado após a extração."
+                .to_string(),
+        );
+    }
+    if let Err(err) = install_whisper_engine_dir(base, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn whisper_http_probe_ok(response: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(response);
+    let Some(line) = text.lines().next() else {
+        return false;
+    };
+    let mut parts = line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    if !(version.starts_with("HTTP/1.0") || version.starts_with("HTTP/1.1")) {
+        return false;
+    }
+    let Some(status) = parts.next() else {
+        return false;
+    };
+    status.len() == 3
+        && status.as_bytes()[0].is_ascii_digit()
+        && matches!(status.as_bytes()[0], b'1'..=b'5')
+        && status.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn probe_whisper_server(address: SocketAddr, port: u16, inference_path: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(200)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(WHISPER_ENGINE_PROBE_TIMEOUT_MS)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let request = format!(
+        "GET {inference_path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buffer = [0_u8; 256];
+    let read = stream.read(&mut buffer).unwrap_or(0);
+    read > 0 && whisper_http_probe_ok(&buffer[..read])
+}
+
+fn ensure_offline_engine(
+    voice: &VoiceState,
+    model_id: &str,
+    abort_epoch: Option<u64>,
+) -> Result<(u16, String), String> {
+    if !cfg!(windows) {
+        return Err(VOICE_OFFLINE_UNAVAILABLE_ERROR.to_string());
+    }
+    let spec = find_offline_model(model_id)
+        .ok_or_else(|| "Modelo offline inválido (use base, small ou turbo).".to_string())?;
+    if voice_engine_start_should_abort(voice, abort_epoch, false) {
+        return Err(VOICE_CAPTURE_CANCELLED_ERROR.to_string());
+    }
+    if let Some(endpoint) = cached_offline_engine_endpoint(voice, spec.id) {
+        return Ok(endpoint);
+    }
+    let _start_guard = voice
+        .engine_start
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if voice_engine_start_should_abort(voice, abort_epoch, false) {
+        return Err(VOICE_CAPTURE_CANCELLED_ERROR.to_string());
+    }
+    if let Some(endpoint) = cached_offline_engine_endpoint(voice, spec.id) {
+        return Ok(endpoint);
+    }
+    let base = voice_data_dir();
+    let exe = find_whisper_server_exe_in(&base)
+        .ok_or_else(|| VOICE_OFFLINE_ENGINE_NOT_FOUND_ERROR.to_string())?;
+    let model_path = voice_model_path_in(&base, spec);
+    if !voice_model_downloaded_in(&base, spec) {
+        return Err(VOICE_OFFLINE_ENGINE_NOT_FOUND_ERROR.to_string());
+    }
+    stop_offline_engine(voice);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|err| format!("Falha ao reservar porta local para o motor offline: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("Falha ao obter porta local do motor offline: {err}"))?
+        .port();
+    drop(listener);
+    let threads = voice_engine_thread_count(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    );
+    let engine_dir = base.join("engine");
+    let working_dir = exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| engine_dir.clone());
+    let inference_path = random_whisper_inference_path()?;
+    let mut command = Command::new(&exe);
+    command
+        .args(whisper_server_args(
+            &model_path,
+            port,
+            threads,
+            &inference_path,
+        ))
+        .current_dir(&working_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|err| {
+        sanitize_voice_error(&format!("Falha ao iniciar o motor offline: {err}"), None)
+    })?;
+    let tree = ProcessTreeGuard::attach(&child);
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::thread::Builder::new()
+            .name("mda-whisper-stdout".to_string())
+            .spawn(move || {
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match stdout.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+    }
+    let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let tail = stderr_tail.clone();
+        let _ = std::thread::Builder::new()
+            .name("mda-whisper-stderr".to_string())
+            .spawn(move || {
+                let mut buffer = [0_u8; 4096];
+                loop {
+                    match stderr.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            if let Ok(mut guard) = tail.lock() {
+                                push_bounded_tail(
+                                    &mut guard,
+                                    &buffer[..read],
+                                    VOICE_ENGINE_STDERR_TAIL_BYTES,
+                                );
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            });
+    }
+    let stderr_snippet = |tail: &Arc<Mutex<Vec<u8>>>| -> String {
+        let bytes = tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let text = String::from_utf8_lossy(&bytes);
+        sanitize_voice_error(text.trim(), None)
+    };
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let started = Instant::now();
+    let ready = loop {
+        if voice_engine_start_should_abort(voice, abort_epoch, false) {
+            tree.terminate();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(VOICE_CAPTURE_CANCELLED_ERROR.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let detail = stderr_snippet(&stderr_tail);
+                tree.terminate();
+                let _ = child.kill();
+                let message = whisper_engine_exited_message(&status, &detail);
+                return Err(sanitize_voice_error(&message, None));
+            }
+            Ok(None) => {}
+            Err(_) => {}
+        }
+        if probe_whisper_server(address, port, &inference_path) {
+            // Confirm the child is still running after the HTTP probe before
+            // accepting the endpoint.
+            if matches!(child.try_wait(), Ok(None)) {
+                break true;
+            }
+            continue;
+        }
+        if started.elapsed() >= Duration::from_millis(VOICE_ENGINE_READY_TIMEOUT_MS) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(VOICE_ENGINE_READY_POLL_MS));
+    };
+    if !ready {
+        tree.terminate();
+        let _ = child.kill();
+        let _ = child.wait();
+        let detail = stderr_snippet(&stderr_tail);
+        let message = if detail.is_empty() {
+            format!(
+                "Motor offline não respondeu em {} s.",
+                VOICE_ENGINE_READY_TIMEOUT_MS / 1000
+            )
+        } else {
+            format!(
+                "Motor offline não respondeu em {} s: {detail}",
+                VOICE_ENGINE_READY_TIMEOUT_MS / 1000
+            )
+        };
+        return Err(sanitize_voice_error(&message, None));
+    }
+    let engine = OfflineEngine {
+        model: spec.id.to_string(),
+        port,
+        inference_path: inference_path.clone(),
+        child,
+        tree,
+    };
+    {
+        let mut guard = voice
+            .engine
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(engine);
+    }
+    Ok((port, inference_path))
+}
+
+// ---------------------------------------------------------------------------
+// Offline model/engine download (single-flight, cancellable, throttled events)
+// ---------------------------------------------------------------------------
+
+fn emit_voice_model_progress(app: &AppHandle, payload: &VoiceModelProgress) {
+    let _ = app.emit_to("main", "voice://model-progress", payload);
+}
+
+fn voice_model_progress_due(elapsed_ms: u64, last_emit_ms: Option<u64>) -> bool {
+    match last_emit_ms {
+        None => true,
+        Some(last) => elapsed_ms.saturating_sub(last) >= VOICE_MODEL_PROGRESS_INTERVAL_MS,
+    }
+}
+
+struct VoiceDownloadRegistration {
+    voice: Arc<VoiceState>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl VoiceDownloadRegistration {
+    fn begin(voice: Arc<VoiceState>) -> Result<Self, String> {
+        let cancel = {
+            let mut slot = voice
+                .download
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot.is_some() {
+                return Err(VOICE_DOWNLOAD_IN_PROGRESS_ERROR.to_string());
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            *slot = Some(cancel.clone());
+            cancel
+        };
+        Ok(Self { voice, cancel })
+    }
+
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+}
+
+impl Drop for VoiceDownloadRegistration {
+    fn drop(&mut self) {
+        let mut slot = self
+            .voice
+            .download
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.cancel))
+        {
+            *slot = None;
+        }
+    }
+}
+
+fn cancel_voice_download(voice: &VoiceState) {
+    let slot = voice
+        .download
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cancel) = slot.as_ref() {
+        cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+fn voice_cancel_progress(downloaded: u64, total: u64) -> (u64, u64, u8, &'static str) {
+    let percent = if total == 0 {
+        0
+    } else {
+        download_percent(downloaded, total).min(99)
+    };
+    (downloaded, total, percent, "Download cancelado.")
+}
+
+struct VoiceModelProgressEmitter<'a> {
+    app: &'a AppHandle,
+    model: String,
+    started: Instant,
+    last_emit_ms: Option<u64>,
+    last_downloaded: u64,
+    last_total: u64,
+}
+
+impl<'a> VoiceModelProgressEmitter<'a> {
+    fn new(app: &'a AppHandle, model: &str) -> Self {
+        Self {
+            app,
+            model: model.to_string(),
+            started: Instant::now(),
+            last_emit_ms: None,
+            last_downloaded: 0,
+            last_total: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_now(
+        &mut self,
+        stage: &str,
+        downloaded: u64,
+        total: u64,
+        percent: u8,
+        message: &str,
+        error: Option<&str>,
+    ) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        self.last_emit_ms = Some(elapsed_ms);
+        self.last_downloaded = downloaded;
+        self.last_total = total;
+        let payload = VoiceModelProgress {
+            model: self.model.clone(),
+            stage: stage.to_string(),
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            percent,
+            message: message.to_string(),
+            error: error.map(str::to_string),
+        };
+        emit_voice_model_progress(self.app, &payload);
+    }
+
+    fn on_progress(&mut self, stage: &str, downloaded: u64, total: u64) {
+        let elapsed_ms = self.started.elapsed().as_millis() as u64;
+        self.last_downloaded = downloaded;
+        self.last_total = total;
+        if !voice_model_progress_due(elapsed_ms, self.last_emit_ms) {
+            return;
+        }
+        let percent = download_percent(downloaded, total);
+        let message = match stage {
+            "engine" => "Baixando motor offline...",
+            _ => "Baixando modelo offline...",
+        };
+        self.emit_now(stage, downloaded, total, percent, message, None);
+    }
+
+    fn emit_error(&mut self, downloaded: u64, total: u64, message: &str) {
+        let percent = download_percent(downloaded, total);
+        self.emit_now("error", downloaded, total, percent, message, Some(message));
+    }
+
+    fn emit_cancelled(&mut self, downloaded: u64, total: u64) {
+        let (downloaded, total, percent, message) = voice_cancel_progress(downloaded, total);
+        self.emit_now("error", downloaded, total, percent, message, Some(message));
+    }
+}
+
+fn voice_download_cancelled_outcome(
+    model: &str,
+    downloaded_bytes: u64,
+    started: Instant,
+) -> VoiceModelOutcome {
+    VoiceModelOutcome {
+        status: "cancelled".to_string(),
+        model: model.to_string(),
+        message: "Download cancelado.".to_string(),
+        downloaded_bytes,
+        duration_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn run_voice_model_download(
+    app: &AppHandle,
+    voice: &VoiceState,
+    model_id: &str,
+    cancel: &AtomicBool,
+) -> Result<VoiceModelOutcome, String> {
+    let started = Instant::now();
+    let spec = find_offline_model(model_id)
+        .ok_or_else(|| "Modelo offline inválido (use base, small ou turbo).".to_string())?;
+    let base = voice_data_dir();
+    let model_path = voice_model_path_in(&base, spec);
+    let engine_ready = voice_engine_ready_in(&base);
+    let model_downloaded = voice_model_downloaded_in(&base, spec);
+    if engine_ready && model_downloaded {
+        return Ok(VoiceModelOutcome {
+            status: "already_downloaded".to_string(),
+            model: spec.id.to_string(),
+            message: format!("Modelo offline {} já baixado.", spec.label),
+            downloaded_bytes: spec.expected_bytes,
+            duration_ms: started.elapsed().as_millis() as u64,
+        });
+    }
+    // Stop the local engine before replacing engine/model files on disk.
+    stop_offline_engine(voice);
+    let models_dir = voice_models_dir_in(&base);
+    std::fs::create_dir_all(&models_dir)
+        .map_err(|err| format!("Falha ao criar diretório de modelos offline: {err}"))?;
+    let mut progress = VoiceModelProgressEmitter::new(app, spec.id);
+
+    if !engine_ready {
+        if cancel.load(Ordering::SeqCst) {
+            progress.emit_cancelled(0, 0);
+            return Ok(voice_download_cancelled_outcome(spec.id, 0, started));
+        }
+        progress.emit_now(
+            "engine",
+            0,
+            WHISPER_ENGINE_EXPECTED_BYTES,
+            0,
+            "Baixando motor offline...",
+            None,
+        );
+        let zip_path = base.join("whisper-engine.zip");
+        let download = download_to_file(
+            WHISPER_ENGINE_URL,
+            &zip_path,
+            ExpectedSize::Exact(WHISPER_ENGINE_EXPECTED_BYTES),
+            |downloaded, total| {
+                if cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                progress.on_progress("engine", downloaded, total);
+                true
+            },
+        );
+        let bytes = match download {
+            Ok(DownloadOutcome::Complete { bytes }) => bytes,
+            Ok(DownloadOutcome::Cancelled { bytes }) => {
+                let _ = std::fs::remove_file(&zip_path);
+                progress.emit_cancelled(bytes, WHISPER_ENGINE_EXPECTED_BYTES);
+                return Ok(voice_download_cancelled_outcome(spec.id, bytes, started));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&zip_path);
+                let message = format!(
+                    "Falha ao baixar o motor offline: {}",
+                    sanitize_voice_error(&err.to_string(), None)
+                );
+                progress.emit_error(progress.last_downloaded, progress.last_total, &message);
+                return Err(message);
+            }
+        };
+        if bytes != WHISPER_ENGINE_EXPECTED_BYTES {
+            let _ = std::fs::remove_file(&zip_path);
+            let message = format!(
+                "Motor offline inválido: tamanho inesperado ({bytes} bytes; esperado {WHISPER_ENGINE_EXPECTED_BYTES})."
+            );
+            progress.emit_error(bytes, WHISPER_ENGINE_EXPECTED_BYTES, &message);
+            return Err(message);
+        }
+        let digest = match compute_file_sha256(&zip_path) {
+            Ok(digest) => digest,
+            Err(message) => {
+                let _ = std::fs::remove_file(&zip_path);
+                progress.emit_error(bytes, bytes, &message);
+                return Err(message);
+            }
+        };
+        if digest != WHISPER_ENGINE_SHA256 {
+            let _ = std::fs::remove_file(&zip_path);
+            let message = format!(
+                "Motor offline inválido: SHA-256 inesperado (esperado {}, obtido {digest}). Download removido sem extração.",
+                WHISPER_ENGINE_SHA256
+            );
+            progress.emit_error(bytes, bytes, &message);
+            return Err(message);
+        }
+        progress.emit_now(
+            "extract",
+            bytes,
+            bytes,
+            100,
+            "Extraindo motor offline...",
+            None,
+        );
+        if let Err(message) = extract_whisper_engine(&zip_path, &base) {
+            let _ = std::fs::remove_file(&zip_path);
+            progress.emit_error(bytes, bytes, &message);
+            return Err(message);
+        }
+        let _ = std::fs::remove_file(&zip_path);
+        if !voice_engine_ready_in(&base) {
+            let message =
+                "Motor offline inválido: whisper-server.exe não encontrado após a extração."
+                    .to_string();
+            progress.emit_error(bytes, bytes, &message);
+            return Err(message);
+        }
+    }
+
+    if !model_downloaded {
+        if cancel.load(Ordering::SeqCst) {
+            progress.emit_cancelled(0, spec.expected_bytes);
+            return Ok(voice_download_cancelled_outcome(spec.id, 0, started));
+        }
+        progress.emit_now(
+            "model",
+            0,
+            spec.expected_bytes,
+            0,
+            "Baixando modelo offline...",
+            None,
+        );
+        let download = download_to_file(
+            spec.url,
+            &model_path,
+            ExpectedSize::Exact(spec.expected_bytes),
+            |downloaded, total| {
+                if cancel.load(Ordering::SeqCst) {
+                    return false;
+                }
+                progress.on_progress("model", downloaded, total);
+                true
+            },
+        );
+        match download {
+            Ok(DownloadOutcome::Complete { .. }) => {}
+            Ok(DownloadOutcome::Cancelled { bytes }) => {
+                progress.emit_cancelled(bytes, spec.expected_bytes);
+                return Ok(voice_download_cancelled_outcome(spec.id, bytes, started));
+            }
+            Err(err) => {
+                let message = format!(
+                    "Falha ao baixar o modelo offline: {}",
+                    sanitize_voice_error(&err.to_string(), None)
+                );
+                progress.emit_error(progress.last_downloaded, spec.expected_bytes, &message);
+                return Err(message);
+            }
+        }
+        if !voice_model_downloaded_in(&base, spec) {
+            let message =
+                "Modelo offline inválido após o download (tamanho inesperado).".to_string();
+            progress.emit_error(spec.expected_bytes, spec.expected_bytes, &message);
+            return Err(message);
+        }
+    }
+
+    progress.emit_now(
+        "done",
+        spec.expected_bytes,
+        spec.expected_bytes,
+        100,
+        &format!("Modelo offline {} pronto.", spec.label),
+        None,
+    );
+    Ok(VoiceModelOutcome {
+        status: "downloaded".to_string(),
+        model: spec.id.to_string(),
+        message: format!("Modelo offline {} baixado com sucesso.", spec.label),
+        downloaded_bytes: spec.expected_bytes,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[tauri::command]
+async fn download_voice_model(
+    model: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceModelOutcome, String> {
+    ensure_main_webview(&webview)?;
+    if !cfg!(windows) {
+        return Err(VOICE_OFFLINE_UNAVAILABLE_ERROR.to_string());
+    }
+    let spec = find_offline_model(&model)
+        .ok_or_else(|| "Modelo offline inválido (use base, small ou turbo).".to_string())?;
+    let voice = state.voice.clone();
+    let registration = VoiceDownloadRegistration::begin(voice.clone())?;
+    let cancel = registration.cancel_flag();
+    let app_for_task = app.clone();
+    let model_id = spec.id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _registration = registration;
+        run_voice_model_download(&app_for_task, &voice, &model_id, &cancel)
+    })
+    .await
+    .map_err(|err| format!("Tarefa de download do modelo falhou: {err}"))?
+}
+
+// ---------------------------------------------------------------------------
+// Partial live transcription (latest-wins single worker per capture)
+// ---------------------------------------------------------------------------
+
+fn voice_partial_due(
+    captured_ms: u64,
+    last_partial_ms: Option<u64>,
+    samples_len: usize,
+    last_partial_samples: usize,
+) -> bool {
+    let interval_due = match last_partial_ms {
+        None => captured_ms >= VOICE_PARTIAL_INTERVAL_MS,
+        Some(last) => captured_ms.saturating_sub(last) >= VOICE_PARTIAL_INTERVAL_MS,
+    };
+    let new_samples = samples_len.saturating_sub(last_partial_samples);
+    interval_due && new_samples >= VOICE_PARTIAL_MIN_NEW_SAMPLES
+}
+
+fn voice_partial_snapshot(samples: &[i16]) -> Vec<i16> {
+    samples[..samples.len().min(VOICE_PARTIAL_MAX_SAMPLES)].to_vec()
+}
+
+fn voice_partial_text_is_new(text: &str, last_partial_text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.is_empty() && trimmed != last_partial_text.trim()
+}
+
+fn voice_partial_should_abort(
+    stopped: bool,
+    cancelled: bool,
+    private_mode: bool,
+    is_owner: bool,
+) -> bool {
+    stopped || cancelled || private_mode || !is_owner
+}
+
+fn voice_partial_emit_allowed(
+    partial: &VoicePartialShared,
+    cancelled: bool,
+    private_mode: bool,
+    is_owner: bool,
+    epoch_unchanged: bool,
+) -> bool {
+    let slot = partial
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    !voice_partial_should_abort(slot.stop, cancelled, private_mode, is_owner) && epoch_unchanged
+}
+
+struct VoicePartialSlot {
+    pending: Option<Vec<i16>>,
+    stop: bool,
+}
+
+struct VoicePartialShared {
+    state: Mutex<VoicePartialSlot>,
+    condvar: Condvar,
+}
+
+impl VoicePartialShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(VoicePartialSlot {
+                pending: None,
+                stop: false,
+            }),
+            condvar: Condvar::new(),
+        }
+    }
+}
+
+fn voice_partial_submit(shared: &VoicePartialShared, samples: Vec<i16>) {
+    let mut slot = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.stop {
+        let mut samples = samples;
+        samples.fill(0);
+        return;
+    }
+    if let Some(mut previous) = slot.pending.take() {
+        previous.fill(0);
+    }
+    slot.pending = Some(samples);
+    shared.condvar.notify_one();
+}
+
+fn voice_partial_stop(shared: &VoicePartialShared) {
+    let mut slot = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    slot.stop = true;
+    if let Some(mut pending) = slot.pending.take() {
+        pending.fill(0);
+    }
+    shared.condvar.notify_all();
+}
+
+/// Block until a snapshot is available or the partial worker is stopped
+/// (`None`). Only the newest pending snapshot is kept.
+fn voice_partial_take(shared: &VoicePartialShared) -> Option<Vec<i16>> {
+    let mut slot = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if slot.stop {
+            return None;
+        }
+        if let Some(samples) = slot.pending.take() {
+            return Some(samples);
+        }
+        slot = shared
+            .condvar
+            .wait(slot)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+fn voice_partial_is_stopped(shared: &VoicePartialShared) -> bool {
+    shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .stop
+}
+
+fn voice_owner_now(voice: &VoiceState, id: u64) -> bool {
+    let inner = voice
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    voice_is_owner(&inner, id)
+}
+
+struct VoicePartialHandle {
+    shared: Arc<VoicePartialShared>,
+}
+
+impl VoicePartialHandle {
+    fn submit(&self, samples: Vec<i16>) {
+        voice_partial_submit(&self.shared, samples);
+    }
+
+    fn stop(&mut self) {
+        voice_partial_stop(&self.shared);
+    }
+}
+
+impl Drop for VoicePartialHandle {
+    fn drop(&mut self) {
+        voice_partial_stop(&self.shared);
+    }
+}
+
+#[derive(Clone)]
+enum VoiceBackend {
+    Api(SttConfig),
+    Offline { port: u16, inference_path: String },
+}
+
+impl VoiceBackend {
+    fn transcribe(&self, wav: &[u8]) -> Result<String, ProviderError> {
+        match self {
+            VoiceBackend::Api(config) => transcribe_audio(config, wav),
+            VoiceBackend::Offline {
+                port,
+                inference_path,
+            } => transcribe_local_whisper(*port, inference_path, wav),
+        }
+    }
+
+    fn api_key(&self) -> Option<&str> {
+        match self {
+            VoiceBackend::Api(config) => config.key(),
+            VoiceBackend::Offline { .. } => None,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_voice_partial_worker(
+    app: AppHandle,
+    shared: Arc<VoiceState>,
+    privacy: Arc<PrivacyState>,
+    backend: VoiceBackend,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+) -> Option<VoicePartialHandle> {
+    let partial = Arc::new(VoicePartialShared::new());
+    let worker_partial = partial.clone();
+    let spawned = std::thread::Builder::new()
+        .name("mda-voice-partial".to_string())
+        .spawn(move || {
+            run_voice_partial_worker(app, worker_partial, shared, privacy, backend, id, cancel);
+        });
+    match spawned {
+        Ok(_detached) => Some(VoicePartialHandle { shared: partial }),
+        Err(_) => None,
+    }
+}
+
+fn run_voice_partial_worker(
+    app: AppHandle,
+    partial: Arc<VoicePartialShared>,
+    voice: Arc<VoiceState>,
+    privacy: Arc<PrivacyState>,
+    backend: VoiceBackend,
+    id: u64,
+    cancel: Arc<AtomicBool>,
+) {
+    let mut last_partial_text = String::new();
+    let start_epoch = voice_capture_cancel_epoch(&voice);
+    let should_abort = || {
+        voice_partial_should_abort(
+            voice_partial_is_stopped(&partial),
+            cancel.load(Ordering::SeqCst),
+            voice_private_mode_active(&privacy),
+            voice_owner_now(&voice, id),
+        ) || voice.capture_epoch_changed(start_epoch)
+    };
+    loop {
+        let Some(mut samples) = voice_partial_take(&partial) else {
+            return;
+        };
+        if should_abort() {
+            samples.fill(0);
+            return;
+        }
+        if samples.is_empty() {
+            continue;
+        }
+        let mut wav = encode_wav_pcm16(&samples, VOICE_TARGET_RATE);
+        samples.fill(0);
+        drop(samples);
+        if should_abort() {
+            wav.fill(0);
+            return;
+        }
+        let result = backend.transcribe(&wav);
+        wav.fill(0);
+        drop(wav);
+        if should_abort() {
+            return;
+        }
+        // Partial errors are intentionally ignored (no error spam).
+        if let Ok(text) = result {
+            let trimmed = text.trim();
+            if voice_partial_text_is_new(trimmed, &last_partial_text) {
+                // Re-check stop/cancel/private/ownership/epoch immediately
+                // before emitting so no stale partial survives final/cancel.
+                let allowed = voice_partial_emit_allowed(
+                    &partial,
+                    cancel.load(Ordering::SeqCst),
+                    voice_private_mode_active(&privacy),
+                    voice_owner_now(&voice, id),
+                    !voice.capture_epoch_changed(start_epoch),
+                );
+                if !allowed {
+                    return;
+                }
+                last_partial_text = trimmed.to_string();
+                emit_voice_transcript(&app, trimmed, false, None);
+            }
         }
     }
 }
@@ -6227,6 +9825,7 @@ fn voice_status_detail(
     status: &str,
     runtime_detail: &str,
     config_error: Option<&str>,
+    idle_detail: &str,
 ) -> String {
     if matches!(status, "error" | "listening" | "processing") && !runtime_detail.is_empty() {
         return runtime_detail.to_string();
@@ -6240,13 +9839,38 @@ fn voice_status_detail(
     if !runtime_detail.is_empty() {
         return runtime_detail.to_string();
     }
-    VOICE_IDLE_DETAIL.to_string()
+    idle_detail.to_string()
 }
 
 fn voice_status_snapshot(state: &AppState, config: &SttConfig) -> VoiceStatus {
     let private_mode = is_private_mode(state);
-    let config_error = voice_stt_config_error(config);
-    let (configured, provider, source) = voice_stt_status(config);
+    let voice_settings = read_voice_settings(&state.privacy);
+    let (configured, provider, source, config_error, idle_detail) =
+        if voice_settings.mode == VOICE_MODE_OFFLINE {
+            let spec = offline_model_spec_or_default(&voice_settings.offline_model);
+            let base = voice_data_dir();
+            let readiness = voice_offline_readiness(
+                spec,
+                voice_engine_ready_in(&base),
+                voice_model_downloaded_in(&base, spec),
+            );
+            (
+                readiness.configured,
+                "offline".to_string(),
+                "local".to_string(),
+                readiness.config_error,
+                readiness.idle_detail,
+            )
+        } else {
+            let (configured, provider, source) = voice_stt_status(config);
+            (
+                configured,
+                provider,
+                source,
+                voice_stt_config_error(config),
+                VOICE_IDLE_DETAIL.to_string(),
+            )
+        };
     let (status, runtime_detail, error, last_transcript, capturing) = {
         let inner = state
             .voice
@@ -6266,6 +9890,7 @@ fn voice_status_snapshot(state: &AppState, config: &SttConfig) -> VoiceStatus {
         &status,
         &runtime_detail,
         config_error.as_deref(),
+        &idle_detail,
     );
     let error = if private_mode && status == "idle" {
         None
@@ -6450,12 +10075,41 @@ fn finish_voice_cancelled(
 /// emit an idle state. A worker blocked in an STT request is detached instead
 /// of joined so global stop never waits for a slow network call; its result is
 /// discarded by the cancel flag/ownership check.
+fn voice_capture_cancel_epoch(voice: &VoiceState) -> u64 {
+    voice.cancel_epoch.load(Ordering::SeqCst)
+}
+
+fn bump_voice_capture_cancel_epoch(voice: &VoiceState) -> u64 {
+    voice
+        .cancel_epoch
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+fn voice_engine_start_should_abort(
+    voice: &VoiceState,
+    expected_epoch: Option<u64>,
+    extra_abort: bool,
+) -> bool {
+    extra_abort || expected_epoch.is_some_and(|epoch| voice.capture_epoch_changed(epoch))
+}
+
+impl VoiceState {
+    fn capture_epoch_changed(&self, expected: u64) -> bool {
+        self.cancel_epoch.load(Ordering::SeqCst) != expected
+    }
+}
+
 fn cancel_voice_capture_hard_inner(
     app: &AppHandle,
     voice: &VoiceState,
     privacy: &PrivacyState,
     detail: &str,
 ) {
+    // Every hard cancel (global stop, private mode, settings change) bumps the
+    // capture epoch, even with no active capture, so an offline engine startup
+    // awaiting `ensure_offline_engine` aborts promptly.
+    bump_voice_capture_cancel_epoch(voice);
     let (active, should_join, emit) = {
         let mut inner = voice
             .inner
@@ -6571,7 +10225,8 @@ fn run_voice_capture_worker(
     app: AppHandle,
     shared: Arc<VoiceState>,
     privacy: Arc<PrivacyState>,
-    config: SttConfig,
+    backend: VoiceBackend,
+    partial_enabled: bool,
     id: u64,
     cancel: Arc<AtomicBool>,
     stop_requested: Arc<AtomicBool>,
@@ -6580,6 +10235,7 @@ fn run_voice_capture_worker(
         shared: &shared,
         id,
     };
+    let api_key = backend.api_key().map(str::to_string);
     let mut capture = WasapiCapture::new();
     if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
         // Cancelled/private before start: never touch the microphone.
@@ -6589,7 +10245,7 @@ fn run_voice_capture_worker(
     if let Err(err) = capture.start() {
         let message = sanitize_voice_error(
             &format!("Falha ao iniciar a captura de voz: {err}"),
-            config.key(),
+            api_key.as_deref(),
         );
         finish_voice_error(&app, &shared, &privacy, id, &message, false);
         return;
@@ -6601,11 +10257,25 @@ fn run_voice_capture_worker(
         finish_voice_cancelled(&app, &shared, &privacy, id, VOICE_CANCELLED_DETAIL);
         return;
     }
+    let mut partial = if partial_enabled {
+        spawn_voice_partial_worker(
+            app.clone(),
+            shared.clone(),
+            privacy.clone(),
+            backend.clone(),
+            id,
+            cancel.clone(),
+        )
+    } else {
+        None
+    };
     let max_samples = (MAX_VOICE_DURATION_MS as usize) * (VOICE_TARGET_RATE as usize) / 1000;
     let mut samples: Vec<i16> = Vec::new();
     let mut captured_ms: u64 = 0;
     let mut last_level_emit_ms: Option<u64> = None;
     let mut last_privacy_recheck_ms: Option<u64> = None;
+    let mut last_partial_ms: Option<u64> = None;
+    let mut last_partial_samples: usize = 0;
     let mut vad = VoiceVad::default();
     let started_at = Instant::now();
 
@@ -6681,7 +10351,22 @@ fn run_voice_capture_worker(
                 let take = chunk.samples.len().min(remaining);
                 samples.extend_from_slice(&chunk.samples[..take]);
                 match vad.observe(level, chunk_ms) {
-                    VoiceVadDecision::Continue => {}
+                    VoiceVadDecision::Continue => {
+                        if let Some(handle) = partial.as_ref() {
+                            if vad.speech_detected()
+                                && voice_partial_due(
+                                    captured_ms,
+                                    last_partial_ms,
+                                    samples.len(),
+                                    last_partial_samples,
+                                )
+                            {
+                                last_partial_ms = Some(captured_ms);
+                                last_partial_samples = samples.len();
+                                handle.submit(voice_partial_snapshot(&samples));
+                            }
+                        }
+                    }
                     VoiceVadDecision::StopSpeechEnded
                     | VoiceVadDecision::StopNoSpeechTimeout
                     | VoiceVadDecision::StopMaxDuration => break,
@@ -6694,14 +10379,19 @@ fn run_voice_capture_worker(
             Err(err) => {
                 samples.fill(0);
                 samples.clear();
-                let message =
-                    sanitize_voice_error(&format!("Falha na captura de voz: {err}"), config.key());
+                let message = sanitize_voice_error(
+                    &format!("Falha na captura de voz: {err}"),
+                    api_key.as_deref(),
+                );
                 finish_voice_error(&app, &shared, &privacy, id, &message, false);
                 return;
             }
         }
     }
 
+    if let Some(mut handle) = partial.take() {
+        handle.stop();
+    }
     let _ = capture.stop();
     drop(capture);
     if cancel.load(Ordering::SeqCst) {
@@ -6764,7 +10454,7 @@ fn run_voice_capture_worker(
         inner.error = None;
     }
     emit_voice_state(&app, "processing", VOICE_PROCESSING_DETAIL, None);
-    let result = transcribe_audio(&config, &wav);
+    let result = backend.transcribe(&wav);
     wav.fill(0);
     drop(wav);
     if cancel.load(Ordering::SeqCst) || voice_private_mode_active(&privacy) {
@@ -6777,7 +10467,7 @@ fn run_voice_capture_worker(
         }
         Err(err) => {
             let message =
-                sanitize_voice_error(&format!("Falha na transcrição: {err}"), config.key());
+                sanitize_voice_error(&format!("Falha na transcrição: {err}"), api_key.as_deref());
             finish_voice_error(&app, &shared, &privacy, id, &message, true);
         }
     }
@@ -6821,44 +10511,58 @@ fn clear_stt_api_key(
     Ok(voice_status_snapshot(&state, &config))
 }
 
-#[tauri::command]
-fn start_voice_capture(
-    app: AppHandle,
-    state: State<AppState>,
-    webview: tauri::Webview,
-) -> Result<VoiceStatus, String> {
-    ensure_main_webview(&webview)?;
-    let private_mode = is_private_mode(&state);
-    let excluded_foreground = if private_mode {
-        false
-    } else {
-        foreground_excluded(&state)
-    };
-    let already_capturing = {
-        let inner = state
-            .voice
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.active.is_some()
-    };
-    voice_capture_preflight(private_mode, excluded_foreground, already_capturing)
-        .map_err(str::to_string)?;
-    let config = resolve_voice_stt_config();
-    if let Some(error) = voice_stt_config_error(&config) {
-        return Err(error);
+fn voice_capture_active(state: &AppState) -> bool {
+    let inner = state
+        .voice
+        .inner
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    inner.active.is_some()
+}
+
+/// Pure registration decision for a new voice capture. Checks the capture
+/// epoch and private mode in a fixed order so a global stop or private-mode
+/// transition that raced the preflight fails closed before any worker starts.
+fn voice_capture_registration_decision(
+    expected_epoch: Option<u64>,
+    current_epoch: u64,
+    private_mode: bool,
+) -> Result<(), &'static str> {
+    if expected_epoch.is_some_and(|expected| expected != current_epoch) {
+        return Err(VOICE_CAPTURE_CANCELLED_ERROR);
     }
+    if private_mode {
+        return Err(VOICE_PRIVATE_ERROR);
+    }
+    Ok(())
+}
+
+fn start_voice_capture_with_backend(
+    app: &AppHandle,
+    state: &AppState,
+    backend: VoiceBackend,
+    partial_enabled: bool,
+    expected_epoch: Option<u64>,
+) -> Result<VoiceStatus, String> {
     if !WasapiCapture::is_supported() {
         return Err("Captura de voz indisponível nesta plataforma.".to_string());
     }
-    let config_for_status = config.clone();
-
+    let api_key = backend.api_key().map(str::to_string);
     let (id, cancel, stop_flag) = {
         let mut inner = state
             .voice
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Re-check the capture epoch while holding the voice lock before
+        // registering `active`. Hard cancels bump the epoch before taking the
+        // same lock, so either they observed our `active` and cancelled it or
+        // we observe the changed epoch here and register nothing.
+        if let Some(expected) = expected_epoch {
+            if state.voice.capture_epoch_changed(expected) {
+                return Err(VOICE_CAPTURE_CANCELLED_ERROR.to_string());
+            }
+        }
         if inner.active.is_some() {
             return Err(VOICE_ALREADY_ERROR.to_string());
         }
@@ -6879,13 +10583,19 @@ fn start_voice_capture(
         inner.last_transcript = None;
         (id, cancel, stop_flag)
     };
-    if is_private_mode(&state) {
-        // Narrow the TOCTOU window: private mode toggled after the preflight
-        // but before the capture was registered as active.
-        cancel_voice_capture_hard(&app, &state, VOICE_CANCELLED_DETAIL);
-        return Err(VOICE_PRIVATE_ERROR.to_string());
+    if let Err(error) = voice_capture_registration_decision(
+        expected_epoch,
+        voice_capture_cancel_epoch(&state.voice),
+        is_private_mode(state),
+    ) {
+        // Narrow the TOCTOU window: private mode toggled or a global stop /
+        // hard cancel happened after the epoch check but before the capture
+        // was registered as active. Hard-cancel the slot so no worker starts
+        // and nothing is emitted as listening.
+        cancel_voice_capture_hard(app, state, VOICE_CANCELLED_DETAIL);
+        return Err(error.to_string());
     }
-    emit_voice_state(&app, "listening", VOICE_LISTENING_DETAIL, None);
+    emit_voice_state(app, "listening", VOICE_LISTENING_DETAIL, None);
 
     let voice_for_thread = state.voice.clone();
     let privacy_for_thread = state.privacy.clone();
@@ -6899,7 +10609,8 @@ fn start_voice_capture(
                 app_for_thread,
                 voice_for_thread,
                 privacy_for_thread,
-                config,
+                backend,
+                partial_enabled,
                 id,
                 cancel_for_thread,
                 stop_for_thread,
@@ -6929,7 +10640,7 @@ fn start_voice_capture(
         Err(err) => {
             let message = sanitize_voice_error(
                 &format!("Falha ao iniciar a thread de captura de voz: {err}"),
-                config_for_status.key(),
+                api_key.as_deref(),
             );
             let updated = {
                 let mut inner = state
@@ -6948,12 +10659,111 @@ fn start_voice_capture(
                 }
             };
             if updated {
-                emit_voice_state(&app, "error", &message, Some(&message));
+                emit_voice_state(app, "error", &message, Some(&message));
             }
             return Err(message);
         }
     }
-    Ok(voice_status_snapshot(&state, &config_for_status))
+    let config_for_status = resolve_voice_stt_config();
+    Ok(voice_status_snapshot(state, &config_for_status))
+}
+
+#[tauri::command]
+async fn start_voice_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    webview: tauri::Webview,
+) -> Result<VoiceStatus, String> {
+    ensure_main_webview(&webview)?;
+    let start_epoch = voice_capture_cancel_epoch(&state.voice);
+    let private_mode = is_private_mode(&state);
+    let excluded_foreground = if private_mode {
+        false
+    } else {
+        foreground_excluded(&state)
+    };
+    voice_capture_preflight(
+        private_mode,
+        excluded_foreground,
+        voice_capture_active(&state),
+    )
+    .map_err(str::to_string)?;
+    let voice_settings = read_voice_settings(&state.privacy);
+    if voice_settings.mode != VOICE_MODE_OFFLINE {
+        let config = resolve_voice_stt_config();
+        if let Some(error) = voice_stt_config_error(&config) {
+            return Err(error);
+        }
+        return start_voice_capture_with_backend(
+            &app,
+            &state,
+            VoiceBackend::Api(config),
+            voice_settings.partial_enabled,
+            Some(start_epoch),
+        );
+    }
+    if !cfg!(windows) {
+        return Err(VOICE_OFFLINE_UNAVAILABLE_ERROR.to_string());
+    }
+    let spec = offline_model_spec_or_default(&voice_settings.offline_model);
+    let base = voice_data_dir();
+    voice_offline_ready_check(&base, spec)?;
+    if !WasapiCapture::is_supported() {
+        return Err("Captura de voz indisponível nesta plataforma.".to_string());
+    }
+    let voice_for_engine = state.voice.clone();
+    let model_id = spec.id.to_string();
+    // `start_epoch` was captured at command entry so a global stop during the
+    // offline engine startup or after it still fails closed.
+    let engine_result = tauri::async_runtime::spawn_blocking(move || {
+        ensure_offline_engine(&voice_for_engine, &model_id, Some(start_epoch))
+    })
+    .await
+    .map_err(|err| format!("Falha ao iniciar o motor offline: {err}"));
+    let endpoint = match engine_result {
+        Ok(Ok(endpoint)) => endpoint,
+        Ok(Err(err)) => {
+            if state.voice.capture_epoch_changed(start_epoch)
+                || is_private_mode(&state)
+                || foreground_excluded(&state)
+            {
+                stop_offline_engine(&state.voice);
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
+    // Re-check privacy/global-stop/excluded/settings after the engine start
+    // await so a private-mode toggle, global stop or settings change while
+    // starting fails closed and stops any engine that was just started.
+    if is_private_mode(&state) {
+        stop_offline_engine(&state.voice);
+        return Err(VOICE_PRIVATE_ERROR.to_string());
+    }
+    if state.voice.capture_epoch_changed(start_epoch) {
+        stop_offline_engine(&state.voice);
+        return Err(VOICE_CAPTURE_CANCELLED_ERROR.to_string());
+    }
+    if foreground_excluded(&state) {
+        stop_offline_engine(&state.voice);
+        return Err(VOICE_EXCLUDED_ERROR.to_string());
+    }
+    let current = read_voice_settings(&state.privacy);
+    if current.mode != VOICE_MODE_OFFLINE || current.offline_model != spec.id {
+        stop_offline_engine(&state.voice);
+        return Err(VOICE_OFFLINE_SETTINGS_CHANGED_ERROR.to_string());
+    }
+    let (port, inference_path) = endpoint;
+    start_voice_capture_with_backend(
+        &app,
+        &state,
+        VoiceBackend::Offline {
+            port,
+            inference_path,
+        },
+        current.partial_enabled,
+        Some(start_epoch),
+    )
 }
 
 #[tauri::command]
@@ -7188,12 +10998,43 @@ mod tests {
             excluded_processes: vec!["Notepad.exe".to_string()],
             auto_replan: true,
             onboarding_completed: true,
+            permissions: AgentPermissions {
+                allowed_monitor: Some("primary".to_string()),
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "Code.EXE".to_string(),
+                    title: Some("Projeto".to_string()),
+                }],
+            },
+            voice: VoiceSettings {
+                mode: "offline".to_string(),
+                offline_model: "turbo".to_string(),
+                partial_enabled: true,
+            },
         };
         save_settings_to_path(&path, &settings).unwrap();
         let loaded = load_settings_from_path(&path);
         assert_eq!(loaded.excluded_processes, vec!["notepad.exe"]);
         assert!(loaded.auto_replan);
         assert!(loaded.onboarding_completed);
+        assert_eq!(
+            loaded.voice,
+            VoiceSettings {
+                mode: "offline".to_string(),
+                offline_model: "turbo".to_string(),
+                partial_enabled: true,
+            }
+        );
+        assert_eq!(
+            loaded.permissions.allowed_monitor.as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
+            loaded.permissions.allowed_targets,
+            vec![AllowedTarget {
+                process_name: "code.exe".to_string(),
+                title: Some("Projeto".to_string()),
+            }]
+        );
 
         std::fs::write(
             &path,
@@ -7207,6 +11048,18 @@ mod tests {
             !loaded.onboarding_completed,
             "legacy JSON missing onboardingCompleted must default to false"
         );
+        assert_eq!(loaded.permissions, AgentPermissions::default());
+        assert_eq!(loaded.voice, VoiceSettings::default());
+
+        std::fs::write(
+            &path,
+            r#"{"voice":{"mode":"bogus","offlineModel":"giant","partialEnabled":true}}"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(loaded.voice.mode, "api");
+        assert_eq!(loaded.voice.offline_model, "base");
+        assert!(loaded.voice.partial_enabled);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             load_settings_from_path(&dir.join("missing.json")).excluded_processes,
@@ -7894,6 +11747,7 @@ mod tests {
         let preview = tauri::async_runtime::block_on(capture_screen_preview_impl(
             None,
             None,
+            None,
             Some(1280),
             Some(78),
         ))
@@ -8299,6 +12153,8 @@ mod tests {
             excluded_processes: Mutex::new(excluded),
             auto_replan: Mutex::new(false),
             onboarding_completed: Mutex::new(false),
+            permissions: Mutex::new(AgentPermissions::default()),
+            voice: Mutex::new(VoiceSettings::default()),
             settings_path: PathBuf::new(),
         };
         let banking = ExternalTarget::for_test_with_process(1, 42, "Bank", "bankingapp.exe");
@@ -9457,6 +13313,9 @@ mod tests {
         use mda_provider::stt::{SttKeySource, SttProvider};
 
         let state = AppState::default();
+        // Force API mode so the test does not depend on the local settings file
+        // or downloaded offline assets.
+        *state.privacy.voice.lock().unwrap() = VoiceSettings::default();
         let mut config = SttConfig {
             provider: SttProvider::OpenAI,
             url: mda_provider::stt::DEFAULT_OPENAI_STT_URL.to_string(),
@@ -9555,5 +13414,1840 @@ mod tests {
         assert_eq!(transcript_value["text"], "oi");
         assert_eq!(transcript_value["isFinal"], true);
         assert!(transcript_value["error"].is_null());
+    }
+
+    #[test]
+    fn voice_settings_normalize_lenient_and_strict() {
+        let lenient = normalize_voice_settings_lenient(&VoiceSettings {
+            mode: " OFFLINE ".to_string(),
+            offline_model: "TURBO".to_string(),
+            partial_enabled: true,
+        });
+        assert_eq!(lenient.mode, "offline");
+        assert_eq!(lenient.offline_model, "turbo");
+        assert!(lenient.partial_enabled);
+
+        let fallback = normalize_voice_settings_lenient(&VoiceSettings {
+            mode: "weird".to_string(),
+            offline_model: "giant".to_string(),
+            partial_enabled: false,
+        });
+        assert_eq!(fallback, VoiceSettings::default());
+
+        let strict =
+            normalize_voice_settings_strict(" Offline ", " SMALL ", true).expect("valid settings");
+        assert_eq!(strict.mode, "offline");
+        assert_eq!(strict.offline_model, "small");
+        assert!(strict.partial_enabled);
+        let api = normalize_voice_settings_strict("api", "base", false).expect("valid api");
+        assert_eq!(api, VoiceSettings::default());
+        assert!(normalize_voice_settings_strict("local", "base", false).is_err());
+        assert!(normalize_voice_settings_strict("api", "giant", false).is_err());
+        assert!(normalize_voice_settings_strict("api", "", false).is_err());
+    }
+
+    #[test]
+    fn voice_settings_view_reports_models_and_offline_detail() {
+        let offline = VoiceSettings {
+            mode: "offline".to_string(),
+            offline_model: "small".to_string(),
+            partial_enabled: true,
+        };
+        let missing_model = build_voice_settings_view(&offline, true, |_| false);
+        assert_eq!(missing_model.mode, "offline");
+        assert_eq!(missing_model.offline_model, "small");
+        assert!(missing_model.partial_enabled);
+        assert!(missing_model.engine_ready);
+        assert_eq!(missing_model.models.len(), 3);
+        let ids: Vec<&str> = missing_model
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["base", "small", "turbo"]);
+        let sizes: Vec<u32> = missing_model.models.iter().map(|m| m.size_mb).collect();
+        assert_eq!(sizes, vec![60, 190, 574]);
+        assert!(missing_model.models.iter().all(|model| !model.downloaded));
+        assert!(missing_model.detail.contains("Modelo offline não baixado"));
+        assert!(missing_model.models[0].label.contains("rápido"));
+        assert!(missing_model.models[2].label.contains("GPU"));
+
+        let engine_missing = build_voice_settings_view(&offline, false, |spec| spec.id == "small");
+        assert!(!engine_missing.engine_ready);
+        assert!(engine_missing.models[1].downloaded);
+        assert!(!engine_missing.models[0].downloaded);
+        assert!(engine_missing.detail.contains("Motor offline ausente"));
+
+        let ready = build_voice_settings_view(&offline, true, |spec| spec.id == "small");
+        assert!(ready.engine_ready);
+        assert!(ready.detail.contains("Voz offline pronta"));
+        assert!(ready.detail.contains("Small"));
+
+        let api = build_voice_settings_view(&VoiceSettings::default(), false, |_| false);
+        assert_eq!(api.mode, "api");
+        assert_eq!(api.offline_model, "base");
+        assert!(!api.partial_enabled);
+        assert!(api.detail.contains("Modo API"));
+    }
+
+    #[test]
+    fn voice_offline_readiness_reports_missing_model_engine_and_ready() {
+        let spec = offline_model_spec_or_default("base");
+        let missing_model = voice_offline_readiness(spec, true, false);
+        assert!(!missing_model.configured);
+        assert_eq!(
+            missing_model.config_error.as_deref(),
+            Some(VOICE_OFFLINE_MODEL_MISSING_ERROR)
+        );
+        assert!(missing_model.idle_detail.contains("Voz offline pronta"));
+
+        let missing_engine = voice_offline_readiness(spec, false, true);
+        assert!(!missing_engine.configured);
+        assert_eq!(
+            missing_engine.config_error.as_deref(),
+            Some(VOICE_OFFLINE_ENGINE_MISSING_ERROR)
+        );
+
+        let ready = voice_offline_readiness(spec, true, true);
+        assert!(ready.configured);
+        assert_eq!(ready.config_error, None);
+        assert!(ready.idle_detail.contains("Voz offline pronta"));
+        assert!(ready.idle_detail.contains("Base"));
+
+        if !cfg!(windows) {
+            let unavailable = voice_offline_readiness(spec, true, true);
+            assert!(!unavailable.configured);
+            assert_eq!(
+                unavailable.config_error.as_deref(),
+                Some(VOICE_OFFLINE_UNAVAILABLE_ERROR)
+            );
+        }
+    }
+
+    #[test]
+    fn voice_status_snapshot_offline_reports_local_provider() {
+        use mda_provider::stt::{SttKeySource, SttProvider};
+
+        let state = AppState::default();
+        *state.privacy.voice.lock().unwrap() = VoiceSettings {
+            mode: "offline".to_string(),
+            offline_model: "base".to_string(),
+            partial_enabled: true,
+        };
+        let config = SttConfig {
+            provider: SttProvider::OpenAI,
+            url: mda_provider::stt::DEFAULT_OPENAI_STT_URL.to_string(),
+            model: mda_provider::stt::DEFAULT_OPENAI_STT_MODEL.to_string(),
+            api_key: None,
+            key_source: SttKeySource::Missing,
+        };
+        let status = voice_status_snapshot(&state, &config);
+        assert_eq!(status.stt_provider, "offline");
+        assert_eq!(status.stt_source, "local");
+        assert_eq!(status.max_duration_ms, MAX_VOICE_DURATION_MS);
+        assert_eq!(status.status, "idle");
+        let base = voice_data_dir();
+        let spec = offline_model_spec_or_default("base");
+        let readiness = voice_offline_readiness(
+            spec,
+            voice_engine_ready_in(&base),
+            voice_model_downloaded_in(&base, spec),
+        );
+        assert_eq!(status.stt_configured, readiness.configured);
+        if !readiness.configured {
+            assert_eq!(status.detail, readiness.config_error.unwrap_or_default());
+        }
+    }
+
+    #[test]
+    fn voice_settings_and_model_contracts_serialize_camel_case() {
+        let view = build_voice_settings_view(&VoiceSettings::default(), true, |_| false);
+        let value = serde_json::to_value(&view).unwrap();
+        for key in [
+            "mode",
+            "offlineModel",
+            "partialEnabled",
+            "engineReady",
+            "models",
+            "detail",
+        ] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(value.get("offline_model").is_none());
+        assert!(value.get("engine_ready").is_none());
+        assert_eq!(value["models"][0]["id"], "base");
+        assert_eq!(value["models"][0]["sizeMb"], 60);
+        assert_eq!(value["models"][0]["downloaded"], false);
+
+        let outcome = VoiceModelOutcome {
+            status: "downloaded".to_string(),
+            model: "base".to_string(),
+            message: "ok".to_string(),
+            downloaded_bytes: 10,
+            duration_ms: 20,
+        };
+        let outcome_value = serde_json::to_value(&outcome).unwrap();
+        for key in [
+            "status",
+            "model",
+            "message",
+            "downloadedBytes",
+            "durationMs",
+        ] {
+            assert!(outcome_value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(outcome_value.get("downloaded_bytes").is_none());
+
+        let progress = VoiceModelProgress {
+            model: "turbo".to_string(),
+            stage: "model".to_string(),
+            downloaded_bytes: 5,
+            total_bytes: 10,
+            percent: 50,
+            message: "Baixando".to_string(),
+            error: None,
+        };
+        let progress_value = serde_json::to_value(&progress).unwrap();
+        for key in [
+            "model",
+            "stage",
+            "downloadedBytes",
+            "totalBytes",
+            "percent",
+            "message",
+            "error",
+        ] {
+            assert!(progress_value.get(key).is_some(), "missing key {key}");
+        }
+        assert_eq!(progress_value["percent"], 50);
+        assert!(progress_value["error"].is_null());
+        assert!(progress_value.get("downloaded_bytes").is_none());
+    }
+
+    #[test]
+    fn voice_model_progress_percent_and_throttle_helpers() {
+        assert_eq!(download_percent(0, 100), 0);
+        assert_eq!(download_percent(25, 100), 25);
+        assert_eq!(download_percent(100, 100), 100);
+        assert_eq!(download_percent(150, 100), 100);
+        assert_eq!(download_percent(10, 0), 0);
+
+        assert!(voice_model_progress_due(0, None));
+        assert!(voice_model_progress_due(200, Some(0)));
+        assert!(!voice_model_progress_due(199, Some(0)));
+        assert!(voice_model_progress_due(1000, Some(800)));
+        assert!(!voice_model_progress_due(900, Some(800)));
+    }
+
+    #[test]
+    fn voice_download_registration_is_single_flight_and_cancellable() {
+        let voice = Arc::new(VoiceState::default());
+        let registration = VoiceDownloadRegistration::begin(voice.clone()).expect("first begins");
+        assert_eq!(
+            VoiceDownloadRegistration::begin(voice.clone())
+                .err()
+                .as_deref(),
+            Some(VOICE_DOWNLOAD_IN_PROGRESS_ERROR)
+        );
+        let cancel = registration.cancel_flag();
+        assert!(!cancel.load(Ordering::SeqCst));
+        cancel_voice_download(&voice);
+        assert!(cancel.load(Ordering::SeqCst));
+        drop(registration);
+        assert!(voice.download.lock().unwrap().is_none());
+        let second = VoiceDownloadRegistration::begin(voice.clone()).expect("slot cleared");
+        assert!(!second.cancel_flag().load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn voice_partial_scheduling_snapshot_and_dedupe() {
+        assert!(!voice_partial_due(899, None, 20_000, 0));
+        assert!(!voice_partial_due(900, None, 11_199, 0));
+        assert!(voice_partial_due(900, None, 14_400, 0));
+        assert!(!voice_partial_due(1_799, Some(900), 30_000, 14_400));
+        assert!(voice_partial_due(1_800, Some(900), 30_000, 14_400));
+        assert!(!voice_partial_due(1_800, Some(900), 25_599, 14_400));
+        assert!(voice_partial_due(1_800, Some(900), 25_600, 14_400));
+
+        let samples: Vec<i16> = (0..300_000).map(|i| (i % 1000) as i16).collect();
+        let snapshot = voice_partial_snapshot(&samples);
+        assert_eq!(snapshot.len(), VOICE_PARTIAL_MAX_SAMPLES);
+        assert_eq!(VOICE_PARTIAL_MAX_SAMPLES, 240_000);
+        assert_eq!(snapshot[0], 0);
+        assert_eq!(snapshot[239_999], 999);
+        let short = voice_partial_snapshot(&samples[..100]);
+        assert_eq!(short.len(), 100);
+
+        assert!(!voice_partial_text_is_new("", ""));
+        assert!(!voice_partial_text_is_new("   ", ""));
+        assert!(!voice_partial_text_is_new(" olá ", "olá"));
+        assert!(voice_partial_text_is_new("olá mundo", "olá"));
+    }
+
+    #[test]
+    fn voice_partial_slot_keeps_latest_snapshot_and_stop_clears_pending() {
+        let shared = VoicePartialShared::new();
+        voice_partial_submit(&shared, vec![1, 2, 3]);
+        voice_partial_submit(&shared, vec![4, 5]);
+        assert_eq!(voice_partial_take(&shared), Some(vec![4, 5]));
+
+        // While stopped no snapshot is published and pending is dropped.
+        voice_partial_submit(&shared, vec![6]);
+        voice_partial_stop(&shared);
+        assert!(voice_partial_is_stopped(&shared));
+        assert!(shared.state.lock().unwrap().pending.is_none());
+        assert_eq!(voice_partial_take(&shared), None);
+        voice_partial_submit(&shared, vec![7]);
+        assert!(shared.state.lock().unwrap().pending.is_none());
+
+        assert!(voice_partial_should_abort(true, false, false, true));
+        assert!(voice_partial_should_abort(false, true, false, true));
+        assert!(voice_partial_should_abort(false, false, true, true));
+        assert!(voice_partial_should_abort(false, false, false, false));
+        assert!(!voice_partial_should_abort(false, false, false, true));
+    }
+
+    #[test]
+    fn voice_engine_args_threads_tail_and_lookup() {
+        let args = whisper_server_args(
+            Path::new(r"C:\models\ggml-base-q5_1.bin"),
+            9123,
+            4,
+            "/inference-0123456789abcdef",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-m",
+                r"C:\models\ggml-base-q5_1.bin",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9123",
+                "--inference-path",
+                "/inference-0123456789abcdef",
+                "-l",
+                "pt",
+                "-nt",
+                "-t",
+                "4",
+            ]
+        );
+        assert_eq!(voice_engine_thread_count(0), 1);
+        assert_eq!(voice_engine_thread_count(2), 2);
+        assert_eq!(voice_engine_thread_count(32), 4);
+
+        let mut buffer = Vec::new();
+        push_bounded_tail(&mut buffer, b"abcdef", 4);
+        assert_eq!(buffer, b"cdef");
+        push_bounded_tail(&mut buffer, b"gh", 4);
+        assert_eq!(buffer, b"efgh");
+        push_bounded_tail(&mut buffer, b"0123456789", 4);
+        assert_eq!(buffer, b"6789");
+
+        let dir = std::env::temp_dir().join(format!(
+            "mda-voice-engine-lookup-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let base = dir.join("voice");
+        assert!(find_whisper_server_exe_in(&base).is_none());
+        assert!(!voice_engine_ready_in(&base));
+        let spec = offline_model_spec_or_default("base");
+        assert!(!voice_model_downloaded_in(&base, spec));
+        let release = base.join("engine").join("Release");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join(WHISPER_SERVER_EXE), b"stub").unwrap();
+        assert_eq!(
+            find_whisper_server_exe_in(&base),
+            Some(release.join(WHISPER_SERVER_EXE))
+        );
+        assert!(voice_engine_ready_in(&base));
+        let nested_base = dir.join("voice2");
+        let nested = nested_base.join("engine").join("bin");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join(WHISPER_SERVER_EXE), b"stub").unwrap();
+        assert!(voice_engine_ready_in(&nested_base));
+        let model_path = voice_model_path_in(&base, spec);
+        std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        std::fs::write(&model_path, b"wrong-size").unwrap();
+        assert!(!voice_model_downloaded_in(&base, spec));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_native_prompt_keeps_slash_command_first_and_bounds_context() {
+        let command = build_ocm_slash_command("orchestrate", Some("corrigir build")).unwrap();
+        assert_eq!(command, "/orchestrate corrigir build");
+        assert_eq!(build_opencode_native_prompt(&command, None), command);
+        assert_eq!(build_opencode_native_prompt(&command, Some("   ")), command);
+
+        let long_goal = "g".repeat(400);
+        let input = ScreenContextInput {
+            private_mode: false,
+            excluded_foreground: false,
+            mode: "drive".to_string(),
+            foreground_title: Some("Segredo DEEPSEEK_API_KEY=sk-1234567890abcdef".to_string()),
+            foreground_process: Some("opencode.exe".to_string()),
+            plan: Some(ScreenContextPlan {
+                plan_id: 7,
+                goal: long_goal,
+                total_steps: 3,
+                executed_steps: 1,
+            }),
+            perception_running: true,
+            perception_monitor_id: Some("monitor-1".to_string()),
+            mcp_url: Some("http://127.0.0.1:8765/mcp".to_string()),
+            mcp_available: Some(true),
+        };
+        let context = build_screen_context(&input).expect("context");
+        assert!(context.chars().count() <= OPENCODE_NATIVE_CONTEXT_MAX_CHARS);
+        assert!(context.contains("Modo de execução: drive."));
+        assert!(
+            context.contains("Janela em foco: \"Segredo DEEPSEEK_API_KEY=***\" (opencode.exe).")
+        );
+        assert!(!context.contains("sk-1234567890abcdef"));
+        assert!(context.contains("Último plano: id 7"));
+        assert!(context.contains("3 passos, 1 executados"));
+        assert!(context.contains("Percepção contínua ativa (monitor monitor-1)."));
+        assert!(context.contains("Servidor MCP local: http://127.0.0.1:8765/mcp."));
+        assert!(context.contains(
+            "Ferramentas MCP locais do MultiDive disponíveis para observar/agir na tela."
+        ));
+        assert!(context.contains(
+            "Para observar ou agir na tela, use as ferramentas MCP locais do MultiDive quando configuradas."
+        ));
+
+        let prompt = build_opencode_native_prompt(&command, Some(&context));
+        assert!(prompt.starts_with("/orchestrate corrigir build"));
+        assert!(prompt.contains("\n\nContexto atual da tela (MultiDive):\n"));
+        let marker_index = prompt.find("Contexto atual da tela").unwrap();
+        assert!(prompt[..marker_index].contains("/orchestrate corrigir build"));
+        assert!(prompt[marker_index..].contains("Modo de execução: drive."));
+        assert!(prompt[marker_index..].contains("Último plano: id 7"));
+    }
+
+    #[test]
+    fn opencode_native_mcp_note_is_not_labeled_as_screen_context() {
+        let command = "/plan algo";
+        let note = "Ferramentas MCP locais do MultiDive disponíveis para observar/agir na tela.";
+        let prompt = build_opencode_native_prompt_with_mcp(command, None, Some(note));
+        assert!(prompt.starts_with(command));
+        assert!(prompt.contains(note));
+        assert!(!prompt.contains("Contexto atual da tela"));
+
+        let context = "Modo de execução: preview.";
+        let prompt_with_context =
+            build_opencode_native_prompt_with_mcp(command, Some(context), Some(note));
+        assert!(prompt_with_context.starts_with(command));
+        assert!(prompt_with_context.contains("Contexto atual da tela (MultiDive):"));
+        assert!(prompt_with_context.contains(context));
+        assert!(!prompt_with_context.contains(note));
+
+        let without_note = build_opencode_native_prompt_with_mcp(command, None, None);
+        assert_eq!(without_note, command);
+    }
+
+    #[test]
+    fn opencode_native_context_omits_private_excluded_and_missing_target() {
+        let base = ScreenContextInput {
+            private_mode: false,
+            excluded_foreground: false,
+            mode: "preview".to_string(),
+            foreground_title: None,
+            foreground_process: None,
+            plan: None,
+            perception_running: false,
+            perception_monitor_id: None,
+            mcp_url: None,
+            mcp_available: None,
+        };
+        assert!(build_screen_context(&ScreenContextInput {
+            private_mode: true,
+            ..base.clone()
+        })
+        .is_none());
+        assert!(build_screen_context(&ScreenContextInput {
+            excluded_foreground: true,
+            ..base.clone()
+        })
+        .is_none());
+
+        let context = build_screen_context(&base).expect("minimal context");
+        assert!(context.contains("Modo de execução: preview."));
+        assert!(!context.contains("Janela em foco"));
+        assert!(context.chars().count() <= OPENCODE_NATIVE_CONTEXT_MAX_CHARS);
+
+        let blank_target = ScreenContextInput {
+            foreground_title: Some("   ".to_string()),
+            foreground_process: Some("opencode.exe".to_string()),
+            ..base
+        };
+        let context = build_screen_context(&blank_target).expect("context without title");
+        assert!(!context.contains("Janela em foco"));
+        assert!(context.contains("Para observar ou agir na tela"));
+    }
+
+    #[test]
+    fn opencode_native_output_capture_is_bounded_and_redacted() {
+        let mut capture = BoundedCapture::new(5);
+        capture.push(b"abc");
+        capture.push(b"defgh");
+        assert_eq!(capture.into_bytes(), b"abcde".to_vec());
+
+        let mut empty_capture = BoundedCapture::new(0);
+        empty_capture.push(b"abc");
+        assert!(empty_capture.into_bytes().is_empty());
+
+        let mut source = vec![b'x'; OPENCODE_NATIVE_MAX_CAPTURE_BYTES + 50_000];
+        source.extend_from_slice(&[b'y'; 100]);
+        let drained = drain_bounded_reader(
+            std::io::Cursor::new(source),
+            OPENCODE_NATIVE_MAX_CAPTURE_BYTES,
+        );
+        assert_eq!(drained.len(), OPENCODE_NATIVE_MAX_CAPTURE_BYTES);
+        assert!(drained.iter().all(|byte| *byte == b'x'));
+
+        let raw = format!(
+            "inicio sk-abcdef1234567890 {}",
+            "z".repeat(OPENCODE_NATIVE_MAX_OUTPUT_CHARS + 500)
+        );
+        let formatted = format_opencode_native_output(&raw);
+        assert!(!formatted.contains("sk-abcdef1234567890"));
+        assert!(formatted.contains("sk-***"));
+        assert!(formatted.chars().count() <= OPENCODE_NATIVE_MAX_OUTPUT_CHARS);
+        assert!(formatted.ends_with('…'));
+    }
+
+    #[test]
+    fn opencode_native_status_messages_and_outcome_mapping() {
+        assert_eq!(opencode_native_status(false, false, Some(0)), "executed");
+        assert_eq!(opencode_native_status(false, false, Some(2)), "failed");
+        assert_eq!(opencode_native_status(false, false, None), "failed");
+        assert_eq!(opencode_native_status(false, true, Some(0)), "timed_out");
+        assert_eq!(opencode_native_status(true, true, Some(0)), "cancelled");
+        assert_eq!(
+            opencode_native_message("executed", Some(0)),
+            "OpenCode concluiu a execução (código 0)."
+        );
+        assert_eq!(
+            opencode_native_message("failed", Some(3)),
+            "OpenCode retornou código 3."
+        );
+        assert_eq!(
+            opencode_native_message("timed_out", None),
+            "OpenCode excedeu o tempo limite (120 s) e foi encerrado."
+        );
+        assert_eq!(
+            opencode_native_message("cancelled", None),
+            "Execução do OpenCode cancelada."
+        );
+
+        let result = OpenCodeNativeProcessResult {
+            exit_code: Some(0),
+            stdout: "ok Bearer supersecrettoken123".to_string(),
+            stderr: "erro sk-abcdef1234567890".to_string(),
+            cancelled: false,
+            timed_out: false,
+        };
+        let outcome = build_opencode_native_outcome(
+            "opencode run /plan segredo sk-abcdef1234567890",
+            42,
+            true,
+            Some("Contexto da tela omitido: o app em foco está na lista de exclusões."),
+            result,
+        );
+        assert_eq!(outcome.status, "executed");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert_eq!(outcome.duration_ms, 42);
+        assert!(outcome.screen_context_included);
+        assert!(!outcome.cancelled && !outcome.timed_out);
+        assert!(!outcome.command_preview.contains("sk-abcdef1234567890"));
+        assert!(outcome.command_preview.chars().count() <= 160);
+        assert!(outcome.stdout.contains("Bearer ***"));
+        assert!(!outcome.stdout.contains("supersecrettoken123"));
+        assert!(!outcome.stderr.contains("sk-abcdef1234567890"));
+        assert!(outcome
+            .message
+            .starts_with("OpenCode concluiu a execução (código 0)."));
+        assert!(outcome.message.contains("lista de exclusões"));
+
+        let value = serde_json::to_value(&outcome).unwrap();
+        for key in [
+            "status",
+            "commandPreview",
+            "exitCode",
+            "stdout",
+            "stderr",
+            "durationMs",
+            "cancelled",
+            "timedOut",
+            "screenContextIncluded",
+            "message",
+        ] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(value.get("command_preview").is_none());
+        assert!(value.get("screen_context_included").is_none());
+        assert_eq!(value["screenContextIncluded"], true);
+
+        let cancelled = build_opencode_native_outcome(
+            "preview",
+            5,
+            false,
+            None,
+            OpenCodeNativeProcessResult {
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: true,
+                timed_out: true,
+            },
+        );
+        assert_eq!(cancelled.status, "cancelled");
+        assert!(cancelled.cancelled && cancelled.timed_out);
+        assert_eq!(cancelled.exit_code, Some(1));
+
+        let timed = build_opencode_native_outcome(
+            "preview",
+            5,
+            false,
+            None,
+            OpenCodeNativeProcessResult {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: false,
+                timed_out: true,
+            },
+        );
+        assert_eq!(timed.status, "timed_out");
+        assert_eq!(timed.exit_code, None);
+        assert!(timed.timed_out);
+        assert!(timed.message.contains("tempo limite"));
+
+        let failed = build_opencode_native_outcome(
+            "preview",
+            5,
+            false,
+            None,
+            OpenCodeNativeProcessResult {
+                exit_code: Some(7),
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: false,
+                timed_out: false,
+            },
+        );
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.message, "OpenCode retornou código 7.");
+
+        assert!(
+            opencode_native_spawn_error("program not found").starts_with(
+                "Falha ao iniciar o OpenCode (instale o CLI ou defina MDA_OPENCODE_BIN): "
+            )
+        );
+    }
+
+    #[test]
+    fn opencode_native_single_flight_guard_and_cancel() {
+        let shared = Arc::new(OpenCodeNativeState::default());
+        let registration = OpenCodeNativeRegistration::begin(shared.clone()).unwrap();
+        let cancel = registration.cancel_flag();
+        assert!(!cancel.load(Ordering::SeqCst));
+        let err = OpenCodeNativeRegistration::begin(shared.clone())
+            .err()
+            .expect("second run must fail");
+        assert_eq!(
+            err,
+            "Já existe uma tarefa do OpenCode em execução. Aguarde ou use a parada global."
+        );
+        cancel.store(true, Ordering::SeqCst);
+        assert!(cancel.load(Ordering::SeqCst));
+        drop(registration);
+        let second = OpenCodeNativeRegistration::begin(shared).unwrap();
+        assert!(!second.cancel_flag().load(Ordering::SeqCst));
+        drop(second);
+
+        let state = AppState::default();
+        let state_registration =
+            OpenCodeNativeRegistration::begin(state.opencode_native.clone()).unwrap();
+        cancel_opencode_native(&state);
+        assert!(state_registration.cancel_flag().load(Ordering::SeqCst));
+        drop(state_registration);
+        let after = OpenCodeNativeRegistration::begin(state.opencode_native.clone()).unwrap();
+        assert!(!after.cancel_flag().load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn opencode_native_program_resolution_and_preview() {
+        assert_eq!(
+            mda_ocm::resolve_program_with(None, &[], None, &[], "opencode").program,
+            PathBuf::from("opencode")
+        );
+        assert_eq!(
+            mda_ocm::resolve_program_with(Some("   "), &[], None, &[], "opencode").program,
+            PathBuf::from("opencode")
+        );
+        assert_eq!(
+            mda_ocm::resolve_program_with(
+                Some("  C:\\tools\\opencode.exe  "),
+                &[],
+                None,
+                &[],
+                "opencode"
+            )
+            .program,
+            PathBuf::from("C:\\tools\\opencode.exe")
+        );
+        assert_eq!(
+            opencode_program_display_name(Path::new("C:\\tools\\opencode.exe")),
+            "opencode.exe"
+        );
+        assert_eq!(
+            opencode_native_command_preview(
+                Path::new("C:\\tools\\opencode.exe"),
+                "/plan algo",
+                false
+            ),
+            "opencode.exe run /plan algo"
+        );
+        assert_eq!(
+            opencode_native_command_preview(Path::new("opencode"), "/plan algo", true),
+            "opencode run /plan algo …"
+        );
+    }
+
+    #[test]
+    fn opencode_runtime_status_detail_and_version_line_helpers() {
+        let ready = build_opencode_runtime_status(
+            true,
+            true,
+            true,
+            Some("2.5.1".to_string()),
+            Some("0.12.0".to_string()),
+        );
+        assert_eq!(ready.detail, "OpenCode e OCM prontos.");
+        assert!(ready.npm_available && ready.opencode_available && ready.ocm_available);
+
+        let missing_both = build_opencode_runtime_status(true, false, false, None, None);
+        assert_eq!(
+            missing_both.detail,
+            "OpenCode e OCM não encontrados — clique em Instalar."
+        );
+        assert!(missing_both.opencode_version.is_none());
+
+        let missing_ocm = build_opencode_runtime_status(true, true, false, None, None);
+        assert_eq!(
+            missing_ocm.detail,
+            "OCM não encontrado — clique em Instalar."
+        );
+        let missing_opencode = build_opencode_runtime_status(true, false, true, None, None);
+        assert_eq!(
+            missing_opencode.detail,
+            "OpenCode não encontrado — clique em Instalar."
+        );
+        let no_npm = build_opencode_runtime_status(false, true, true, None, None);
+        assert_eq!(no_npm.detail, "npm não encontrado no PATH.");
+        let no_npm_missing = build_opencode_runtime_status(false, false, false, None, None);
+        assert!(no_npm_missing
+            .detail
+            .starts_with("OpenCode e OCM não encontrados — clique em Instalar."));
+        assert!(no_npm_missing
+            .detail
+            .contains("npm não encontrado no PATH."));
+
+        let value = serde_json::to_value(&ready).unwrap();
+        for key in [
+            "npmAvailable",
+            "opencodeAvailable",
+            "ocmAvailable",
+            "opencodeVersion",
+            "ocmVersion",
+            "detail",
+        ] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(value.get("npm_available").is_none());
+
+        assert_eq!(
+            first_version_line("  opencode 2.5.1  \nsecond", ""),
+            Some("opencode 2.5.1".to_string())
+        );
+        assert_eq!(
+            first_version_line("", "\n  ocm 0.12.0\n"),
+            Some("ocm 0.12.0".to_string())
+        );
+        assert_eq!(first_version_line("  \n\t\n", ""), None);
+        let redacted = first_version_line("token sk-abcdef1234567890", "").unwrap();
+        assert!(!redacted.contains("sk-abcdef1234567890"));
+        assert!(redacted.contains("sk-***"));
+        let long = "v".repeat(VERSION_LINE_MAX_CHARS + 50);
+        let bounded = first_version_line(&long, "").unwrap();
+        assert!(bounded.chars().count() <= VERSION_LINE_MAX_CHARS);
+        assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn opencode_install_pins_versions_and_recomputes_remaining_ttl() {
+        assert_eq!(OPENCODE_CLI_VERSION, "2.5.1");
+        assert_eq!(OPENCODE_MASTER_VERSION, "0.12.0");
+        assert_eq!(
+            OPENCODE_INSTALL_ARGS,
+            &[
+                "install",
+                "-g",
+                "@opencode/cli@2.5.1",
+                "opencode-master@0.12.0"
+            ][..]
+        );
+        assert_eq!(
+            remaining_install_approval_ms(1_000, 1_500),
+            OPENCODE_INSTALL_APPROVAL_TTL_MS - 500
+        );
+        assert_eq!(
+            remaining_install_approval_ms(1_000, 1_000 + OPENCODE_INSTALL_APPROVAL_TTL_MS),
+            0
+        );
+        assert_eq!(remaining_install_approval_ms(1_000, 9_999_999), 0);
+        let executed = install_status_message("executed", Some(0));
+        assert!(executed.contains("2.5.1"), "{executed}");
+        assert!(executed.contains("0.12.0"), "{executed}");
+    }
+
+    #[test]
+    fn opencode_install_approval_nonce_ttl_single_use_and_debug_redaction() {
+        let ocm = OcmState::default();
+        let now = 1_000u64;
+        let decision = evaluate_install_approval(&ocm, None, now).unwrap();
+        let token = match decision {
+            InstallApprovalDecision::ApprovalRequired {
+                nonce,
+                expires_in_ms,
+            } => {
+                assert_eq!(expires_in_ms, OPENCODE_INSTALL_APPROVAL_TTL_MS);
+                assert_eq!(nonce.len(), 32);
+                assert!(nonce.chars().all(|ch| ch.is_ascii_hexdigit()));
+                nonce
+            }
+            other => panic!("expected approval required, got {other:?}"),
+        };
+        assert!(ocm.pending_install.lock().unwrap().is_some());
+
+        // Wrong token fails and clears the pending nonce.
+        let err = evaluate_install_approval(&ocm, Some("deadbeef"), now + 100).unwrap_err();
+        assert!(err.contains("inválida ou expirada"), "{err}");
+        assert!(ocm.pending_install.lock().unwrap().is_none());
+        // Reusing the original token after the failed attempt is rejected.
+        assert!(evaluate_install_approval(&ocm, Some(&token), now + 200).is_err());
+
+        // Fresh request + matching token consumes the nonce (single use).
+        let decision = evaluate_install_approval(&ocm, Some("   "), now + 300).unwrap();
+        let token = match decision {
+            InstallApprovalDecision::ApprovalRequired { nonce, .. } => nonce,
+            other => panic!("blank token must request approval, got {other:?}"),
+        };
+        let approved = evaluate_install_approval(&ocm, Some(&token), now + 400).unwrap();
+        assert!(matches!(approved, InstallApprovalDecision::Approved));
+        assert!(ocm.pending_install.lock().unwrap().is_none());
+        let replay = evaluate_install_approval(&ocm, Some(&token), now + 500).unwrap_err();
+        assert!(replay.contains("inválida ou expirada"), "{replay}");
+
+        // Expiry boundary: now <= expires_at_ms is accepted, +1 ms is rejected.
+        let issued_at = now + 1_000;
+        let token = match evaluate_install_approval(&ocm, None, issued_at).unwrap() {
+            InstallApprovalDecision::ApprovalRequired { nonce, .. } => nonce,
+            other => panic!("expected approval required, got {other:?}"),
+        };
+        assert!(evaluate_install_approval(
+            &ocm,
+            Some(&token),
+            issued_at + OPENCODE_INSTALL_APPROVAL_TTL_MS + 1
+        )
+        .is_err());
+        let token = match evaluate_install_approval(&ocm, None, issued_at).unwrap() {
+            InstallApprovalDecision::ApprovalRequired { nonce, .. } => nonce,
+            other => panic!("expected approval required, got {other:?}"),
+        };
+        assert!(matches!(
+            evaluate_install_approval(
+                &ocm,
+                Some(&token),
+                issued_at + OPENCODE_INSTALL_APPROVAL_TTL_MS
+            )
+            .unwrap(),
+            InstallApprovalDecision::Approved
+        ));
+
+        let debug = format!(
+            "{:?}",
+            InstallApprovalDecision::ApprovalRequired {
+                nonce: "super-secret-nonce-xyz".to_string(),
+                expires_in_ms: 1000,
+            }
+        );
+        assert!(!debug.contains("super-secret-nonce-xyz"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert_eq!(
+            format!("{:?}", InstallApprovalDecision::Approved),
+            "Approved"
+        );
+    }
+
+    #[test]
+    fn opencode_install_single_flight_cancel_and_outcome_mapping() {
+        let ocm = Arc::new(OcmState::default());
+        let registration = OpenCodeInstallRegistration::begin(ocm.clone()).unwrap();
+        let cancel = registration.cancel_flag();
+        assert!(!cancel.load(Ordering::SeqCst));
+        let err = OpenCodeInstallRegistration::begin(ocm.clone())
+            .err()
+            .expect("concurrent install must be rejected");
+        assert_eq!(err, "Já existe uma instalação em andamento.");
+        cancel.store(true, Ordering::SeqCst);
+        assert!(cancel.load(Ordering::SeqCst));
+        drop(registration);
+        let second = OpenCodeInstallRegistration::begin(ocm).unwrap();
+        assert!(!second.cancel_flag().load(Ordering::SeqCst));
+        drop(second);
+
+        let state = AppState::default();
+        let state_registration = OpenCodeInstallRegistration::begin(state.ocm.clone()).unwrap();
+        cancel_opencode_install(&state);
+        assert!(state_registration.cancel_flag().load(Ordering::SeqCst));
+        drop(state_registration);
+
+        let runtime = build_opencode_runtime_status(true, true, true, None, None);
+        let executed = build_opencode_install_outcome(
+            InstallProcessResult {
+                exit_code: Some(0),
+                stdout: format!(
+                    "inicio sk-abcdef1234567890 {}",
+                    "z".repeat(OPENCODE_INSTALL_MAX_OUTPUT_CHARS + 100)
+                ),
+                stderr: "Bearer supersecrettoken123".to_string(),
+                cancelled: false,
+                timed_out: false,
+            },
+            123,
+            runtime.clone(),
+        );
+        assert_eq!(executed.status, "executed");
+        assert_eq!(
+            executed.message,
+            "OpenCode 2.5.1 e OCM 0.12.0 instalados globalmente via npm. Reabra janelas do OpenCode já abertas, se houver."
+        );
+        assert!(executed.approval_token.is_none());
+        assert!(executed.expires_in_ms.is_none());
+        assert_eq!(executed.exit_code, Some(0));
+        assert_eq!(executed.duration_ms, 123);
+        assert!(!executed.stdout.contains("sk-abcdef1234567890"));
+        assert!(executed.stdout.contains("sk-***"));
+        assert!(executed.stdout.chars().count() <= OPENCODE_INSTALL_MAX_OUTPUT_CHARS);
+        assert!(!executed.stderr.contains("supersecrettoken123"));
+        assert!(executed.stderr.contains("Bearer ***"));
+
+        let failed = build_opencode_install_outcome(
+            InstallProcessResult {
+                exit_code: Some(2),
+                stdout: String::new(),
+                stderr: "npm ERR!".to_string(),
+                cancelled: false,
+                timed_out: false,
+            },
+            10,
+            runtime.clone(),
+        );
+        assert_eq!(failed.status, "failed");
+        assert!(failed.message.contains("código 2"));
+        assert_eq!(failed.exit_code, Some(2));
+
+        let cancelled = build_opencode_install_outcome(
+            InstallProcessResult {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: true,
+                timed_out: true,
+            },
+            10,
+            runtime.clone(),
+        );
+        assert_eq!(cancelled.status, "cancelled");
+        assert_eq!(cancelled.message, "Instalação cancelada.");
+
+        let timed_out = build_opencode_install_outcome(
+            InstallProcessResult {
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                cancelled: false,
+                timed_out: true,
+            },
+            10,
+            runtime.clone(),
+        );
+        assert_eq!(timed_out.status, "timed_out");
+        assert!(timed_out.message.contains("300 s"));
+        assert_eq!(install_status(false, false, Some(0)), "executed");
+        assert_eq!(install_status(false, false, None), "failed");
+
+        let value = serde_json::to_value(&executed).unwrap();
+        for key in [
+            "status",
+            "message",
+            "approvalToken",
+            "expiresInMs",
+            "exitCode",
+            "stdout",
+            "stderr",
+            "durationMs",
+            "runtime",
+        ] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(value.get("approval_token").is_none());
+        assert_eq!(value["runtime"]["npmAvailable"], true);
+
+        let pending = OpenCodeInstallOutcome {
+            status: "approval_required".to_string(),
+            message: "Confirme para instalar OpenCode 2.5.1 e OCM 0.12.0 globalmente via npm."
+                .to_string(),
+            approval_token: Some("super-secret-approval-token".to_string()),
+            expires_in_ms: Some(OPENCODE_INSTALL_APPROVAL_TTL_MS),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: 0,
+            runtime,
+        };
+        let debug = format!("{pending:?}");
+        assert!(!debug.contains("super-secret-approval-token"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert_eq!(pending.status, "approval_required");
+        assert_eq!(
+            pending.expires_in_ms,
+            Some(OPENCODE_INSTALL_APPROVAL_TTL_MS)
+        );
+    }
+
+    #[test]
+    fn agent_permissions_normalize_dedupe_and_drop_invalid() {
+        let raw = AgentPermissions {
+            allowed_monitor: Some("  monitor-1  ".to_string()),
+            allowed_targets: vec![
+                AllowedTarget {
+                    process_name: "  Code.EXE ".to_string(),
+                    title: Some("  Projeto ".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("projeto".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "chrome.exe".to_string(),
+                    title: Some("   ".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "   ".to_string(),
+                    title: None,
+                },
+            ],
+        };
+        let normalized = normalize_agent_permissions_strict(&raw).unwrap();
+        assert_eq!(normalized.allowed_monitor.as_deref(), Some("monitor-1"));
+        assert_eq!(
+            normalized.allowed_targets,
+            vec![
+                AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("Projeto".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "chrome.exe".to_string(),
+                    title: None,
+                },
+            ]
+        );
+        assert_eq!(
+            normalize_agent_permissions_strict(&AgentPermissions {
+                allowed_monitor: Some("   ".to_string()),
+                allowed_targets: vec![],
+            })
+            .unwrap(),
+            AgentPermissions::default()
+        );
+
+        for bad in [
+            AgentPermissions {
+                allowed_monitor: Some("bad\nmonitor".to_string()),
+                allowed_targets: vec![],
+            },
+            AgentPermissions {
+                allowed_monitor: Some("m".repeat(MAX_ALLOWED_MONITOR_CHARS + 1)),
+                allowed_targets: vec![],
+            },
+            AgentPermissions {
+                allowed_monitor: None,
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "bad name".to_string(),
+                    title: None,
+                }],
+            },
+            AgentPermissions {
+                allowed_monitor: None,
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "C:\\app.exe".to_string(),
+                    title: None,
+                }],
+            },
+            AgentPermissions {
+                allowed_monitor: None,
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "p".repeat(MAX_ALLOWED_PROCESS_CHARS + 1),
+                    title: None,
+                }],
+            },
+            AgentPermissions {
+                allowed_monitor: None,
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("bad\u{1}title".to_string()),
+                }],
+            },
+            AgentPermissions {
+                allowed_monitor: None,
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("t".repeat(MAX_ALLOWED_TITLE_CHARS + 1)),
+                }],
+            },
+        ] {
+            assert!(
+                normalize_agent_permissions_strict(&bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        let too_many = AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: (0..=MAX_ALLOWED_TARGETS)
+                .map(|index| AllowedTarget {
+                    process_name: format!("app{index}.exe"),
+                    title: None,
+                })
+                .collect(),
+        };
+        assert!(normalize_agent_permissions_strict(&too_many).is_err());
+
+        // Lenient normalization drops invalid entries and keeps valid ones.
+        let lenient = normalize_agent_permissions_lenient(&AgentPermissions {
+            allowed_monitor: Some("bad\nmonitor".to_string()),
+            allowed_targets: vec![
+                AllowedTarget {
+                    process_name: "Code.EXE".to_string(),
+                    title: Some("  Projeto ".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "bad name".to_string(),
+                    title: None,
+                },
+                AllowedTarget {
+                    process_name: "bad\nname".to_string(),
+                    title: None,
+                },
+                AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("projeto".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "ok.exe".to_string(),
+                    title: Some("".to_string()),
+                },
+            ],
+        });
+        assert!(lenient.allowed_monitor.is_none());
+        assert_eq!(
+            lenient.allowed_targets,
+            vec![
+                AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("Projeto".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "ok.exe".to_string(),
+                    title: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn agent_permissions_load_save_roundtrip_and_backcompat() {
+        let dir = std::env::temp_dir().join(format!(
+            "mda-permissions-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        std::fs::write(
+            &path,
+            r#"{
+                "excludedProcesses": ["notepad.exe"],
+                "autoReplan": true,
+                "permissions": {
+                    "allowedMonitor": "  primary  ",
+                    "allowedTargets": [
+                        {"processName": "Code.EXE", "title": "  Projeto  "},
+                        {"processName": "bad name", "title": null},
+                        {"processName": "bad\nname"},
+                        {"processName": "ok.exe"},
+                        {"processName": "OK.EXE", "title": ""}
+                    ]
+                }
+            }"#,
+        )
+        .unwrap();
+        let loaded = load_settings_from_path(&path);
+        assert_eq!(
+            loaded.permissions.allowed_monitor.as_deref(),
+            Some("primary")
+        );
+        assert_eq!(
+            loaded.permissions.allowed_targets,
+            vec![
+                AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("Projeto".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "ok.exe".to_string(),
+                    title: None,
+                },
+            ]
+        );
+        assert!(loaded.auto_replan);
+
+        // Persisted settings keep the normalized permissions after a save.
+        save_settings_to_path(&path, &loaded).unwrap();
+        let reloaded = load_settings_from_path(&path);
+        assert_eq!(reloaded.permissions, loaded.permissions);
+
+        // Legacy JSON without `permissions` defaults to no restrictions.
+        std::fs::write(&path, r#"{"excludedProcesses":["ok.exe"]}"#).unwrap();
+        let legacy = load_settings_from_path(&path);
+        assert_eq!(legacy.permissions, AgentPermissions::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn permissions_match_process_title_monitor_and_capture_monitor() {
+        let unrestricted = AgentPermissions::default();
+        assert!(permissions_allow_target("notepad.exe", "Doc", &unrestricted).is_ok());
+
+        let perms = AgentPermissions {
+            allowed_monitor: Some("primary".to_string()),
+            allowed_targets: vec![
+                AllowedTarget {
+                    process_name: "code.exe".to_string(),
+                    title: Some("Projeto".to_string()),
+                },
+                AllowedTarget {
+                    process_name: "notepad.exe".to_string(),
+                    title: None,
+                },
+            ],
+        };
+        assert!(permissions_allow_target("CODE.EXE", "  projeto ", &perms).is_ok());
+        assert!(permissions_allow_target("notepad.exe", "Qualquer", &perms).is_ok());
+        let wrong_title = permissions_allow_target("code.exe", "Outro", &perms).unwrap_err();
+        assert!(
+            wrong_title.contains("Configuração › Permissões"),
+            "{wrong_title}"
+        );
+        assert!(permissions_allow_target("code.exe", "", &perms).is_err());
+        let wrong_process = permissions_allow_target("chrome.exe", "Projeto", &perms).unwrap_err();
+        assert!(
+            wrong_process.contains("não está nas permissões"),
+            "{wrong_process}"
+        );
+        assert!(permissions_allow_target("", "Projeto", &perms).is_err());
+
+        let monitors = vec![
+            test_monitor("left", -1920, 0, 1920, 1080, false),
+            test_monitor("primary", 0, 0, 1920, 1080, true),
+        ];
+        assert!(permissions_allow_monitor(&perms, Some((100, 100, 900, 700)), &monitors).is_ok());
+        let disallowed =
+            permissions_allow_monitor(&perms, Some((-1500, 100, -300, 700)), &monitors)
+                .unwrap_err();
+        assert!(disallowed.contains("tela não permitida"), "{disallowed}");
+        assert!(permissions_allow_monitor(&perms, None, &monitors).is_err());
+        let no_monitors =
+            permissions_allow_monitor(&perms, Some((100, 100, 900, 700)), &[]).unwrap_err();
+        assert!(
+            no_monitors.contains("Não foi possível verificar"),
+            "{no_monitors}"
+        );
+        assert!(permissions_allow_monitor(&unrestricted, None, &[]).is_ok());
+
+        // ensure_target_permitted_with only touches monitors when restricted.
+        let code = ExternalTarget::for_test_with_process(1, 42, "Projeto", "code.exe");
+        let chrome = ExternalTarget::for_test_with_process(1, 42, "Projeto", "chrome.exe");
+        let target_only = AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: perms.allowed_targets.clone(),
+        };
+        assert!(ensure_target_permitted_with(&target_only, &code).is_ok());
+        assert!(ensure_target_permitted_with(&target_only, &chrome).is_err());
+
+        assert_eq!(apply_allowed_monitor(None, None).unwrap(), None);
+        assert_eq!(
+            apply_allowed_monitor(Some("  m  "), None).unwrap(),
+            Some("m".to_string())
+        );
+        assert_eq!(
+            apply_allowed_monitor(None, Some(" allowed ")).unwrap(),
+            Some("allowed".to_string())
+        );
+        assert_eq!(
+            apply_allowed_monitor(Some("allowed"), Some("allowed")).unwrap(),
+            Some("allowed".to_string())
+        );
+        let mismatch = apply_allowed_monitor(Some("other"), Some("allowed")).unwrap_err();
+        assert!(mismatch.contains("tela não permitida"), "{mismatch}");
+
+        let primary = PlanMonitor::from_info(&monitors[1]);
+        let left = PlanMonitor::from_info(&monitors[0]);
+        assert_eq!(
+            enforce_allowed_plan_monitor(Some(primary.clone()), &monitors, true, &perms).unwrap(),
+            Some(primary.clone())
+        );
+        assert!(enforce_allowed_plan_monitor(Some(left.clone()), &monitors, true, &perms).is_err());
+        // No target: default to the allowed monitor instead of the primary.
+        let left_perms = AgentPermissions {
+            allowed_monitor: Some("left".to_string()),
+            allowed_targets: vec![],
+        };
+        assert_eq!(
+            enforce_allowed_plan_monitor(Some(primary.clone()), &monitors, false, &left_perms)
+                .unwrap(),
+            Some(left.clone())
+        );
+        assert!(
+            enforce_allowed_plan_monitor(Some(primary), &monitors, false, &{
+                AgentPermissions {
+                    allowed_monitor: Some("gone".to_string()),
+                    allowed_targets: vec![],
+                }
+            })
+            .is_err()
+        );
+        assert_eq!(
+            enforce_allowed_plan_monitor(Some(left), &monitors, true, &unrestricted).unwrap(),
+            Some(PlanMonitor::from_info(&monitors[0]))
+        );
+    }
+
+    #[test]
+    fn permissions_gate_observe_capture_and_perception_helpers() {
+        let code = ExternalTarget::for_test_with_process(1, 42, "Projeto", "code.exe");
+        let chrome = ExternalTarget::for_test_with_process(1, 42, "Projeto", "chrome.exe");
+        let restricted = AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: vec![AllowedTarget {
+                process_name: "code.exe".to_string(),
+                title: Some("Projeto".to_string()),
+            }],
+        };
+        let checker = |permissions: &AgentPermissions, target: &ExternalTarget| {
+            permissions_allow_target(
+                target.process_name().unwrap_or(""),
+                target.title(),
+                permissions,
+            )
+            .is_ok()
+        };
+        let unrestricted = AgentPermissions::default();
+        assert!(!observation_blocked_by_permissions(
+            &unrestricted,
+            Some(&chrome),
+            &[&code],
+            checker
+        ));
+        assert!(observation_blocked_by_permissions(
+            &restricted,
+            None,
+            &[],
+            checker
+        ));
+        assert!(!observation_blocked_by_permissions(
+            &restricted,
+            Some(&code),
+            &[&code],
+            checker
+        ));
+        assert!(observation_blocked_by_permissions(
+            &restricted,
+            Some(&code),
+            &[&chrome],
+            checker
+        ));
+        assert!(observation_blocked_by_permissions(
+            &restricted,
+            Some(&chrome),
+            &[&code],
+            checker
+        ));
+        let monitor_only = AgentPermissions {
+            allowed_monitor: Some("m1".to_string()),
+            allowed_targets: vec![],
+        };
+        assert!(observation_blocked_by_permissions(
+            &monitor_only,
+            None,
+            &[],
+            checker
+        ));
+        assert!(!observation_blocked_by_permissions(
+            &monitor_only,
+            Some(&chrome),
+            &[],
+            checker
+        ));
+
+        assert!(capture_target_gate(&unrestricted, None).is_ok());
+        assert!(capture_target_gate(&restricted, None).is_err());
+        let err = capture_target_gate(&restricted, Some(&chrome)).unwrap_err();
+        assert!(err.contains("permissões do agente"), "{err}");
+        assert!(err.contains("Configuração › Permissões"), "{err}");
+        assert!(capture_target_gate(&restricted, Some(&code)).is_ok());
+
+        assert!(perception_frame_permitted(&unrestricted, "m2", None).is_ok());
+        assert!(perception_frame_permitted(&monitor_only, "m1", None).is_ok());
+        assert!(perception_frame_permitted(&monitor_only, "m2", None).is_err());
+        assert!(perception_frame_permitted(&restricted, "m2", None).is_err());
+        assert!(perception_frame_permitted(&restricted, "m2", Some(&chrome)).is_err());
+        assert!(perception_frame_permitted(&restricted, "m2", Some(&code)).is_ok());
+    }
+
+    #[test]
+    fn agent_targets_and_permissions_serialize_camel_case() {
+        let permissions = AgentPermissions {
+            allowed_monitor: Some("primary".to_string()),
+            allowed_targets: vec![AllowedTarget {
+                process_name: "code.exe".to_string(),
+                title: Some("Projeto".to_string()),
+            }],
+        };
+        let value = serde_json::to_value(&permissions).unwrap();
+        assert_eq!(value["allowedMonitor"], "primary");
+        assert_eq!(value["allowedTargets"][0]["processName"], "code.exe");
+        assert_eq!(value["allowedTargets"][0]["title"], "Projeto");
+        assert!(value.get("allowed_monitor").is_none());
+
+        let monitor = AgentMonitor {
+            id: "primary".to_string(),
+            name: "Tela 1".to_string(),
+            width: 1920,
+            height: 1080,
+            primary: true,
+        };
+        let monitor_value = serde_json::to_value(&monitor).unwrap();
+        assert_eq!(monitor_value["id"], "primary");
+        assert_eq!(monitor_value["name"], "Tela 1");
+        assert_eq!(monitor_value["width"], 1920);
+        assert_eq!(monitor_value["height"], 1080);
+        assert_eq!(monitor_value["primary"], true);
+
+        let targets = AgentTargets {
+            monitors: vec![monitor],
+            windows: vec![VisibleWindow {
+                id: "win:1:abc".to_string(),
+                title: "Doc".to_string(),
+                process_name: "msedge.exe".to_string(),
+                pid: 1,
+                browser: true,
+            }],
+            permissions,
+        };
+        let targets_value = serde_json::to_value(&targets).unwrap();
+        assert_eq!(targets_value["windows"][0]["processName"], "msedge.exe");
+        assert_eq!(targets_value["windows"][0]["browser"], true);
+        assert!(targets_value["permissions"]["allowedMonitor"].is_string());
+        assert!(targets_value["monitors"].is_array());
+    }
+
+    #[test]
+    fn mcp_config_merge_preserves_existing_and_adds_multidive() {
+        let url = "http://127.0.0.1:8765/mcp";
+        let token = "tok_abcdef1234567890_XYZ";
+        let preset = build_ocm_mcp_preset(url, token).expect("valid preset");
+
+        let fresh =
+            merge_mcp_config_content(None, &preset.config_json).expect("fresh merge parses");
+        let parsed: Value = serde_json::from_str(&fresh).unwrap();
+        assert_eq!(parsed["mcp"]["multidive"]["url"], url);
+        assert_eq!(
+            parsed["mcp"]["multidive"]["headers"]["Authorization"],
+            format!("Bearer {token}")
+        );
+        let blank = merge_mcp_config_content(Some("   "), &preset.config_json).expect("blank");
+        let blank_parsed: Value = serde_json::from_str(&blank).unwrap();
+        assert_eq!(blank_parsed["mcp"]["multidive"]["url"], url);
+
+        let existing = r#"{
+            "theme": "dark",
+            "model": "custom",
+            "mcp": {
+                "other": {"type": "remote", "url": "http://127.0.0.1:9999/mcp"},
+                "multidive": {"type": "remote", "url": "http://127.0.0.1:1/mcp", "enabled": false}
+            }
+        }"#;
+        let merged = merge_mcp_config_content(Some(existing), &preset.config_json).expect("merged");
+        let merged_value: Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(merged_value["theme"], "dark");
+        assert_eq!(merged_value["model"], "custom");
+        assert_eq!(
+            merged_value["mcp"]["other"]["url"],
+            "http://127.0.0.1:9999/mcp"
+        );
+        assert_eq!(merged_value["mcp"]["multidive"]["url"], url);
+        assert_eq!(merged_value["mcp"]["multidive"]["enabled"], true);
+        assert_eq!(
+            merged_value["mcp"]["multidive"]["headers"]["Authorization"],
+            format!("Bearer {token}")
+        );
+
+        // Existing JSON without an `mcp` object gets one added.
+        let no_mcp = merge_mcp_config_content(Some(r#"{"theme":"light"}"#), &preset.config_json)
+            .expect("merged without mcp");
+        let no_mcp_value: Value = serde_json::from_str(&no_mcp).unwrap();
+        assert_eq!(no_mcp_value["theme"], "light");
+        assert_eq!(no_mcp_value["mcp"]["multidive"]["url"], url);
+
+        assert!(merge_mcp_config_content(Some("not json"), &preset.config_json).is_err());
+        assert!(merge_mcp_config_content(Some("[]"), &preset.config_json).is_err());
+        assert!(merge_mcp_config_content(Some(r#"{"mcp":"bad"}"#), &preset.config_json).is_err());
+        assert!(merge_mcp_config_content(Some("{}"), "not json").is_err());
+        assert!(merge_mcp_config_content(Some("{}"), r#"{"mcp":{"other":{}}}"#).is_err());
+    }
+
+    #[test]
+    fn opencode_native_command_wires_mcp_config_env_without_argv_leak() {
+        let dir = std::env::temp_dir();
+        let config = r#"{"mcp":{"multidive":{"type":"remote","url":"http://127.0.0.1:8765/mcp","headers":{"Authorization":"Bearer tok_secret_value_123456"}}}}"#;
+        let command =
+            build_opencode_native_command(Path::new("opencode"), &dir, "/plan algo", Some(config));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["run".to_string(), "/plan algo".to_string()]);
+        assert_eq!(command.get_program(), "opencode");
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.iter().any(|(key, value)| {
+            key == "OPENCODE_CONFIG_CONTENT" && value.as_deref() == Some(config)
+        }));
+
+        let without =
+            build_opencode_native_command(Path::new("opencode"), &dir, "/plan algo", None);
+        assert!(!without
+            .get_envs()
+            .any(|(key, _)| key == "OPENCODE_CONFIG_CONTENT"));
+        assert!(without
+            .get_args()
+            .all(|arg| !arg.to_string_lossy().contains("tok_secret_value_123456")));
+    }
+
+    #[test]
+    fn dry_run_capture_gate_rejects_restricted_permissions_without_target() {
+        let restricted = AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: vec![AllowedTarget {
+                process_name: "code.exe".to_string(),
+                title: Some("Projeto".to_string()),
+            }],
+        };
+        let err = capture_target_gate(&restricted, None)
+            .expect_err("restricted allowed_targets with no target must fail closed");
+        assert!(err.contains("permissões do agente"), "{err}");
+        assert!(err.contains("Configuração › Permissões"), "{err}");
+        // Monitor-only restrictions are handled by enforce_allowed_plan_monitor.
+        let monitor_only = AgentPermissions {
+            allowed_monitor: Some("m1".to_string()),
+            allowed_targets: vec![],
+        };
+        assert!(capture_target_gate(&monitor_only, None).is_ok());
+        assert!(capture_target_gate(&AgentPermissions::default(), None).is_ok());
+    }
+
+    #[test]
+    fn opencode_native_screen_context_filters_targets_by_permissions() {
+        let code = ExternalTarget::for_test_with_process(1, 42, "Projeto", "code.exe");
+        let chrome = ExternalTarget::for_test_with_process(1, 42, "Projeto", "chrome.exe");
+        let restricted = AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: vec![AllowedTarget {
+                process_name: "code.exe".to_string(),
+                title: Some("Projeto".to_string()),
+            }],
+        };
+        let checker = |permissions: &AgentPermissions, target: &ExternalTarget| {
+            permissions_allow_target(
+                target.process_name().unwrap_or(""),
+                target.title(),
+                permissions,
+            )
+            .is_ok()
+        };
+
+        let (target, omitted) = select_screen_context_target(
+            &restricted,
+            Some(chrome.clone()),
+            Some(chrome.clone()),
+            checker,
+        );
+        assert!(target.is_none());
+        assert!(omitted, "no permitted target must omit screen context");
+
+        let (target, omitted) = select_screen_context_target(
+            &restricted,
+            Some(chrome.clone()),
+            Some(code.clone()),
+            checker,
+        );
+        assert_eq!(
+            target.as_ref().and_then(|target| target.process_name()),
+            Some("code.exe")
+        );
+        assert!(!omitted);
+
+        let (target, omitted) =
+            select_screen_context_target(&restricted, Some(code.clone()), None, checker);
+        assert_eq!(
+            target.as_ref().and_then(|target| target.process_name()),
+            Some("code.exe")
+        );
+        assert!(!omitted);
+
+        let (target, omitted) =
+            select_screen_context_target(&AgentPermissions::default(), None, Some(chrome), checker);
+        assert!(target.is_some());
+        assert!(!omitted);
+        let (target, omitted) =
+            select_screen_context_target(&AgentPermissions::default(), None, None, checker);
+        assert!(target.is_none());
+        assert!(
+            !omitted,
+            "unrestricted with no target is not a permission block"
+        );
+    }
+
+    #[test]
+    fn voice_cancel_epoch_tracks_global_stop_and_engine_startup_abort() {
+        let voice = VoiceState::default();
+        assert_eq!(voice_capture_cancel_epoch(&voice), 0);
+        assert!(!voice_engine_start_should_abort(&voice, Some(0), false));
+        assert!(voice_engine_start_should_abort(&voice, Some(0), true));
+        assert!(!voice_engine_start_should_abort(&voice, None, false));
+        assert_eq!(bump_voice_capture_cancel_epoch(&voice), 1);
+        assert_eq!(voice_capture_cancel_epoch(&voice), 1);
+        assert!(voice_engine_start_should_abort(&voice, Some(0), false));
+        assert!(!voice_engine_start_should_abort(&voice, Some(1), false));
+        assert!(voice.capture_epoch_changed(0));
+        assert!(!voice.capture_epoch_changed(1));
+    }
+
+    #[test]
+    fn voice_capture_registration_decision_aborts_on_stale_epoch_or_private() {
+        assert_eq!(
+            voice_capture_registration_decision(Some(0), 0, false),
+            Ok(())
+        );
+        assert_eq!(voice_capture_registration_decision(None, 0, false), Ok(()));
+        assert_eq!(
+            voice_capture_registration_decision(Some(0), 1, false),
+            Err(VOICE_CAPTURE_CANCELLED_ERROR)
+        );
+        assert_eq!(
+            voice_capture_registration_decision(Some(1), 1, true),
+            Err(VOICE_PRIVATE_ERROR)
+        );
+        assert_eq!(
+            voice_capture_registration_decision(Some(0), 1, true),
+            Err(VOICE_CAPTURE_CANCELLED_ERROR)
+        );
+        assert_eq!(
+            voice_capture_registration_decision(None, 0, true),
+            Err(VOICE_PRIVATE_ERROR)
+        );
+    }
+
+    #[test]
+    fn voice_settings_change_helpers_interrupt_capture_and_stop_engine() {
+        let api_base = VoiceSettings {
+            mode: "api".to_string(),
+            offline_model: "base".to_string(),
+            partial_enabled: false,
+        };
+        let api_base_partial = VoiceSettings {
+            partial_enabled: true,
+            ..api_base.clone()
+        };
+        let offline_base = VoiceSettings {
+            mode: "offline".to_string(),
+            offline_model: "base".to_string(),
+            partial_enabled: false,
+        };
+        let offline_small = VoiceSettings {
+            offline_model: "small".to_string(),
+            ..offline_base.clone()
+        };
+
+        assert!(!voice_settings_interrupts_capture(
+            &api_base,
+            &api_base_partial
+        ));
+        assert!(voice_settings_stops_engine(&api_base, &api_base_partial));
+
+        assert!(voice_settings_interrupts_capture(&api_base, &offline_base));
+        assert!(!voice_settings_stops_engine(&api_base, &offline_base));
+
+        assert!(voice_settings_interrupts_capture(
+            &offline_base,
+            &offline_small
+        ));
+        assert!(voice_settings_stops_engine(&offline_base, &offline_small));
+
+        assert!(voice_settings_interrupts_capture(&offline_base, &api_base));
+        assert!(voice_settings_stops_engine(&offline_base, &api_base));
+    }
+
+    #[test]
+    fn voice_cancel_progress_never_reports_a_full_bar() {
+        assert_eq!(
+            voice_cancel_progress(100, 100),
+            (100, 100, 99, "Download cancelado.")
+        );
+        assert_eq!(
+            voice_cancel_progress(0, 0),
+            (0, 0, 0, "Download cancelado.")
+        );
+        assert_eq!(
+            voice_cancel_progress(5, 100),
+            (5, 100, 5, "Download cancelado.")
+        );
+        assert_eq!(voice_cancel_progress(1, 0).2, 0);
+        for (downloaded, total) in [(0, 1), (1, 1), (50, 100), (999, 1000)] {
+            let (_, _, percent, message) = voice_cancel_progress(downloaded, total);
+            assert!(percent < 100, "cancel must not show 100%");
+            assert_eq!(message, "Download cancelado.");
+        }
+    }
+
+    #[test]
+    fn voice_partial_emit_helper_requires_current_owner_state() {
+        let partial = VoicePartialShared::new();
+        assert!(voice_partial_emit_allowed(
+            &partial, false, false, true, true
+        ));
+        assert!(!voice_partial_emit_allowed(
+            &partial, true, false, true, true
+        ));
+        assert!(!voice_partial_emit_allowed(
+            &partial, false, true, true, true
+        ));
+        assert!(!voice_partial_emit_allowed(
+            &partial, false, false, false, true
+        ));
+        assert!(!voice_partial_emit_allowed(
+            &partial, false, false, true, false
+        ));
+        voice_partial_stop(&partial);
+        assert!(!voice_partial_emit_allowed(
+            &partial, false, false, true, true
+        ));
+    }
+
+    #[test]
+    fn whisper_engine_integrity_helpers_and_probe_parser() {
+        assert_eq!(WHISPER_ENGINE_EXPECTED_BYTES, 9_168_428);
+        assert_eq!(WHISPER_ENGINE_SHA256.len(), 64);
+        assert!(WHISPER_ENGINE_SHA256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()));
+
+        let base = Path::new(r"C:\voice");
+        let tmp = whisper_engine_tmp_dir_in(base, "0123456789abcdef");
+        assert_eq!(tmp, base.join("engine.tmp-0123456789abcdef"));
+        assert_eq!(tmp.parent(), Some(base));
+        assert_eq!(
+            whisper_inference_path_from_bytes(&[0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x60, 0x71]),
+            "/inference-0a1b2c3d4e5f6071"
+        );
+        for _ in 0..4 {
+            let path = random_whisper_inference_path().expect("random inference path");
+            assert!(path.starts_with("/inference-"));
+            assert_eq!(path.len(), "/inference-".len() + 16);
+            assert!(path["/inference-".len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()));
+        }
+
+        let spaced: Vec<String> = WHISPER_ENGINE_SHA256
+            .as_bytes()
+            .chunks(2)
+            .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+            .collect();
+        let certutil_output = format!(
+            "SHA256 hash of file C:\\voice\\whisper-engine.zip:\r\n  {}  \r\nCertUtil: -hashfile command completed successfully.\r\n",
+            spaced.join(" ")
+        );
+        assert_eq!(
+            parse_certutil_sha256(&certutil_output).as_deref(),
+            Some(WHISPER_ENGINE_SHA256)
+        );
+        let upper = WHISPER_ENGINE_SHA256.to_ascii_uppercase();
+        assert_eq!(
+            parse_certutil_sha256(&format!("header\r\n{upper}\r\n")).as_deref(),
+            Some(WHISPER_ENGINE_SHA256)
+        );
+        assert!(parse_certutil_sha256("SHA256 hash:\r\nshort\r\n").is_none());
+        assert!(parse_certutil_sha256("not hex 1234").is_none());
+
+        assert!(whisper_http_probe_ok(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(whisper_http_probe_ok(b"HTTP/1.0 200 OK\r\n\r\n"));
+        assert!(!whisper_http_probe_ok(b""));
+        assert!(!whisper_http_probe_ok(b"SSH-2.0-OpenSSH\r\n"));
+        assert!(!whisper_http_probe_ok(b"HTTP/1.1 abc Nope\r\n"));
+        assert!(!whisper_http_probe_ok(b"HTTP/1.1 999 Nope\r\n"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "mda-whisper-placement-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let engine = dir.join("engine");
+        assert!(whisper_server_in_engine_dir(&engine).is_none());
+        let release = engine.join("Release");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join(WHISPER_SERVER_EXE), b"stub").unwrap();
+        assert_eq!(
+            whisper_server_in_engine_dir(&engine),
+            Some(release.join(WHISPER_SERVER_EXE))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

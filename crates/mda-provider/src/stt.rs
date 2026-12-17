@@ -23,12 +23,19 @@ pub const MAX_STT_RESPONSE_BYTES: usize = 512 * 1024;
 const STT_ERROR_BODY_LIMIT_BYTES: usize = 4 * 1024;
 /// Maximum characters kept from a successful transcript.
 pub const MAX_TRANSCRIPT_CHARS: usize = 4000;
+/// Default local `whisper-server` inference path.
+pub const WHISPER_DEFAULT_INFERENCE_PATH: &str = "/inference";
+/// Length of the random hex suffix in a hardened per-launch inference path.
+pub const WHISPER_INFERENCE_HEX_LEN: usize = 16;
 /// Bounds applied to STT API keys (same rules as the stored-key validator).
 pub const MIN_STT_API_KEY_CHARS: usize = 8;
 pub const MAX_STT_API_KEY_CHARS: usize = 512;
 const STT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const STT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STT_BOUNDARY: &str = "multidive-stt-boundary-2f6b4c8e1a9d4f7b";
+const WHISPER_LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WHISPER_LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(60);
+const WHISPER_LOCAL_BOUNDARY: &str = "multidive-whisper-boundary-7a3c5e9b2d4f6a8c";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SttProvider {
@@ -421,6 +428,119 @@ pub fn transcribe(config: &SttConfig, wav: &[u8]) -> Result<String, ProviderErro
     parse_transcript_response(&text).map_err(|err| match err {
         ProviderError::InvalidJson(message) => {
             ProviderError::InvalidJson(sanitize_error_text(&message, Some(key)))
+        }
+        other => other,
+    })
+}
+
+/// Build the `multipart/form-data` body for a local `whisper-server`
+/// `/inference` request: the WAV `file` part plus `response_format=json` and
+/// `temperature=0.0`.
+pub fn build_whisper_server_multipart(wav: &[u8]) -> (String, Vec<u8>) {
+    let boundary = WHISPER_LOCAL_BOUNDARY;
+    let mut body = Vec::with_capacity(wav.len() + boundary.len() * 5 + 384);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(
+        format!(
+            "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// Validate a local `whisper-server` inference path. The default `/inference`
+/// is accepted for compatibility; hardened per-launch paths must be
+/// `/inference-<16 ascii hex chars>`.
+pub fn validate_whisper_inference_path(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed == WHISPER_DEFAULT_INFERENCE_PATH {
+        return Some(trimmed);
+    }
+    let hex = trimmed.strip_prefix("/inference-")?;
+    if hex.len() == WHISPER_INFERENCE_HEX_LEN && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+/// Blocking transcription request to a local `whisper-server` listening on
+/// loopback `port` (`POST http://127.0.0.1:{port}{inference_path}`). Redirects
+/// are disabled, the request is capped at 4 MiB and the response at 512 KiB,
+/// and returned errors are sanitized. The transcription is trimmed, rejected
+/// when empty and capped at [`MAX_TRANSCRIPT_CHARS`] characters.
+pub fn transcribe_local_whisper(
+    port: u16,
+    inference_path: &str,
+    wav: &[u8],
+) -> Result<String, ProviderError> {
+    if port == 0 {
+        return Err(ProviderError::Api("invalid whisper port".to_string()));
+    }
+    let Some(path) = validate_whisper_inference_path(inference_path) else {
+        return Err(ProviderError::Api(
+            "invalid whisper inference path".to_string(),
+        ));
+    };
+    if wav.is_empty() {
+        return Err(ProviderError::Api("empty audio payload".to_string()));
+    }
+    let (content_type, mut body) = build_whisper_server_multipart(wav);
+    if body.len() > MAX_STT_REQUEST_BYTES {
+        body.fill(0);
+        return Err(ProviderError::Api(format!(
+            "audio upload exceeds the {MAX_STT_REQUEST_BYTES} byte limit"
+        )));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(WHISPER_LOCAL_CONNECT_TIMEOUT)
+        .timeout_read(WHISPER_LOCAL_READ_TIMEOUT)
+        .redirects(0)
+        .user_agent("multidive-ai/0.1")
+        .build();
+    let url = format!("http://127.0.0.1:{port}{path}");
+    let send_result = agent
+        .post(&url)
+        .set("Content-Type", &content_type)
+        .set("Accept", "application/json")
+        .send_bytes(&body);
+    // The multipart body embeds recorded audio; zeroize after upload.
+    body.fill(0);
+    let response = match send_result {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, response)) => {
+            let error_body = read_error_body(response, STT_ERROR_BODY_LIMIT_BYTES);
+            return Err(ProviderError::Http {
+                status,
+                body: sanitize_error_text(&error_body, None),
+            });
+        }
+        Err(err) => {
+            return Err(ProviderError::Network(sanitize_error_text(
+                &err.to_string(),
+                None,
+            )));
+        }
+    };
+    let bytes = read_response_capped(response, MAX_STT_RESPONSE_BYTES, "")?;
+    let text = String::from_utf8_lossy(&bytes);
+    parse_transcript_response(&text).map_err(|err| match err {
+        ProviderError::InvalidJson(message) => {
+            ProviderError::InvalidJson(sanitize_error_text(&message, None))
         }
         other => other,
     })
@@ -897,5 +1017,147 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    fn port_from_base_url(base_url: &str) -> u16 {
+        base_url
+            .rsplit(':')
+            .next()
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("mock server port")
+    }
+
+    #[test]
+    fn whisper_server_multipart_frames_fields_and_embeds_wav() {
+        let wav = b"RIFF\x00\x02local-audio\xff";
+        let (content_type, body) = build_whisper_server_multipart(wav);
+        assert!(content_type.starts_with("multipart/form-data; boundary="));
+        let boundary = content_type.split("boundary=").nth(1).expect("boundary");
+        assert!(body.starts_with(format!("--{boundary}\r\n").as_bytes()));
+        assert!(body.ends_with(format!("--{boundary}--\r\n").as_bytes()));
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("Content-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"")
+        );
+        assert!(text.contains("Content-Type: audio/wav\r\n\r\n"));
+        assert!(text.contains("name=\"response_format\""));
+        assert!(text.contains("\r\n\r\njson\r\n"));
+        assert!(text.contains("name=\"temperature\""));
+        assert!(text.contains("\r\n\r\n0.0\r\n"));
+        assert!(contains_subslice(&body, wav));
+    }
+
+    #[test]
+    fn transcribe_local_whisper_posts_to_inference_and_parses_text() {
+        let response = http_response("200 OK", b"{\"text\":\"  ol\xc3\xa1 local  \"}");
+        let (base_url, rx, handle) = spawn_mock_server(response);
+        let port = port_from_base_url(&base_url);
+        let wav = b"RIFF-local-test-wav";
+
+        let text = transcribe_local_whisper(port, WHISPER_DEFAULT_INFERENCE_PATH, wav)
+            .expect("local transcription succeeds");
+        assert_eq!(text, "olá local");
+
+        let captured = rx.recv_timeout(Duration::from_secs(5)).expect("captured");
+        handle.join().expect("server thread");
+        assert!(captured.head.starts_with("POST /inference HTTP/1.1"));
+        let head_lower = captured.head.to_ascii_lowercase();
+        assert!(head_lower.contains("content-type: multipart/form-data; boundary="));
+        assert!(head_lower.contains("accept: application/json"));
+        assert!(!head_lower.contains("authorization:"));
+        let body_text = String::from_utf8_lossy(&captured.body);
+        assert!(body_text.contains("filename=\"audio.wav\""));
+        assert!(body_text.contains("Content-Type: audio/wav"));
+        assert!(body_text.contains("name=\"response_format\""));
+        assert!(body_text.contains("name=\"temperature\""));
+        assert!(contains_subslice(&captured.body, wav));
+    }
+
+    #[test]
+    fn transcribe_local_whisper_uses_custom_inference_path() {
+        let response = http_response("200 OK", b"{\"text\":\"ol\xc3\xa1 rota\"}");
+        let (base_url, rx, handle) = spawn_mock_server(response);
+        let port = port_from_base_url(&base_url);
+        let path = "/inference-0123456789abcdef";
+        let text = transcribe_local_whisper(port, path, b"RIFF-local-audio")
+            .expect("custom path transcription succeeds");
+        assert_eq!(text, "olá rota");
+        let captured = rx.recv_timeout(Duration::from_secs(5)).expect("captured");
+        handle.join().expect("server thread");
+        assert!(captured.head.starts_with(&format!("POST {path} HTTP/1.1")));
+    }
+
+    #[test]
+    fn validate_whisper_inference_path_accepts_default_and_random_hex_only() {
+        assert_eq!(
+            validate_whisper_inference_path("/inference"),
+            Some("/inference")
+        );
+        assert_eq!(
+            validate_whisper_inference_path(" /inference-0123456789abcdef "),
+            Some("/inference-0123456789abcdef")
+        );
+        for bad in [
+            "",
+            "/",
+            "/inference/",
+            "/inference-",
+            "/inference-0123456789abcde",
+            "/inference-0123456789abcdef0",
+            "/inference-0123456789abcdeg",
+            "/inference-0123456789abcdef/extra",
+            "http://127.0.0.1/inference",
+        ] {
+            assert!(
+                validate_whisper_inference_path(bad).is_none(),
+                "expected rejected path: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcribe_local_whisper_rejects_empty_transcript_and_sanitizes_errors() {
+        let response = http_response("200 OK", b"{\"text\":\"   \"}");
+        let (base_url, _rx, handle) = spawn_mock_server(response);
+        let port = port_from_base_url(&base_url);
+        let err = transcribe_local_whisper(port, WHISPER_DEFAULT_INFERENCE_PATH, b"RIFF-audio")
+            .expect_err("empty transcript");
+        handle.join().expect("server thread");
+        assert_eq!(err, ProviderError::Api("empty transcript".to_string()));
+
+        let error_body = "{\"error\":\"boom Bearer hidden-token-value sk-secretvalue123456\"}";
+        let response = http_response("500 Internal Server Error", error_body.as_bytes());
+        let (base_url, _rx, handle) = spawn_mock_server(response);
+        let port = port_from_base_url(&base_url);
+        let err = transcribe_local_whisper(port, WHISPER_DEFAULT_INFERENCE_PATH, b"RIFF-audio")
+            .expect_err("500 is an error");
+        handle.join().expect("server thread");
+        match &err {
+            ProviderError::Http { status, body } => {
+                assert_eq!(*status, 500);
+                assert!(!body.contains("hidden-token-value"), "body: {body}");
+                assert!(!body.contains("sk-secretvalue123456"), "body: {body}");
+                assert!(body.contains("[redacted]"), "body: {body}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transcribe_local_whisper_rejects_empty_audio_zero_port_and_bad_path_without_network() {
+        assert_eq!(
+            transcribe_local_whisper(1, WHISPER_DEFAULT_INFERENCE_PATH, &[]),
+            Err(ProviderError::Api("empty audio payload".to_string()))
+        );
+        assert_eq!(
+            transcribe_local_whisper(0, WHISPER_DEFAULT_INFERENCE_PATH, b"RIFF"),
+            Err(ProviderError::Api("invalid whisper port".to_string()))
+        );
+        assert_eq!(
+            transcribe_local_whisper(1, "/inference-evil", b"RIFF"),
+            Err(ProviderError::Api(
+                "invalid whisper inference path".to_string()
+            ))
+        );
     }
 }

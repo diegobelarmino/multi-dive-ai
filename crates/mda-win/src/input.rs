@@ -575,7 +575,7 @@ mod imp {
         }
     }
 
-    fn process_name_for_pid(pid: u32) -> Option<String> {
+    pub(super) fn process_name_for_pid(pid: u32) -> Option<String> {
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
             let mut buffer = [0u16; 1024];
@@ -1237,6 +1237,13 @@ mod imp {
         let prepared = prepare_actions(actions, monitor)?;
         run_prepared_actions(prepared, target, started)
     }
+}
+
+/// Observe the lowercase executable basename for a process id (Windows only;
+/// `None` elsewhere or when the process cannot be queried).
+#[cfg(windows)]
+pub(crate) fn process_name_for_pid(pid: u32) -> Option<String> {
+    imp::process_name_for_pid(pid)
 }
 
 #[cfg(test)]

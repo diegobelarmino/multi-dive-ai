@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub mod client;
 pub mod client_async;
+pub mod download;
 pub mod sse;
 pub mod stt;
 

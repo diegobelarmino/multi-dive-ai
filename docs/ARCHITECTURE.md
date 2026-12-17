@@ -94,6 +94,20 @@ apenas para estudar ideias de arquitetura, segurança e UX.
   corpo de erro, erros sanitizados (inclusive tokens GitHub); multipart e parser puros,
   transcript vazio rejeitado e limitado a 4000 chars; buffers multipart/WAV zerados. Testes
   usam servidores TCP mock locais (sem chamar a API real).
+- **Voz offline e download** (`stt.rs` `transcribe_local_whisper`, `download.rs`):
+  `transcribe_local_whisper(port, inference_path, wav)` envia multipart em memória (`file` /
+  `audio.wav`, `response_format=json`, `temperature=0.0`) para
+  `http://127.0.0.1:<porta>{inference_path}` com redirects desligados, timeouts/limites,
+  parser e sanitização de erros, limite de 4000 chars e buffers zerados (nada é gravado em
+  disco). `inference_path` é validado: `/inference` (compatibilidade) ou o caminho
+  aleatório por execução `/inference-<16 hex>` gerado no lançamento do `whisper-server.exe`
+  (`--inference-path`), rejeitando qualquer outro valor antes de qualquer rede. `download.rs` baixa engine/modelos de URLs
+  HTTPS fixas e fixadas (zip oficial whisper.cpp `b5907/whisper-bin-x64.zip` e modelos GGML
+  do HuggingFace `ggml-base-q5_1.bin` 59.707.625 B, `ggml-small-q5_1.bin` 190.085.487 B,
+  `ggml-large-v3-turbo-q5_0.bin` 574.041.195 B): HTTPS remoto ou HTTP só loopback (testes),
+  sem query/fragmento/userinfo, redirects(5) para URLs fixas, timeouts de conexão/leitura/
+  escrita, chunks de 64 KiB, validação de tamanho exato, `<arquivo>.part` + rename atômico,
+  limpeza/cancelamento, progresso em chunks e erros sanitizados.
 - Parsing incremental de SSE tolerante a chunks UTF-8 e linhas divididas; comandos
   são extraídos e executados à medida que ficam completos.
 - Ollama/LM Studio entram como OpenAI-compatible; catálogo de modelos futuramente
@@ -177,9 +191,15 @@ apenas para estudar ideias de arquitetura, segurança e UX.
   nunca imprime o token, além de `redact_ocm_mcp_config_json`. A validação de tarefa também
   rejeita separadores Unicode `U+2028`/`U+2029` e faixas de formatação invisível/bidi da
   categoria `Cf` (listadas em `is_unsafe_task_char`, incluindo `U+13440..=U+13455`).
+- Resolução de programas (`resolve_npm_program_detailed`, `resolve_opencode_program_detailed`,
+  `resolve_ocm_program_detailed`, `invalidate_npm_prefix_cache`): procura em env/PATH/prefixo
+  do npm, sem shell; usada pelo status de runtime, instalador e runner nativo. As versões
+  fixadas do autoatendimento são `@opencode/cli@2.5.1` e `opencode-master@0.12.0`.
 - A UI/backend usam esses helpers para o perfil de janela (digitação de `/orchestrate`/
-  `/plan` + Enter no modo Drive, com confirmação em duas etapas) e para o preset OCM do
-  servidor MCP local.
+  `/plan` + Enter no modo Drive, com confirmação em duas etapas), o preset OCM do
+  servidor MCP local, a instalação global via npm (confirmação em duas etapas, nonce de
+  10 s) e o runner nativo `opencode run` (sem `--auto`/`--yolo`, contexto de tela opt-in,
+  integração automática do MCP local via `OPENCODE_CONFIG_CONTENT` e `ProcessTreeGuard`).
 
 ### `mda-platform` — portabilidade
 Traits para:
@@ -282,7 +302,18 @@ Traits para:
   ou fora do Windows) é retornada ao chamador e não derruba o app. O app Tauri usa esse
   callback, o ícone de bandeja (Mostrar/Parar plano-percepção/Sair) e o fechamento da janela
   principal para ocultar na bandeja; `trigger_global_stop` cancela o dry-run ativo, para a
-  percepção, limpa o overlay e emite `app://global-stop` (sem injetar input).
+  percepção, limpa o overlay, cancela captura/download/partial de voz e emite
+  `app://global-stop` (sem injetar input).
+- `process_tree.rs`: `ProcessTreeGuard` anexa o processo filho a um Job Object do Windows
+  com `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`; `terminate()` chama `TerminateJobObject` com
+  fallback para o PID direto e `Drop` fecha o handle (matando descendentes restantes). É
+  usado no npm install/probes de versão, no `opencode run` nativo e no
+  `whisper-server.exe` local.
+- `windows_list.rs`: listagem limitada de janelas visíveis para permissões do agente
+  (`MAX_VISIBLE_WINDOWS = 64`, até 512 janelas escaneadas, títulos sanitizados/truncados em
+  200 chars, id estável `win:<pid>:<hwnd-hex>`), com processos de navegador detectados
+  (janelas/abas pelo título da aba ativa) e ordenação determinística. Regras puras testadas;
+  captura real de janelas é manual.
 
 ## Fluxo da sessão
 
@@ -341,7 +372,8 @@ Traits para:
    coordenadas/overlay/execução exigem id+geometria exatos (senão é preciso novo plano).
    Um novo plano limpa o anterior; geração de plano e execução são serializadas por
    `ExecutionState.phase` (idle/planning/executing, com guard RAII). Apps excluídos, o
-   toggle de replanejamento automático e `onboardingCompleted` são persistidos em
+   toggle de replanejamento automático, `onboardingCompleted`, `permissions` (tela/alvos
+   permitidos) e `voice` (modo/modelo offline/parcial) são persistidos em
    `%APPDATA%\MultiDiveAI\settings.json` (modo privado não é persistido; JSON legado sem a
    chave assume `false`). No modo contínuo, após um passo aprovado ser executado,
    o frontend agenda `run_dry_run_plan(continueCycle=true)` com o mesmo objetivo e frame novo.
@@ -350,7 +382,8 @@ Traits para:
    idle. Valida id do plano/token, passo existente e não executado, não
    `Blocked`/`Done`/`Ask`, reavalia a ação com o `SafetyGate` atual e exige que o alvo salvo
    (handle + PID + bounds) ainda seja o alvo externo atual; senão é preciso gerar um novo
-   plano. Só o monitor principal é usado. `set_execution_mode` alterna
+   plano. O monitor armazenado no plano é usado (e restrito pela tela permitida, quando
+   definida). `set_execution_mode` alterna
    Preview/Guide/Background/Drive sob lock e é recusado durante execução;
    `set_preview_mode` permanece como alias Preview/Drive; Preview e Guide mantêm
    `SafetyGate.preview_only=true`.
@@ -377,54 +410,73 @@ Traits para:
    token, converte o passo numa anotação normalizada (anel/ripple no ponto aprovado ou nota
    textual no centro do alvo), exige que o alvo atual ainda seja a mesma janela aprovada no
    plano (handle + PID + bounds; senão pede novo plano), posiciona o overlay no monitor
-   primário (mesmo espaço normalizado do planner/screenshot) e mostra a janela `overlay`
+   armazenado no plano (mesmo espaço normalizado do planner/screenshot, restrito pela tela
+   permitida quando definida) e mostra a janela `overlay`
    click-through (`set_ignore_cursor_events`, não-focável), emitindo
    `overlay://annotations`. `src/overlay.ts` desenha anel, ripple ou nota sem capturar tela;
    nada é injetado nem executado. `hide_overlay`, troca de modo (que também limpa
    confirmações pendentes), novo plano, mudança/fechamento do alvo ou parada limpam o
    overlay.
 
-### Interface (tema claro padrão), sidebar recolhível e HUD flutuante
+### Interface final (tema claro padrão), Configuração, permissões e HUD flutuante
 
-1. **Janela principal com tema claro padrão e layout compacto:** o tema claro é o padrão
-   (`<html data-theme="light">`; tokens em `:root`: fundo `#f4f7fb`, superfície `#ffffff`,
-   borda `#dce5f0`, texto `#0f1b2d`, discreto `#5c6e86`), com o tema escuro como override
-   `html[data-theme="dark"]` preservando a paleta azul-escura premium (fundo `#080E1B`,
-   sidebar `#0B1424`, superfície `#111C30`, borda `#243651`, primária `#0878F9`, ciano
-   `#34D9E8`, sucesso `#16C784`, aviso `#F5B942`, perigo `#F05D67`, texto `#F1F5FC`,
+1. **Janela principal final (tela única sem scroll) com tema claro padrão:** o tema claro é
+   o padrão (`<html data-theme="light">`; tokens em `:root`: fundo `#f4f7fb`, superfície
+   `#ffffff`, borda `#dce5f0`, texto `#0f1b2d`, discreto `#5c6e86`), com o tema escuro como
+   override `html[data-theme="dark"]` preservando a paleta azul-escura premium (fundo
+   `#080E1B`, sidebar `#0B1424`, superfície `#111C30`, borda `#243651`, primária `#0878F9`,
+   ciano `#34D9E8`, sucesso `#16C784`, aviso `#F5B942`, perigo `#F05D67`, texto `#F1F5FC`,
    discreto `#91A1B8`). `#theme-toggle-btn` alterna claro/escuro, atualiza
    `aria-pressed`/`aria-label` e persiste apenas `localStorage["multidive.theme"]`
-   (`"dark"` seleciona escuro, qualquer outro valor = claro; preferência só de UI). O
-   layout é compacto e minimalista: sidebar de 220px com navegação ativa, grade de conteúdo
-   em duas colunas responsiva de 1280×720 a 1920×1080/DPI, cartões e controles padronizados,
-   espaçamento compacto, prosa/notas verbosas ocultas e media query compacta por altura
-   (`@media (min-width: 1101px) and (max-height: 940px)`); onboarding e overlay seguem o
-   mesmo tema. QA visual com screenshots claro/escuro em 1920×1080, 1366×768 e 1280×720 sem
-   overflow horizontal, detalhes de STT recolhidos e painel de voz oculto em idle;
-   1920×1080 e 1600×900 cabem sem scroll e 1366×768 tem scroll mínimo. A seção **O que já
-   está pronto nesta build** (Roteiro), o link Roteiro da sidebar e a UI de
-   feature-grid/engine-pill foram removidos; `get_app_info` continua devolvendo `features`
-   (API inalterada) e o status da feature `voice` é `"ready"` no Windows (`"partial"` fora
-   do Windows). Os comandos IPC e os IDs/handlers originais foram preservados, exceto os
-   elementos removidos intencionalmente; são aditivos `#prompt-count` (contador 0/2000),
-   `#plan-empty-cta` ("Gerar plano agora", mesmo fluxo do botão de plano) e os IDs de
-   tema/sidebar/voz (`#voice-btn`, `#voice-panel`, `#voice-status-text`, `#voice-level`,
-   `#voice-level-fill`, `#voice-timer`, `#voice-stop-btn`, `#voice-transcript`,
-   `<details class="stt-config">` com `#stt-provider-label`/`#stt-key-state`/
-   `#stt-key-input`/`#stt-save-btn`/`#stt-clear-btn`/`#stt-output`).
-   `#sidebar-collapse-btn` alterna `.shell.sidebar-collapsed` (68px só com ícones; oculta
-   rótulos, build-meta e o conteúdo da pílula de prévia), atualiza `aria-expanded`/
-   `aria-label` e persiste apenas em `localStorage["multidive.sidebarCollapsed"]`
-   (preferência de UI, não é estado de segurança); o botão fica oculto em ≤900px, quando a
-   sidebar vira horizontal.
-2. **Janela `hud`:** `hud.html` + `src/hud.ts` + `src/hud.css` (entrada múltipla do Vite,
+   (`"dark"` seleciona escuro, qualquer outro valor = claro; preferência só de UI). O layout
+   final é de **tela única sem scroll** em 1280×720, 1366×768, 1600×900 e 1920×1080/DPI
+   (overflow da página oculto; apenas o corpo do modal de configurações e blocos de saída
+   rolam internamente). A sidebar de 220px (recolhível para 68px por
+   `#sidebar-collapse-btn`/`.shell.sidebar-collapsed`, `aria-expanded`/`aria-label`,
+   `localStorage["multidive.sidebarCollapsed"]`, marca e rodapé/pílula de preview mantidos,
+   oculta em ≤900px) tem um único botão de menu **Configuração** `#settings-btn` (o link do
+   onboarding também abre a Configuração). O modal `#settings-backdrop`/`#settings-card` é
+   `role="dialog"`, `aria-modal`, fecha com Esc, prende Tab dentro do diálogo, marca o fundo
+   como `inert`, restaura o foco e tem corpo com scroll interno; contém DeepSeek (uma única
+   linha de modelo "DeepSeek V4.1 Flash 1214", estado/gerenciador da chave e Configuração ›
+   Voz / STT), Privacidade & Exclusões e **Permissões do agente** `#permissions`, além de
+   `<details>` avançado com UIA (`#uia-section`). O modelo aparece uma vez no chip superior
+   ("DeepSeek"/status da chave) e uma vez na Configuração. O cartão **Visão do agente**
+   (`#capture`) foi simplificado: botão único `#live-btn` ("Iniciar Dive AI"/"Parar Dive
+   AI") + aviso persistente `#vision-warning` "O agente está vendo sua tela agora"; todos os
+   metadados técnicos/prévia (WGC/D3D11, GDI, fps, backend, monitor, resolução, seq/reason,
+   tempos, emitidos/pulados, diff, bytes JPEG) foram removidos do DOM. O cartão Segurança
+   tem texto amigável (Segurança / Você está no controle / Protegido, mesmo switch de
+   Preview) e os chips de teste rápido de política foram removidos. `get_app_info` continua
+   devolvendo `features` (API inalterada) e o status da feature `voice` é `"ready"` no
+   Windows (`"partial"` fora do Windows). IDs/handlers/IPC existentes preservados (incluindo
+   `#prompt-count`, `#plan-empty-cta` e os IDs de tema/sidebar/voz: `#voice-btn`,
+   `#voice-panel`, `#voice-status-text`, `#voice-level`, `#voice-level-fill`,
+   `#voice-timer`, `#voice-stop-btn`, `#voice-transcript`, `<details class="stt-config">`
+   com `#stt-provider-label`/`#stt-key-state`/`#stt-key-input`/`#stt-save-btn`/
+   `#stt-clear-btn`/`#stt-output`), mais os novos `settings-*`, `permissions/*` e
+   `voice-mode-select`/`voice-partial-toggle`/`voice-offline-section`/`voice-offline-model`/
+   `voice-model-status`/`voice-model-download-btn`/`voice-model-progress`.
+2. **Permissões do agente (`list_agent_targets`/`set_agent_permissions`):** comandos
+   `ensure_main_webview`; `list_agent_targets` recusa modo privado e devolve monitores
+   limitados, janelas visíveis/apps abertos (incluindo janelas/abas de navegador pelo título
+   da aba ativa, `windows_list.rs`) e as permissões atuais. `set_agent_permissions` valida/
+   normaliza (processo/título sem distinção de caixa; máximo 32 alvos, título ≤200 chars,
+   monitor ≤120 chars), persiste em `settings.json` (`permissions`) e, se mudou, limpa
+   alvo/caches/overlay. Quando `allowed_targets` não é vazio, planejamento, execução, MCP
+   `observe`/`screenshot`, UIA, prévia de captura, percepção contínua, perfil OCM e contexto
+   de tela nativo só aceitam alvos permitidos (processo ou processo+título); `allowed_monitor`
+   (ids estáveis de dispositivo) restringe monitores/telas (`apply_allowed_monitor`,
+   `permissions_allow_monitor`). Modo privado e apps excluídos são checados primeiro e
+   sempre têm prioridade. Falha sem alvo verificável é fail-closed.
+3. **Janela `hud`:** `hud.html` + `src/hud.ts` + `src/hud.css` (entrada múltipla do Vite,
    gerando `dist/hud.html`), configurada em `src-tauri/tauri.conf.json` com 480×88,
    transparente, `decorations=false`, always-on-top, `skipTaskbar`, `visible=false` e
    `focus=false`. Fica oculta em idle e é não-focável (`set_focusable(false)`, nunca
    `set_focus`); o backend a posiciona no canto superior direito do monitor primário com
    margem de 24px (`hud_top_right_position`/`sync_hud_window`). A capability `default`
    inclui `hud` apenas com `core:default`; o CSP não mudou.
-3. **Estado derivado, sem segundo motor:** `current_hud_state`/`derive_hud_state`
+4. **Estado derivado, sem segundo motor:** `current_hud_state`/`derive_hud_state`
    calculam o `HudState` camelCase (`status`, `title`, `detail`, `goal`, `planId`,
    `totalSteps`, `completedSteps`, `currentStep`, `progressPercent`, `pauseSupported`,
    `mode`, `privateMode`, `updatedAtMs`) a partir de `AppState`/`last_plan`/fase e de
@@ -436,7 +488,7 @@ Traits para:
    (`ensure_hud_or_main_webview`): o primeiro reutiliza `trigger_global_stop` (que já
    emite o estado atualizado), o segundo mostra/foca a janela principal
    (`show_main_window`).
-4. **Regras de segurança/UX do HUD:** o HUD nunca confirma ações sensíveis/destrutivas
+5. **Regras de segurança/UX do HUD:** o HUD nunca confirma ações sensíveis/destrutivas
    (cada passo continua exigindo aprovação explícita na UI) e não carrega nonces,
    `clientToken` nem segredos; textos passam por `redact_sensitive` e são truncados
    (≤140 no detalhe, ≤120 no objetivo). O progresso usa apenas etapas executáveis
@@ -453,7 +505,7 @@ Traits para:
    pendente; parada global em idle não abre o HUD. O frontend `hud.ts` usa apenas
    `textContent`, descarta estados fora de ordem por `updatedAtMs` e só exibe a prévia de
    demonstração fora do Tauri.
-5. **Captura opt-in sem HUD:** `WindowRevealGuard::hide` oculta `main` e `hud`, marca
+6. **Captura opt-in sem HUD:** `WindowRevealGuard::hide` oculta `main` e `hud`, marca
    `hud_capture_suppressed` e serializa supressão/visibilidade com o mutex folha
    `hud_window_sync` (sem segurar locks durante emits ou getters de janela que bloqueiam na
    thread principal); `reveal`/`Drop` restauram a janela principal e ressincronizam o HUD
@@ -512,8 +564,30 @@ Traits para:
    completo (contém token)** com aviso de que o token é secreto; o JSON completo fica só
    numa variável JS e é limpo/ocultado em erro ou quando o servidor para; nunca loga nem
    armazena o token.
+6. **Runtime, autoatendimento e runner nativo:** o cartão unificado `#ocm` ("OCM · OpenCode")
+   agrupa tudo; `#ocm-advanced` mantém MCP/Drive/CLI OCM/lançador em `<details>` recolhido.
+   `get_opencode_runtime_status` (janela `main`) sonda versões de npm/opencode/ocm com
+   limite de tempo e devolve detalhe amigável (npm ausente, etc.); `check_ocm` também tem
+   detalhe amigável quando falta. `install_opencode_runtime` (`#ocm-install-btn`, janela
+   `main`, bloqueado em modo privado) exige nonce backend de uso único (10 s, token
+   desarmado em modo privado/parada global) e executa exatamente
+   `npm install -g @opencode/cli@2.5.1 opencode-master@0.12.0` sem shell, com versões
+   fixadas, timeout de 5 min, execução única, cancelamento em parada global/modo privado,
+   saída limitada/redigida (256 KiB captura / 12.000 chars), resolução de npm
+   env/PATH/prefixo e invalidação de cache. `run_opencode_native` (janela `main`) rejeita
+   modo privado, valida pasta/perfil/tarefa e roda `opencode run <prompt>` (sem
+   `--auto`/`--yolo`), com contexto de tela opt-in (padrão DESLIGADO; resumo limitado/
+   redigido ≤1200 chars, omitido em modo privado/app excluído); inicia o MCP local em
+   loopback (`ensure_mcp_server_running`) e injeta o config mesclado com
+   `OPENCODE_CONFIG_CONTENT` existente (`mcp.multidive`), mantendo o bearer token só no
+   ambiente do processo filho (nunca argv/logs/saída), fail-open se o MCP falhar e
+   auto-parada do MCP se iniciado por essa execução via guard RAII; rechecagem de modo
+   privado antes de registrar/iniciar; single-flight/cancel/parada global/privado/saída;
+   timeout de 120 s; árvore de processos encerrada por `ProcessTreeGuard` (Job Object);
+   saída limitada/redigida. Enter na pasta do projeto abre o projeto; a tarefa roda só pelo
+   botão explícito **Executar no OpenCode**.
 
-### Voz: WASAPI + STT (fase 3 parcial)
+### Voz: WASAPI + STT em nuvem/offline e parcial (fase 3 parcial)
 
 1. **Captura de áudio:** `crates/mda-win/src/audio.rs` (`WasapiCapture`, captura WASAPI em
    modo compartilhado no endpoint padrão `eCapture`/`eConsole`, 16 kHz mono PCM16,
@@ -524,7 +598,24 @@ Traits para:
    `{ level, capturedMs }`. O áudio fica só em memória; amostras e WAV são zerados após o
    uso e não há gravação persistente. Fora do Windows `WasapiCapture` retorna
    `Unsupported`.
-2. **Configuração e STT:** `resolve_voice_stt_config` usa `SttConfig` (`mda-provider::stt`)
+2. **Configuração (API e offline):** `VoiceSettings` persistido em `settings.json`
+   (`mode:"api"|"offline"`, `offline_model:"base"|"small"|"turbo"`, `partial_enabled:false`
+   por padrão; modo API preserva o comportamento de env/cofre). `get_voice_settings`,
+   `set_voice_settings` e `download_voice_model` são `ensure_main_webview`; progresso
+   `voice://model-progress` é só `main` e limitado a ~200 ms. Dados offline em
+   `%LOCALAPPDATA%\MultiDiveAI\voice` (fallbacks) com `engine/` e `models/`. O zip oficial
+   do whisper.cpp é baixado de URL HTTPS fixa, extraído com `tar.exe -xf` do Windows (sem
+   shell, System32/PATH, zip apagado após extrair, `Release/whisper-server.exe`), e os
+   modelos GGML vêm do HuggingFace com tamanho exato (`ggml-base-q5_1.bin` 59.707.625 B,
+   `ggml-small-q5_1.bin` 190.085.487 B, `ggml-large-v3-turbo-q5_0.bin` 574.041.195 B),
+   `.part` + rename atômico, execução única e cancelamento por parada global. O motor local
+   roda `whisper-server.exe -m modelo --host 127.0.0.1 --port <efêmera> -l pt -nt -t <=4`
+   em loopback (single-flight, pronto em até 20 s, stdout drenado/stderr limitado,
+   `ProcessTreeGuard`, cache por modelo, parado em troca de modo/modelo, modo privado,
+   download e saída). A transcrição usa `transcribe_local_whisper` (multipart em memória
+   para `http://127.0.0.1:<porta>/inference`, redirects desligados, timeouts/limites, ≤4000
+   chars, buffers zerados; sem arquivos de áudio).
+3. **STT em nuvem:** `resolve_voice_stt_config` usa `SttConfig` (`mda-provider::stt`)
    com provider `openai` (padrão) ou `elevenlabs` (`MDA_STT_PROVIDER`, overrides
    `STT_API_URL`/`STT_MODEL`) e chave por precedência `STT_API_KEY` →
    `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → Windows Credential Manager
@@ -532,40 +623,53 @@ Traits para:
    ecoada/logada e redigida em `Debug`; o upload multipart segue HTTPS remoto/HTTP só
    loopback, sem userinfo/query/fragmento, sem redirects, timeout de 10 s de conexão/30 s
    total, limites de 4 MiB/512 KiB/4 KiB, erros sanitizados e transcript vazio rejeitado/
-   limitado a 4000 chars.
-3. **Comandos e eventos:** `get_voice_status`, `save_stt_api_key`, `clear_stt_api_key`,
-   `start_voice_capture` e `stop_voice_capture` são todos `ensure_main_webview` e devolvem
-   `VoiceStatus` camelCase (`status/detail/sttConfigured/sttProvider/sttSource/capturing/
-   lastTranscript/maxDurationMs/error`); `voice://state`, `voice://level` e
-   `voice://transcript` (`{text,isFinal,error}`) são emitidos apenas para `main` com
+   limitado a 4000 chars. Offline: `VoiceStatus` usa `sttProvider:"offline"`,
+   `sttSource:"local"`, `sttConfigured` = engine+modelo prontos e erros claros quando falta
+   modelo/engine, sem fingir escuta.
+4. **Comandos e eventos:** `get_voice_status`, `save_stt_api_key`, `clear_stt_api_key`,
+   `start_voice_capture`, `stop_voice_capture`, `get_voice_settings`, `set_voice_settings`
+   e `download_voice_model` são todos `ensure_main_webview` e devolvem `VoiceStatus`
+   camelCase (`status/detail/sttConfigured/sttProvider/sttSource/capturing/lastTranscript/
+   maxDurationMs/error`); `voice://state`, `voice://level`, `voice://transcript`
+   (`{text,isFinal,error}`) e `voice://model-progress` são emitidos apenas para `main` com
    `emit_to` (sem broadcast global). `stop_voice_capture` é parada suave (transcreve o
    áudio coletado); parada global e modo privado fazem hard cancel (param o microfone,
-   limpam estado e suprimem o transcript).
-4. **Privacidade e cancelamento:** modo privado bloqueia o início, limpa o último
-   transcript e cancela; app excluído em primeiro plano é rechecado a cada ~500 ms durante
-   a captura e cancela/descarta sem transcrever; o worker checa cancel/privacidade antes e
-   depois de iniciar o microfone; um novo início limpa `lastTranscript`. No encerramento
-   (`RunEvent::Exit`), `shutdown_voice_capture`/`take_voice_capture_for_shutdown` juntam
-   um worker em escuta, mas destacam um worker em `processing`
-   (`shutdown_should_join`), cujo resultado tardio é descartado; um guard de drop limpa a
-   posse em caso de panic. Um request STT em andamento não pode ser interrompido no
-   cancelamento/saída — o worker é destacado e o resultado é ignorado.
-5. **UI e fluxo:** `#voice-btn` alterna a captura; o painel compacto `#voice-panel` mostra
-   status, medidor de nível real, timer `capturedMs/maxDurationMs`, parar e transcript; o
-   bloco recolhível `<details class="stt-config">` fica dentro de Modelo & Provider com
-   input de senha/salvar/remover/saída. O frontend ignora eventos/transcript em modo
+   limpam estado e suprimem o transcript). `start_voice_capture` garante o engine offline
+   em `spawn_blocking` e recheca privacidade/exclusão/configuração. A transcrição parcial
+   opt-in (`partialEnabled`, intervalo ~900 ms, ≥700 ms de amostras novas, snapshot de 15 s/
+   240k amostras, worker único latest-wins, cancel/privacidade/ownership, buffers zerados)
+   emite `voice://transcript {isFinal:false}` só para texto não vazio e diferente, ignora
+   erros, nunca muda status nem dispara plano.
+5. **Privacidade e cancelamento:** modo privado bloqueia o início, limpa o último
+   transcript, para o engine offline e cancela; app excluído em primeiro plano é rechecado
+   a cada ~500 ms durante a captura e cancela/descarta sem transcrever; o worker checa
+   cancel/privacidade antes e depois de iniciar o microfone; um novo início limpa
+   `lastTranscript`. No encerramento (`RunEvent::Exit`),
+   `shutdown_voice_capture`/`take_voice_capture_for_shutdown` juntam um worker em escuta,
+   mas destacam um worker em `processing` (`shutdown_should_join`), cujo resultado tardio é
+   descartado; um guard de drop limpa a posse em caso de panic. O engine offline é parado em
+   troca de modo/modelo, modo privado, download e saída. Um request STT em andamento não
+   pode ser interrompido no cancelamento/saída — o worker é destacado e o resultado é
+   ignorado.
+6. **UI e fluxo:** `#voice-btn` alterna a captura; o painel compacto `#voice-panel` mostra
+   status, medidor de nível real, timer `capturedMs/maxDurationMs`, parar e transcript; a
+   configuração de Voz / STT fica em **Configuração › Voz / STT** (seletor API/offline,
+   toggle de transcrição parcial, modelo offline/tamanho/status/download/progresso e
+   gerenciador de chave do provedor API). O frontend ignora eventos/transcript em modo
    privado, limpa transcript/UI no modo privado, oculta `lastTranscript` antigo durante
    escuta/processamento, mostra o detalhe/dica do backend para modo privado/STT ausente e
-   desabilita o microfone em modo privado; o mock de navegador nunca finge estar ouvindo
-   ou configurado; tudo usa `textContent`. O transcript final preenche o campo do prompt e
-   aciona o fluxo dry-run existente (`runPlan()`) apenas quando não está em modo privado
-   nem ocupado; planejar nunca executa e cada passo continua exigindo aprovação na UI.
-6. **Validação:** testes automatizados são puros (helpers de áudio, URL/chave/multipart/
-   parser/erros do STT com servidores TCP mock locais, VAD/estado/redação/desligamento no
-   Tauri; nenhum microfone real nem provider real é chamado). Captura real de microfone
-   WASAPI, upload/transcrição em provider STT real, alternâncias de privacidade/exclusão
-   durante escuta/processamento e saída durante transcrição ainda exigem validação manual
-   no desktop Windows.
+   desabilita o microfone em modo privado; o mock de navegador nunca finge estar ouvindo,
+   configurado ou baixando; tudo usa `textContent`. O transcript final (`isFinal:true`)
+   preenche o campo do prompt e aciona o fluxo dry-run existente (`runPlan()`) apenas
+   quando não está em modo privado nem ocupado; planejar nunca executa e cada passo
+   continua exigindo aprovação na UI.
+7. **Validação:** testes automatizados são puros (helpers de áudio, URL/chave/multipart/
+   parser/erros do STT com servidores TCP mock locais, download URL/tamanho/.part/percentual,
+   args do whisper, worker parcial, VAD/estado/redação/desligamento no Tauri; nenhum
+   microfone real, provider real, download real ou engine real é chamado). Captura real de
+   microfone WASAPI, upload/transcrição em provider STT real, download/transcrição offline
+   reais, alternâncias de privacidade/exclusão durante escuta/processamento e saída durante
+   transcrição ainda exigem validação manual no desktop Windows.
 
 ## Segurança e privacidade
 
@@ -590,6 +694,20 @@ Traits para:
   checagem da lista de apps excluídos antes da confirmação (sem nonce para alvo excluído) e
   recheque antes de digitar, além de checagem de takeover entre digitar e Enter; lançamento sem shell, sem argumentos e com diretório local absoluto validado
   (prefixo verbatim removido; `\\?\UNC\...`/dispositivo rejeitados).
+- Autoatendimento OCM e runner nativo: somente janela principal, bloqueados em modo
+  privado; instalação com nonce backend de uso único (10 s), versões fixadas
+  (`@opencode/cli@2.5.1`, `opencode-master@0.12.0`), sem shell, timeout de 5 min,
+  single-flight, cancelamento em parada global/privado e saída limitada/redigida; token de
+  instalação desarmado em modo privado/parada global. `opencode run` sem
+  `--auto`/`--yolo`, contexto de tela opt-in (padrão desligado, omitido em modo
+  privado/excluído), token MCP só em `OPENCODE_CONFIG_CONTENT` do processo filho (nunca em
+  argv/logs/saída), MCP auto-iniciado/auto-parado, timeout de 120 s e árvore de processos
+  encerrada por Job Object (`ProcessTreeGuard`).
+- Permissões do agente: `permissions` em `settings.json` normalizado/limitado e aplicado no
+  backend em planejamento, execução, MCP `observe`/`screenshot`, UIA, prévia de captura,
+  percepção, perfil OCM e contexto nativo; `allowed_monitor` usa ids estáveis de
+  dispositivo e `allowed_targets` casa processo ou processo+título; modo privado e apps
+  excluídos sempre têm prioridade (fail-closed se não houver alvo verificável).
 - Modelo de ameaças, fronteiras de confiança e riscos residuais: [`docs/THREAT-MODEL.md`](THREAT-MODEL.md).
 - Modelo nunca pode aprovar a si mesmo; confirmação vem do usuário/UI.
 - Bloqueio de `type` em campos de senha e comandos destrutivos; modos `Preview` e `Guide`
@@ -606,23 +724,27 @@ Traits para:
   processo e não ativa a janela. Snapshots UIA nunca leem valores nem nome/id de senhas.
   Bloqueados nunca rodam; o próprio app e a shell nunca são alvo.
 - Chaves apenas em env ou cofre do SO; saída de CLI redigida; logs de auditoria sem segredos.
-  O cartão Modelo & Provider salva/remove a chave do DeepSeek no Windows Credential Manager
-  (`save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`), nunca devolve o
-  valor à UI e mantém `DEEPSEEK_API_KEY` com prioridade quando definido. O bloco **Voz /
-  STT** salva/remove a chave de voz no alvo `MultiDiveAI/SttApiKey`
+  A janela **Configuração** (seção DeepSeek) salva/remove a chave do DeepSeek no Windows
+  Credential Manager (`save_deepseek_api_key`/`clear_deepseek_api_key`/`get_secret_status`),
+  nunca devolve o valor à UI e mantém `DEEPSEEK_API_KEY` com prioridade quando definido. O
+  bloco **Voz / STT** salva/remove a chave de voz no alvo `MultiDiveAI/SttApiKey`
   (`save_stt_api_key`/`clear_stt_api_key`), com precedência `STT_API_KEY` →
   `OPENAI_API_KEY`/`ELEVENLABS_API_KEY` → cofre, mesma validação (8–512 chars, sem
   espaços/controle) e nunca devolve o valor à UI; erros de voz são sanitizados (inclusive
   tokens GitHub).
 - Voz: o áudio do microfone fica só em memória e é enviado ao provider STT configurado por
-  HTTPS (ou loopback se `STT_API_URL` apontar para um gateway local), com buffers
-  multipart/WAV zerados; o modo privado bloqueia o início, limpa o último transcript e faz
-  hard cancel, a parada global cancela sem transcrever, app excluído em primeiro plano é
-  rechecado a cada ~500 ms e cancela/descarta sem transcrever, e o encerramento destaca um
-  worker em transcrição (resultado descartado). Comandos de voz são restritos à janela
-  `main` e eventos `voice://*` são entregues apenas a `main`; o transcript (até 4000 chars)
-  é exibido na UI/prompt e só segue ao DeepSeek quando um plano dry-run é gerado. Um STT em
-  andamento não é interrompível no cancelamento/saída — seu resultado é ignorado.
+  HTTPS (ou loopback se `STT_API_URL` apontar para um gateway local) ou, no modo offline,
+  ao `whisper-server.exe` em loopback, com buffers multipart/WAV zerados; o modo privado
+  bloqueia o início, limpa o último transcript, para o engine e faz hard cancel, a parada
+  global cancela sem transcrever (e cancela download/parcial), app excluído em primeiro
+  plano é rechecado a cada ~500 ms e cancela/descarta sem transcrever, e o encerramento
+  destaca um worker em transcrição (resultado descartado). Comandos de voz são restritos à
+  janela `main` e eventos `voice://*` são entregues apenas a `main`; o transcript (até 4000
+  chars) é exibido na UI/prompt e só segue ao DeepSeek quando um plano dry-run é gerado.
+  Downloads offline usam só URLs HTTPS fixas/fixadas com validação de tamanho exato e
+  `.part` atômico; a transcrição parcial (opt-in) é limitada (15 s/240k amostras), zerada e
+  nunca dispara plano. Um STT em andamento não é interrompível no cancelamento/saída — seu
+  resultado é ignorado. Download/engine reais ainda exigem validação manual.
 - Controles globais: `Ctrl+Alt+Q` e a bandeja apenas cancelam plano, param a percepção e
   limpam o overlay; nenhum deles injeta input no desktop.
 - Privacidade: o modo privado (`set_private_mode`) bloqueia planejamento, captura,
@@ -690,18 +812,32 @@ Traits para:
   idle/planning/executing/awaiting/completed/error/stopped, privacidade, supressão de
   override por modo/privacidade, parada global em idle, progresso só por etapas
   executáveis, redação/limites de texto, serialização camelCase, posicionamento 24px e
-  predicados de visibilidade/click-through) e voz pura (VAD, throttle de nível/recheck de
+  predicados de visibilidade/click-through), voz pura (VAD, throttle de nível/recheck de
   privacidade, sanitização de erros incl. GitHub, decisão de join/detach no shutdown, guard
   de panic, preflight privado/excluído/duplicado, status/config erro e contrato camelCase
-  de `VoiceStatus`/eventos).
+  de `VoiceStatus`/eventos), permissões (normalização estrita/leniente, matching
+  processo/título, seleção de monitor, gates de observação/captura e persistência),
+  configuração offline (modelos/tamanhos/URLs, prontidão, args do whisper, worker parcial,
+  throttle de progresso), runtime/instalação OCM (nonce de duas etapas/args fixados) e
+  runner nativo (prompt/contexto de tela redigido/omitido, merge de
+  `OPENCODE_CONFIG_CONTENT`, token só em env, guard de MCP auto-iniciado).
 - `mda-win::audio`: helpers puros de WAV PCM16 (cabeçalho + amostras), RMS 0–100, downmix
   mono, resampler linear e streaming (fase/comprimento/continuidade entre pacotes),
   classificação/validação de mix format float32/PCM16/extensível e conversão de pacote a
   16 kHz; stub `Unsupported` fora do Windows (nenhum microfone real é capturado).
 - `mda-provider::stt`: resolução de provider/chave/precedência/overrides, validação de chave
-  sem eco, URL HTTPS/loopback, enquadramento multipart OpenAI/ElevenLabs, parsing/limite de
-  transcript e servidores TCP mock locais para ambos os providers, erros sanitizados sem eco
-  da chave e limite de resposta de 512 KiB (sem chamar API real).
+  sem eco, URL HTTPS/loopback, enquadramento multipart OpenAI/ElevenLabs/whisper.cpp local,
+  parsing/limite de transcript e servidores TCP mock locais para ambos os providers e para
+  `/inference`, erros sanitizados sem eco da chave e limite de resposta de 512 KiB (sem
+  chamar API/engine real).
+- `mda-provider::download`: política de URL (HTTPS ou loopback HTTP, rejeita
+  query/fragmento/userinfo), URLs/tamanhos fixados, validação de tamanho exato, `.part` +
+  rename atômico/limpeza, cancelamento e progresso em chunks com servidor TCP mock local
+  (sem baixar de GitHub/HuggingFace).
+- `mda-ocm` (resolução de programas) e `mda-win` (`process_tree.rs`/`windows_list.rs`):
+  resolução env/PATH/prefixo npm, specs fixadas, sanitização de títulos/detecção de
+  navegador/listagem limitada e fallback do guard de Job Object (sem matar processos reais
+  nos testes).
 - `mda-win::secret`/`hotkey`/`hooks`: validação das chaves DeepSeek e STT (tamanho/
   caracteres), alvos `MultiDiveAI/DeepSeekApiKey` e `MultiDiveAI/SttApiKey`, rótulo do
   atalho global, `DoubleEscapeTracker`/flag de takeover puros e
@@ -722,20 +858,21 @@ Traits para:
   estrutural/`Debug`.
 - `mda-win` fixtures: `pipeline_fixture.rs` com frames BGRA sintéticos cobre change gate,
   JPEG, frame ring e latência (sem captura real de tela).
-- Verificação executada neste ciclo: `cargo test --workspace` (294 passed, 0 failed, 1
+- Verificação executada neste ciclo: `cargo test --workspace` (345 passed, 0 failed, 1
   ignored — teste pré-existente `tests::capture_command_works_on_a_real_desktop` de
   captura real em desktop interativo Windows), `cargo clippy --workspace --all-targets
   -- -D warnings` e `cargo fmt --all -- --check` limpos, e `npm run build` (tsc + Vite,
   emitindo `dist/index.html`, `dist/hud.html` e `dist/overlay.html`) passou. `npm run
   tauri build` foi verificado na árvore anterior (HEAD 081c922: `multidive.exe` release +
   NSIS 3,59 MiB e MSI 5,24 MiB; smoke abriu a janela principal com HUD e overlay ocultos
-  em idle) e não foi reexecutado neste ciclo. `cargo deny check` (cargo-deny 0.22.3) e
-  `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilidades em 426 dependências) foram
-  verificados anteriormente (tudo ok) e seguem inalterados (sem mudança em
-  `Cargo.lock`/versões de dependências); continuam integrados ao CI. Assinatura de
-  instalador e validação manual em desktop real (WGC/GDI/UIA/SendInput/hooks, HUD
-  flutuante real: visibilidade/click-through/transparência/interação com Drive e voz:
-  captura WASAPI real + upload/transcrição em provider STT real) ainda não foram
+  em idle) e não foi reexecutado para esta árvore mais nova (pendente/manual). `cargo deny
+  check` (cargo-deny 0.22.3) e `cargo audit` (cargo-audit 0.23.0: 0 vulnerabilidades em
+  426 dependências) foram verificados anteriormente (tudo ok) e seguem inalterados (sem
+  mudança em `Cargo.lock`/versões de dependências); continuam integrados ao CI. Assinatura
+  de instalador e validação manual em desktop real (WGC/GDI/UIA/SendInput/hooks, HUD
+  flutuante real: visibilidade/click-through/transparência/interação com Drive, voz:
+  captura WASAPI real + upload/transcrição em provider STT real + download/transcrição
+  offline real do Whisper local, e execuções reais de `opencode`/`npm`) ainda não foram
   executadas.
 - Privacidade: normalização/deduplicação de exclusões por processo (sem caminho, limites),
   correspondência com/sem `.exe` e rejeição de alvos excluídos; `ExternalTarget` expõe
