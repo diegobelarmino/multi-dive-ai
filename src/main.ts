@@ -242,6 +242,7 @@ interface AgentTargetPermission {
 interface AgentPermissions {
   allowedMonitor: string | null;
   allowedTargets: AgentTargetPermission[];
+  allowAllApps: boolean;
 }
 
 interface AgentTargets {
@@ -491,6 +492,9 @@ const settingsCloseBtn = byId<HTMLButtonElement>("settings-close-btn");
 const permissionScreens = byId<HTMLDivElement>("permission-screens");
 const permissionWindows = byId<HTMLDivElement>("permission-windows");
 const permissionAllowed = byId<HTMLDivElement>("permission-allowed");
+const permissionAllowAllBtn = byId<HTMLButtonElement>("permission-allow-all-btn");
+const permissionDenyAllBtn = byId<HTMLButtonElement>("permission-deny-all-btn");
+const permissionModeHint = byId<HTMLParagraphElement>("permission-mode-hint");
 const permissionRefreshBtn = byId<HTMLButtonElement>("permission-refresh-btn");
 const permissionOutput = byId<HTMLPreElement>("permission-output");
 const planBtn = byId<HTMLButtonElement>("plan-btn");
@@ -680,7 +684,7 @@ function mockAgentTargets(): AgentTargets {
   return {
     monitors: [],
     windows: [],
-    permissions: { allowedMonitor: null, allowedTargets: [] },
+    permissions: { allowedMonitor: null, allowedTargets: [], allowAllApps: true },
   };
 }
 
@@ -1326,12 +1330,17 @@ function openCodeRuntimeReady(runtime: OpenCodeRuntimeStatus | null): boolean {
 function applyOcmRuntimeStatus(runtime: OpenCodeRuntimeStatus): void {
   ocmRuntime = runtime;
   const ready = openCodeRuntimeReady(runtime);
+  if (ready) {
+    disarmOcmInstall();
+    clearOcmInstallOutput();
+  }
   if (!isTauri) {
     ocmTag.textContent = "Desktop";
     ocmTag.className = "tag muted";
     ocmDot.className = "status-dot neutral";
     ocmDetail.textContent = runtime.detail || DESKTOP_ONLY_MESSAGE;
     ocmInstallBtn.hidden = true;
+    ocmInstallBtn.disabled = ocmInstallBusy;
     return;
   }
   ocmTag.textContent = ready ? "Pronto" : "Instalar";
@@ -1342,7 +1351,9 @@ function applyOcmRuntimeStatus(runtime: OpenCodeRuntimeStatus): void {
       .map((value) => (value ?? "").trim())
       .filter(Boolean)
       .join(" · ");
-    ocmDetail.textContent = versions ? `OpenCode e OCM prontos · ${versions}` : "OpenCode e OCM prontos";
+    const detail = (runtime.detail ?? "").trim();
+    ocmDetail.textContent =
+      detail || (versions ? `OpenCode e OCM prontos · ${versions}` : "OpenCode e OCM prontos");
   } else {
     const missing: string[] = [];
     if (!runtime.npmAvailable) missing.push("npm");
@@ -1351,9 +1362,6 @@ function applyOcmRuntimeStatus(runtime: OpenCodeRuntimeStatus): void {
     const noun = missing.length > 1 ? "não encontrados" : "não encontrado";
     const label = missing.length > 0 ? missing.join(", ") : "OpenCode/OCM";
     ocmDetail.textContent = `${label} ${noun} — clique em Instalar`;
-  }
-  if (ready) {
-    disarmOcmInstall();
   }
   ocmInstallBtn.hidden = ready || ocmInstallBusy;
   ocmInstallBtn.disabled = ocmInstallBusy;
@@ -1375,6 +1383,12 @@ function disarmOcmInstallApproval(): void {
   if (!ocmInstallBusy) {
     ocmInstallBtn.disabled = false;
   }
+}
+
+function clearOcmInstallOutput(): void {
+  ocmInstallOutput.textContent = "";
+  ocmInstallOutput.classList.remove("error");
+  ocmInstallOutput.hidden = true;
 }
 
 function renderOcmInstallOutput(message: string, details: string, isError: boolean): void {
@@ -1399,6 +1413,10 @@ async function refreshOcmRuntime(showChecking = false): Promise<void> {
     if (isTauri) {
       try {
         const legacy = await invoke<OcmCheck>("check_ocm");
+        if (legacy.available) {
+          disarmOcmInstall();
+          clearOcmInstallOutput();
+        }
         ocmTag.textContent = legacy.available ? "Pronto" : "Instalar";
         ocmTag.className = `tag ${legacy.available ? "ok" : "amber-tag"}`;
         ocmDot.className = `status-dot ${legacy.available ? "" : "warn"}`;
@@ -1406,6 +1424,7 @@ async function refreshOcmRuntime(showChecking = false): Promise<void> {
           ? legacy.versionLine || legacy.detail || "OpenCode e OCM prontos"
           : "OpenCode/OCM não encontrados — clique em Instalar";
         ocmInstallBtn.hidden = legacy.available || ocmInstallBusy;
+        ocmInstallBtn.disabled = ocmInstallBusy;
         return;
       } catch {
         // Usa a mensagem amigável abaixo quando o runtime não pôde ser consultado.
@@ -2624,20 +2643,24 @@ function normalizeAgentPermissions(raw: AgentPermissions | null | undefined): Ag
     typeof raw?.allowedMonitor === "string" && raw.allowedMonitor.trim()
       ? raw.allowedMonitor
       : null;
+  // Fail closed: only an explicit `true` permits every app.
+  const allowAllApps = raw?.allowAllApps === true;
   const allowedTargets: AgentTargetPermission[] = [];
-  const seen = new Set<string>();
-  const entries = Array.isArray(raw?.allowedTargets) ? raw.allowedTargets : [];
-  for (const entry of entries) {
-    if (!entry || typeof entry.processName !== "string") continue;
-    const processName = entry.processName.trim();
-    if (!processName) continue;
-    const title = typeof entry.title === "string" && entry.title.trim() ? entry.title : null;
-    const key = `${processName.toLowerCase()}\u0000${(title ?? "").toLowerCase()}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    allowedTargets.push({ processName, title });
+  if (!allowAllApps) {
+    const seen = new Set<string>();
+    const entries = Array.isArray(raw?.allowedTargets) ? raw.allowedTargets : [];
+    for (const entry of entries) {
+      if (!entry || typeof entry.processName !== "string") continue;
+      const processName = entry.processName.trim();
+      if (!processName) continue;
+      const title = typeof entry.title === "string" && entry.title.trim() ? entry.title : null;
+      const key = `${processName.toLowerCase()}\u0000${(title ?? "").toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      allowedTargets.push({ processName, title });
+    }
   }
-  return { allowedMonitor, allowedTargets };
+  return { allowedMonitor, allowedTargets, allowAllApps };
 }
 
 function permissionTargetKey(target: AgentTargetPermission): string {
@@ -2696,6 +2719,35 @@ function renderPermissionScreens(permissions: AgentPermissions): void {
   }
 }
 
+function permissionModeHintText(permissions: AgentPermissions): string {
+  if (permissionsBusy && !permissionsLoaded) {
+    return "Carregando permissões...";
+  }
+  if (permissions.allowAllApps) {
+    return "Qualquer app aberto ou que o agente abrir está permitido. Apps excluídos e modo privado continuam bloqueados.";
+  }
+  if (permissions.allowedTargets.length === 0) {
+    return "Nenhum app permitido — selecione abaixo.";
+  }
+  return "Somente os apps/janelas selecionados estão permitidos.";
+}
+
+function renderPermissionAppsMode(permissions: AgentPermissions): void {
+  const allowAll = permissions.allowAllApps;
+  const showSelectedHint = !permissionsBusy || permissionsLoaded;
+  permissionAllowAllBtn.classList.toggle("active", allowAll);
+  permissionAllowAllBtn.setAttribute("aria-pressed", String(allowAll));
+  permissionAllowAllBtn.disabled = permissionsBusy;
+  permissionDenyAllBtn.classList.toggle("active", !allowAll);
+  permissionDenyAllBtn.setAttribute("aria-pressed", String(!allowAll));
+  permissionDenyAllBtn.disabled = permissionsBusy;
+  permissionModeHint.textContent = permissionModeHintText(permissions);
+  permissionModeHint.classList.toggle(
+    "warn",
+    showSelectedHint && !allowAll && permissions.allowedTargets.length === 0,
+  );
+}
+
 function renderPermissionWindows(permissions: AgentPermissions): void {
   permissionWindows.replaceChildren();
   if (!isTauri) {
@@ -2711,6 +2763,7 @@ function renderPermissionWindows(permissions: AgentPermissions): void {
     appendPermissionEmpty(permissionWindows, "Nenhuma janela aberta encontrada.");
     return;
   }
+  const allowAll = permissions.allowAllApps;
   for (const win of windows) {
     const processName = (win.processName ?? "").trim();
     if (!processName) continue;
@@ -2732,41 +2785,34 @@ function renderPermissionWindows(permissions: AgentPermissions): void {
     const actions = document.createElement("div");
     actions.className = "permission-window-actions";
 
-    const appAllowed = permissions.allowedTargets.some(
-      (entry) =>
-        entry.title === null && entry.processName.toLowerCase() === processName.toLowerCase(),
-    );
-    const appBtn = document.createElement("button");
-    appBtn.type = "button";
-    appBtn.className = "ghost-btn permission-add-btn";
-    appBtn.disabled = permissionsBusy || appAllowed;
-    appBtn.textContent = appAllowed ? "App permitido" : "Permitir app";
-    appBtn.addEventListener("click", () => {
-      void addAllowedTarget({ processName, title: null });
-    });
-    actions.appendChild(appBtn);
-
-    if (titleText) {
-      const windowAllowed = permissions.allowedTargets.some(
-        (entry) =>
-          entry.title !== null &&
-          entry.processName.toLowerCase() === processName.toLowerCase() &&
-          entry.title.toLowerCase() === titleText.toLowerCase(),
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost-btn permission-add-btn";
+    if (allowAll) {
+      button.disabled = true;
+      button.textContent = "Permitido";
+      button.title = "Permitido porque a opção Permitir tudo está ativa";
+    } else {
+      const target: AgentTargetPermission =
+        win.browser && titleText
+          ? { processName, title: titleText }
+          : { processName, title: null };
+      const targetKey = permissionTargetKey(target);
+      const allowed = permissions.allowedTargets.some(
+        (entry) => permissionTargetKey(entry) === targetKey,
       );
-      const windowBtn = document.createElement("button");
-      windowBtn.type = "button";
-      windowBtn.className = "ghost-btn permission-add-btn";
-      windowBtn.disabled = permissionsBusy || windowAllowed;
-      windowBtn.textContent = windowAllowed
-        ? "Permitido"
-        : win.browser
-          ? "Permitir aba/janela"
-          : "Permitir janela/aba";
-      windowBtn.addEventListener("click", () => {
-        void addAllowedTarget({ processName, title: titleText });
+      button.disabled = permissionsBusy;
+      button.classList.toggle("permitted", allowed);
+      button.setAttribute("aria-pressed", String(allowed));
+      button.textContent = allowed ? "Permitido ✓" : "Permitir";
+      button.title = allowed
+        ? "Clique para remover a permissão deste alvo"
+        : "Clique para permitir este alvo";
+      button.addEventListener("click", () => {
+        void toggleAllowedTarget(target);
       });
-      actions.appendChild(windowBtn);
     }
+    actions.appendChild(button);
 
     row.append(info, actions);
     permissionWindows.appendChild(row);
@@ -2779,8 +2825,17 @@ function renderPermissionAllowed(permissions: AgentPermissions): void {
     appendPermissionEmpty(permissionAllowed, DESKTOP_ONLY_MESSAGE);
     return;
   }
+  if (permissions.allowAllApps) {
+    const chip = document.createElement("span");
+    chip.className = "permission-chip permission-chip-all";
+    const label = document.createElement("span");
+    label.textContent = "Todos os apps permitidos";
+    chip.appendChild(label);
+    permissionAllowed.appendChild(chip);
+    return;
+  }
   if (permissions.allowedTargets.length === 0) {
-    appendPermissionEmpty(permissionAllowed, "Nenhum alvo liberado — o agente segue as regras padrão.");
+    appendPermissionEmpty(permissionAllowed, "Nenhum app selecionado.");
     return;
   }
   for (const target of permissions.allowedTargets) {
@@ -2812,6 +2867,7 @@ function renderPermissionAllowed(permissions: AgentPermissions): void {
 
 function renderAgentPermissionsUi(): void {
   const permissions = currentPermissions();
+  renderPermissionAppsMode(permissions);
   renderPermissionScreens(permissions);
   renderPermissionWindows(permissions);
   renderPermissionAllowed(permissions);
@@ -2899,22 +2955,55 @@ async function saveAgentPermissions(next: AgentPermissions): Promise<void> {
 
 async function addAllowedTarget(target: AgentTargetPermission): Promise<void> {
   const permissions = currentPermissions();
+  if (permissions.allowAllApps) return;
   const key = permissionTargetKey(target);
   if (permissions.allowedTargets.some((entry) => permissionTargetKey(entry) === key)) return;
   await saveAgentPermissions({
     ...permissions,
+    allowAllApps: false,
     allowedTargets: [...permissions.allowedTargets, target],
   });
 }
 
 async function removeAllowedTarget(target: AgentTargetPermission): Promise<void> {
   const permissions = currentPermissions();
+  if (permissions.allowAllApps) return;
   const key = permissionTargetKey(target);
   await saveAgentPermissions({
     ...permissions,
+    allowAllApps: false,
     allowedTargets: permissions.allowedTargets.filter(
       (entry) => permissionTargetKey(entry) !== key,
     ),
+  });
+}
+
+async function toggleAllowedTarget(target: AgentTargetPermission): Promise<void> {
+  if (permissionsBusy) return;
+  const permissions = currentPermissions();
+  if (permissions.allowAllApps) return;
+  const key = permissionTargetKey(target);
+  if (permissions.allowedTargets.some((entry) => permissionTargetKey(entry) === key)) {
+    await removeAllowedTarget(target);
+  } else {
+    await addAllowedTarget(target);
+  }
+}
+
+async function selectAllowAllApps(): Promise<void> {
+  if (permissionsBusy) return;
+  if (currentPermissions().allowAllApps) return;
+  await saveAgentPermissions({ allowedMonitor: null, allowedTargets: [], allowAllApps: true });
+}
+
+async function selectSpecificApps(): Promise<void> {
+  if (permissionsBusy) return;
+  const permissions = currentPermissions();
+  if (!permissions.allowAllApps) return;
+  await saveAgentPermissions({
+    allowedMonitor: permissions.allowedMonitor,
+    allowedTargets: [],
+    allowAllApps: false,
   });
 }
 
@@ -4395,6 +4484,8 @@ settingsBackdrop.addEventListener("click", (event) => {
   }
 });
 permissionRefreshBtn.addEventListener("click", () => void loadAgentTargets(true));
+permissionAllowAllBtn.addEventListener("click", () => void selectAllowAllApps());
+permissionDenyAllBtn.addEventListener("click", () => void selectSpecificApps());
 document.addEventListener("keydown", (event) => {
   if (event.defaultPrevented || event.isComposing) return;
   if (event.key === "Escape") {

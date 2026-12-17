@@ -1,10 +1,11 @@
 use base64::Engine as _;
 use mda_core::{Action, ActionKind, NormalizedPoint};
 use mda_ocm::{
-    build_ocm_mcp_preset, build_ocm_slash_command, classify_args, invalidate_npm_prefix_cache,
-    redact_sensitive, resolve_npm_program_detailed, resolve_ocm_program_detailed,
-    resolve_opencode_program, resolve_opencode_program_detailed, resolve_project_dir,
-    validate_mcp_token, OcmAccess, OcmAutomationProfile, OcmBridge, OcmError, OcmOutput,
+    build_ocm_mcp_preset, build_ocm_slash_command, classify_args, detect_ocm_plugin,
+    invalidate_npm_prefix_cache, redact_sensitive, resolve_npm_program_detailed,
+    resolve_ocm_program_detailed, resolve_opencode_program, resolve_opencode_program_detailed,
+    resolve_project_dir, validate_mcp_token, OcmAccess, OcmAutomationProfile, OcmBridge, OcmError,
+    OcmOutput,
 };
 use mda_platform::{AudioCapture, CaptureConfig, MonitorInfo, SecretKind, SecretStore};
 use mda_provider::download::{
@@ -99,6 +100,7 @@ const MONITOR_NOT_ALLOWED_ERROR: &str =
     "Este alvo está em uma tela não permitida. Ajuste em Configuração › Permissões.";
 const TARGET_NOT_ALLOWED_ERROR: &str =
     "Este alvo não está nas permissões do agente. Ajuste em Configuração › Permissões.";
+const NO_APPS_ALLOWED_ERROR: &str = "Nenhum app permitido. Em Configuração › Permissões, escolha Permitir tudo ou selecione apps específicos.";
 const MONITOR_CHECK_FAILED_ERROR: &str =
     "Não foi possível verificar a tela permitida. Ajuste em Configuração › Permissões.";
 const CAPTURE_PERMISSIONS_ERROR: &str =
@@ -109,11 +111,22 @@ const PRIVATE_INSTALL_ERROR: &str =
     "Modo privado ativo: instalação bloqueada. Desative o modo privado primeiro.";
 const PRIVATE_TARGET_LIST_ERROR: &str = "Modo privado ativo: lista de alvos bloqueada.";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct AgentPermissions {
     allowed_monitor: Option<String>,
     allowed_targets: Vec<AllowedTarget>,
+    allow_all_apps: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            allowed_monitor: None,
+            allowed_targets: Vec::new(),
+            allow_all_apps: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -219,6 +232,7 @@ fn normalize_agent_permissions_strict(
     permissions: &AgentPermissions,
 ) -> Result<AgentPermissions, String> {
     let allowed_monitor = normalize_allowed_monitor(permissions.allowed_monitor.as_deref())?;
+    let allow_all_apps = permissions.allow_all_apps;
     let mut allowed_targets: Vec<AllowedTarget> = Vec::new();
     for raw in &permissions.allowed_targets {
         let Some(target) = normalize_allowed_target(raw)? else {
@@ -235,9 +249,13 @@ fn normalize_agent_permissions_strict(
             }
         }
     }
+    if allow_all_apps {
+        allowed_targets.clear();
+    }
     Ok(AgentPermissions {
         allowed_monitor,
         allowed_targets,
+        allow_all_apps,
     })
 }
 
@@ -260,9 +278,21 @@ fn normalize_agent_permissions_lenient(permissions: &AgentPermissions) -> AgentP
             allowed_targets.push(target);
         }
     }
+    // Legacy settings lacked `allow_all_apps`: empty targets meant unrestricted
+    // and non-empty targets meant a selected allow-list. Infer selected mode so
+    // old restricted configs keep restricting after upgrade.
+    let allow_all_apps = if permissions.allow_all_apps && !allowed_targets.is_empty() {
+        false
+    } else {
+        permissions.allow_all_apps
+    };
+    if allow_all_apps {
+        allowed_targets.clear();
+    }
     AgentPermissions {
         allowed_monitor,
         allowed_targets,
+        allow_all_apps,
     }
 }
 
@@ -707,8 +737,11 @@ fn permissions_allow_target(
     title: &str,
     permissions: &AgentPermissions,
 ) -> Result<(), String> {
-    if permissions.allowed_targets.is_empty() {
+    if permissions.allow_all_apps {
         return Ok(());
+    }
+    if permissions.allowed_targets.is_empty() {
+        return Err(NO_APPS_ALLOWED_ERROR.to_string());
     }
     if permissions
         .allowed_targets
@@ -825,14 +858,18 @@ fn ensure_target_permitted(state: &AppState, target: &ExternalTarget) -> Result<
 
 /// Gate screen captures (MCP screenshot, UI preview, continuous perception)
 /// against agent target permissions. Monitor-only restrictions are handled by
-/// `apply_allowed_monitor`; when `allowed_targets` is non-empty the current
-/// foreground target (or the last known valid target) must be permitted.
+/// `apply_allowed_monitor`; in selected mode the current foreground target (or
+/// the last known valid target) must be permitted, and an empty selection fails
+/// closed with a clear error.
 fn capture_target_gate(
     permissions: &AgentPermissions,
     target: Option<&ExternalTarget>,
 ) -> Result<(), String> {
-    if permissions.allowed_targets.is_empty() {
+    if permissions.allow_all_apps {
         return Ok(());
+    }
+    if permissions.allowed_targets.is_empty() {
+        return Err(NO_APPS_ALLOWED_ERROR.to_string());
     }
     let Some(target) = target else {
         return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
@@ -857,7 +894,7 @@ fn capture_target_gate_for_state(
     state: &AppState,
     permissions: &AgentPermissions,
 ) -> Result<(), String> {
-    if permissions.allowed_targets.is_empty() {
+    if permissions.allow_all_apps {
         return Ok(());
     }
     let target = resolve_capture_permission_target(state);
@@ -881,8 +918,11 @@ fn perception_frame_permitted(
             return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
         }
     }
-    if permissions.allowed_targets.is_empty() {
+    if permissions.allow_all_apps {
         return Ok(());
+    }
+    if permissions.allowed_targets.is_empty() {
+        return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
     }
     let Some(target) = target else {
         return Err(CAPTURE_PERMISSIONS_ERROR.to_string());
@@ -896,7 +936,7 @@ fn perception_frame_permitted(
 }
 
 fn permissions_restrict_observation(permissions: &AgentPermissions) -> bool {
-    !permissions.allowed_targets.is_empty()
+    !permissions.allow_all_apps
         || permissions
             .allowed_monitor
             .as_deref()
@@ -3215,9 +3255,26 @@ struct OcmCheck {
     exit_code: Option<i32>,
 }
 
+const OCM_PLUGIN_ONLY_DETAIL: &str = "OCM instalado como plugin do OpenCode (CLI `ocm` não encontrado no PATH/npm). Use a execução nativa do OpenCode ou instale o CLI OCM.";
+
+fn ocm_plugin_only_check() -> OcmCheck {
+    OcmCheck {
+        available: false,
+        detail: OCM_PLUGIN_ONLY_DETAIL.to_string(),
+        version_line: None,
+        exit_code: None,
+    }
+}
+
 #[tauri::command]
 fn check_ocm() -> OcmCheck {
     let resolution = resolve_ocm_program_detailed();
+    // When the `ocm` CLI is absent but OCM is installed as an OpenCode plugin,
+    // report that clearly instead of a raw spawn error. The CLI bridge still
+    // requires the `ocm` binary, so `available` stays false.
+    if !resolution.found && detect_ocm_plugin().is_some() {
+        return ocm_plugin_only_check();
+    }
     let bridge = OcmBridge::new(resolution.program.clone());
     let args = vec!["version".to_string()];
     match bridge.run(&args) {
@@ -3244,6 +3301,9 @@ fn check_ocm() -> OcmCheck {
             }
         }
         Err(err) => {
+            if !resolution.found && detect_ocm_plugin().is_some() {
+                return ocm_plugin_only_check();
+            }
             let raw_error = truncate_safe_text(&err.to_string(), 140);
             OcmCheck {
                 available: false,
@@ -3349,6 +3409,44 @@ fn probe_program_runtime(program: &Path, found: bool) -> (bool, Option<String>) 
     (available, version)
 }
 
+const OCM_PLUGIN_VERSION_LABEL: &str = "plugin (OpenCode)";
+
+/// Extract the first `major.minor.patch` numeric triplet from a version line
+/// such as `opencode v2.5.1` -> `2.5.1`.
+fn extract_version_triplet(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        let mut j = i;
+        loop {
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j == start {
+                break;
+            }
+            parts.push(&text[start..j]);
+            if parts.len() == 3 {
+                return Some(format!("{}.{}.{}", parts[0], parts[1], parts[2]));
+            }
+            if j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        i = j.max(i + 1);
+    }
+    None
+}
+
+#[cfg(test)]
 fn build_opencode_runtime_status(
     npm_available: bool,
     opencode_available: bool,
@@ -3356,6 +3454,46 @@ fn build_opencode_runtime_status(
     opencode_version: Option<String>,
     ocm_version: Option<String>,
 ) -> OpenCodeRuntimeStatus {
+    build_opencode_runtime_status_with_plugin(
+        npm_available,
+        opencode_available,
+        ocm_available,
+        opencode_version,
+        ocm_version,
+        None,
+    )
+}
+
+fn build_opencode_runtime_status_with_plugin(
+    npm_available: bool,
+    opencode_available: bool,
+    ocm_available: bool,
+    opencode_version: Option<String>,
+    ocm_version: Option<String>,
+    ocm_plugin: Option<&str>,
+) -> OpenCodeRuntimeStatus {
+    let plugin_only = ocm_available
+        && ocm_plugin.is_some_and(|detail| !detail.trim().is_empty())
+        && ocm_version.as_deref() == Some(OCM_PLUGIN_VERSION_LABEL);
+    if opencode_available && plugin_only {
+        let detail = match opencode_version
+            .as_deref()
+            .and_then(extract_version_triplet)
+        {
+            Some(version) => {
+                format!("OpenCode {version} + OCM (plugin do OpenCode) prontos.")
+            }
+            None => "OpenCode + OCM (plugin do OpenCode) prontos.".to_string(),
+        };
+        return OpenCodeRuntimeStatus {
+            npm_available,
+            opencode_available,
+            ocm_available,
+            opencode_version,
+            ocm_version,
+            detail,
+        };
+    }
     let missing = match (opencode_available, ocm_available) {
         (true, true) => None,
         (false, false) => Some("OpenCode e OCM não encontrados — clique em Instalar."),
@@ -3382,18 +3520,27 @@ fn collect_opencode_runtime_status() -> OpenCodeRuntimeStatus {
     let npm_resolution = resolve_npm_program_detailed();
     let opencode_resolution = resolve_opencode_program_detailed();
     let ocm_resolution = resolve_ocm_program_detailed();
+    let ocm_plugin = detect_ocm_plugin();
     let npm_probe = run_version_probe(&npm_resolution.program, &["--version"]);
     let npm_available = npm_resolution.found || npm_probe.is_some();
     let (opencode_available, opencode_version) =
         probe_program_runtime(&opencode_resolution.program, opencode_resolution.found);
-    let (ocm_available, ocm_version) =
-        probe_program_runtime(&ocm_resolution.program, ocm_resolution.found);
-    build_opencode_runtime_status(
+    // When the `ocm` CLI is missing, do not spawn it; a detected OpenCode
+    // plugin layout still counts as OCM available for the runtime status.
+    let (ocm_available, ocm_version) = if ocm_resolution.found {
+        probe_program_runtime(&ocm_resolution.program, true)
+    } else if ocm_plugin.is_some() {
+        (true, Some(OCM_PLUGIN_VERSION_LABEL.to_string()))
+    } else {
+        (false, None)
+    };
+    build_opencode_runtime_status_with_plugin(
         npm_available,
         opencode_available,
         ocm_available,
         opencode_version,
         ocm_version,
+        ocm_plugin.as_deref(),
     )
 }
 
@@ -3407,7 +3554,7 @@ async fn get_opencode_runtime_status(
         .map_err(|err| format!("Falha ao verificar o runtime OpenCode/OCM: {err}"))
 }
 
-const OPENCODE_INSTALL_APPROVAL_TTL_MS: u64 = 10_000;
+const OPENCODE_INSTALL_TTL_MS: u64 = 60_000;
 const OPENCODE_INSTALL_TIMEOUT_MS: u64 = 300_000;
 const OPENCODE_INSTALL_POLL_MS: u64 = 100;
 const OPENCODE_INSTALL_MAX_CAPTURE_BYTES: usize = 256 * 1024;
@@ -3420,7 +3567,7 @@ const OPENCODE_INSTALL_ARGS: &[&str] = &["install", "-g", OPENCODE_CLI_SPEC, OPE
 
 fn remaining_install_approval_ms(issued_at_ms: u64, now_ms: u64) -> u64 {
     issued_at_ms
-        .saturating_add(OPENCODE_INSTALL_APPROVAL_TTL_MS)
+        .saturating_add(OPENCODE_INSTALL_TTL_MS)
         .saturating_sub(now_ms)
 }
 
@@ -3514,12 +3661,12 @@ fn evaluate_install_approval(
             .map_err(|_| "Estado de confirmação de instalação indisponível.".to_string())?;
         *pending = Some(PendingOcmInstall {
             nonce: nonce.clone(),
-            expires_at_ms: now.saturating_add(OPENCODE_INSTALL_APPROVAL_TTL_MS),
+            expires_at_ms: now.saturating_add(OPENCODE_INSTALL_TTL_MS),
         });
     }
     Ok(InstallApprovalDecision::ApprovalRequired {
         nonce,
-        expires_in_ms: OPENCODE_INSTALL_APPROVAL_TTL_MS,
+        expires_in_ms: OPENCODE_INSTALL_TTL_MS,
     })
 }
 
@@ -3738,7 +3885,8 @@ async fn install_opencode_runtime(
                 Ok(OpenCodeInstallOutcome {
                     status: "approval_required".to_string(),
                     message: format!(
-                        "Confirme para instalar OpenCode {OPENCODE_CLI_VERSION} e OCM {OPENCODE_MASTER_VERSION} globalmente via npm."
+                        "Confirme para instalar OpenCode {OPENCODE_CLI_VERSION} e OCM {OPENCODE_MASTER_VERSION} globalmente via npm (confirmação válida por {} s).",
+                        OPENCODE_INSTALL_TTL_MS / 1000
                     ),
                     approval_token: Some(nonce),
                     expires_in_ms: Some(expires_in_ms),
@@ -7073,12 +7221,22 @@ fn cancel_opencode_native(state: &AppState) {
 }
 
 fn opencode_program_display_name(program: &Path) -> String {
-    program
+    let name = program
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.is_empty())
-        .unwrap_or("opencode")
-        .to_string()
+        .unwrap_or("opencode");
+    let lower = name.to_ascii_lowercase();
+    // The bundled OpenCode Desktop CLI (`opencode-cli.exe`) is presented as
+    // plain `opencode` in previews; never expose the user's full path.
+    if matches!(
+        lower.as_str(),
+        "opencode-cli.exe" | "opencode-cli.cmd" | "opencode-cli.bat" | "opencode-cli"
+    ) {
+        "opencode".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 fn truncate_text_chars(input: &str, max_chars: usize) -> String {
@@ -11004,6 +11162,7 @@ mod tests {
                     process_name: "Code.EXE".to_string(),
                     title: Some("Projeto".to_string()),
                 }],
+                allow_all_apps: false,
             },
             voice: VoiceSettings {
                 mode: "offline".to_string(),
@@ -11035,6 +11194,7 @@ mod tests {
                 title: Some("Projeto".to_string()),
             }]
         );
+        assert!(!loaded.permissions.allow_all_apps);
 
         std::fs::write(
             &path,
@@ -14116,6 +14276,18 @@ mod tests {
             opencode_native_command_preview(Path::new("opencode"), "/plan algo", true),
             "opencode run /plan algo …"
         );
+        // Desktop bundled CLI is shown as friendly `opencode`, never the full path.
+        let desktop_cli = Path::new(
+            r"C:\Users\diego\AppData\Roaming\ai.opencode.desktop\cli\2.5.1-x64\opencode-cli.exe",
+        );
+        assert_eq!(opencode_program_display_name(desktop_cli), "opencode");
+        let preview = opencode_native_command_preview(desktop_cli, "/plan algo", false);
+        assert_eq!(preview, "opencode run /plan algo");
+        assert!(!preview.contains("diego"), "{preview}");
+        assert_eq!(
+            opencode_program_display_name(Path::new("C:\\tools\\opencode-cli.cmd")),
+            "opencode"
+        );
     }
 
     #[test]
@@ -14189,9 +14361,136 @@ mod tests {
     }
 
     #[test]
+    fn opencode_runtime_status_reports_ocm_plugin_install() {
+        let plugin_only = build_opencode_runtime_status_with_plugin(
+            true,
+            true,
+            true,
+            Some("opencode v2.5.1".to_string()),
+            Some(OCM_PLUGIN_VERSION_LABEL.to_string()),
+            Some("plugin opencode-master (manifesto) em C:\\Users\\x\\.config\\opencode"),
+        );
+        assert_eq!(
+            plugin_only.detail,
+            "OpenCode 2.5.1 + OCM (plugin do OpenCode) prontos."
+        );
+        assert!(plugin_only.opencode_available && plugin_only.ocm_available);
+        assert_eq!(
+            plugin_only.ocm_version.as_deref(),
+            Some("plugin (OpenCode)")
+        );
+        assert_eq!(
+            plugin_only.opencode_version.as_deref(),
+            Some("opencode v2.5.1")
+        );
+
+        // Plugin ready detail does not hide behind a missing npm (no install needed).
+        let plugin_no_npm = build_opencode_runtime_status_with_plugin(
+            false,
+            true,
+            true,
+            Some("opencode v2.5.1".to_string()),
+            Some(OCM_PLUGIN_VERSION_LABEL.to_string()),
+            Some("plugin OCM"),
+        );
+        assert_eq!(
+            plugin_no_npm.detail,
+            "OpenCode 2.5.1 + OCM (plugin do OpenCode) prontos."
+        );
+
+        // Without a parseable version line, keep a friendly detail.
+        let plugin_unknown_version = build_opencode_runtime_status_with_plugin(
+            true,
+            true,
+            true,
+            None,
+            Some(OCM_PLUGIN_VERSION_LABEL.to_string()),
+            Some("plugin OCM"),
+        );
+        assert_eq!(
+            plugin_unknown_version.detail,
+            "OpenCode + OCM (plugin do OpenCode) prontos."
+        );
+
+        // Plugin present but OpenCode CLI missing still asks to install OpenCode.
+        let plugin_no_opencode = build_opencode_runtime_status_with_plugin(
+            true,
+            false,
+            true,
+            None,
+            Some(OCM_PLUGIN_VERSION_LABEL.to_string()),
+            Some("plugin OCM"),
+        );
+        assert_eq!(
+            plugin_no_opencode.detail,
+            "OpenCode não encontrado — clique em Instalar."
+        );
+
+        // A real CLI ocm version keeps the default ready detail even if a
+        // plugin also exists (CLI wins for the bridge).
+        let cli_plus_plugin = build_opencode_runtime_status_with_plugin(
+            true,
+            true,
+            true,
+            Some("opencode v2.5.1".to_string()),
+            Some("ocm 0.12.0".to_string()),
+            Some("plugin OCM"),
+        );
+        assert_eq!(cli_plus_plugin.detail, "OpenCode e OCM prontos.");
+
+        assert_eq!(
+            extract_version_triplet("opencode v2.5.1"),
+            Some("2.5.1".to_string())
+        );
+        assert_eq!(
+            extract_version_triplet("2.5.1-x64"),
+            Some("2.5.1".to_string())
+        );
+        assert_eq!(
+            extract_version_triplet("opencode 2.10.0"),
+            Some("2.10.0".to_string())
+        );
+        assert_eq!(extract_version_triplet("opencode v2.5"), None);
+        assert_eq!(extract_version_triplet(""), None);
+    }
+
+    #[test]
+    fn ocm_check_reports_plugin_only_without_raw_spawn_error() {
+        let check = ocm_plugin_only_check();
+        assert!(!check.available);
+        assert!(check.version_line.is_none());
+        assert!(check.exit_code.is_none());
+        assert!(
+            check.detail.contains("plugin do OpenCode"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("failed to start"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("CLI `ocm` não encontrado"),
+            "{}",
+            check.detail
+        );
+        let value = serde_json::to_value(&check).unwrap();
+        assert_eq!(value["available"], false);
+        assert!(value["detail"].as_str().unwrap().contains("plugin"));
+    }
+
+    #[test]
     fn opencode_install_pins_versions_and_recomputes_remaining_ttl() {
         assert_eq!(OPENCODE_CLI_VERSION, "2.5.1");
         assert_eq!(OPENCODE_MASTER_VERSION, "0.12.0");
+        assert_eq!(OPENCODE_INSTALL_TTL_MS, 60_000);
+        // Even after slow runtime probes (e.g. ~4 s), the remaining TTL stays
+        // close to 60 s so the confirmation dialog does not expire instantly.
+        let remaining_after_probes = remaining_install_approval_ms(10_000, 14_000);
+        assert_eq!(remaining_after_probes, 56_000);
+        assert!(remaining_after_probes > 50_000);
+        assert_eq!(remaining_install_approval_ms(0, 0), 60_000);
         assert_eq!(
             OPENCODE_INSTALL_ARGS,
             &[
@@ -14203,10 +14502,10 @@ mod tests {
         );
         assert_eq!(
             remaining_install_approval_ms(1_000, 1_500),
-            OPENCODE_INSTALL_APPROVAL_TTL_MS - 500
+            OPENCODE_INSTALL_TTL_MS - 500
         );
         assert_eq!(
-            remaining_install_approval_ms(1_000, 1_000 + OPENCODE_INSTALL_APPROVAL_TTL_MS),
+            remaining_install_approval_ms(1_000, 1_000 + OPENCODE_INSTALL_TTL_MS),
             0
         );
         assert_eq!(remaining_install_approval_ms(1_000, 9_999_999), 0);
@@ -14225,7 +14524,7 @@ mod tests {
                 nonce,
                 expires_in_ms,
             } => {
-                assert_eq!(expires_in_ms, OPENCODE_INSTALL_APPROVAL_TTL_MS);
+                assert_eq!(expires_in_ms, OPENCODE_INSTALL_TTL_MS);
                 assert_eq!(nonce.len(), 32);
                 assert!(nonce.chars().all(|ch| ch.is_ascii_hexdigit()));
                 nonce
@@ -14262,7 +14561,7 @@ mod tests {
         assert!(evaluate_install_approval(
             &ocm,
             Some(&token),
-            issued_at + OPENCODE_INSTALL_APPROVAL_TTL_MS + 1
+            issued_at + OPENCODE_INSTALL_TTL_MS + 1
         )
         .is_err());
         let token = match evaluate_install_approval(&ocm, None, issued_at).unwrap() {
@@ -14270,12 +14569,8 @@ mod tests {
             other => panic!("expected approval required, got {other:?}"),
         };
         assert!(matches!(
-            evaluate_install_approval(
-                &ocm,
-                Some(&token),
-                issued_at + OPENCODE_INSTALL_APPROVAL_TTL_MS
-            )
-            .unwrap(),
+            evaluate_install_approval(&ocm, Some(&token), issued_at + OPENCODE_INSTALL_TTL_MS)
+                .unwrap(),
             InstallApprovalDecision::Approved
         ));
 
@@ -14414,7 +14709,7 @@ mod tests {
             message: "Confirme para instalar OpenCode 2.5.1 e OCM 0.12.0 globalmente via npm."
                 .to_string(),
             approval_token: Some("super-secret-approval-token".to_string()),
-            expires_in_ms: Some(OPENCODE_INSTALL_APPROVAL_TTL_MS),
+            expires_in_ms: Some(OPENCODE_INSTALL_TTL_MS),
             exit_code: None,
             stdout: String::new(),
             stderr: String::new(),
@@ -14425,10 +14720,7 @@ mod tests {
         assert!(!debug.contains("super-secret-approval-token"), "{debug}");
         assert!(debug.contains("<redacted>"), "{debug}");
         assert_eq!(pending.status, "approval_required");
-        assert_eq!(
-            pending.expires_in_ms,
-            Some(OPENCODE_INSTALL_APPROVAL_TTL_MS)
-        );
+        assert_eq!(pending.expires_in_ms, Some(OPENCODE_INSTALL_TTL_MS));
     }
 
     #[test]
@@ -14453,9 +14745,11 @@ mod tests {
                     title: None,
                 },
             ],
+            allow_all_apps: false,
         };
         let normalized = normalize_agent_permissions_strict(&raw).unwrap();
         assert_eq!(normalized.allowed_monitor.as_deref(), Some("monitor-1"));
+        assert!(!normalized.allow_all_apps);
         assert_eq!(
             normalized.allowed_targets,
             vec![
@@ -14473,19 +14767,45 @@ mod tests {
             normalize_agent_permissions_strict(&AgentPermissions {
                 allowed_monitor: Some("   ".to_string()),
                 allowed_targets: vec![],
+                allow_all_apps: true,
             })
             .unwrap(),
             AgentPermissions::default()
         );
+        // Allow-all clears/normalizes valid target lists; strict validation
+        // still rejects invalid entries.
+        let allow_all = normalize_agent_permissions_strict(&AgentPermissions {
+            allowed_monitor: Some("monitor-1".to_string()),
+            allowed_targets: vec![AllowedTarget {
+                process_name: "Code.EXE".to_string(),
+                title: Some("Projeto".to_string()),
+            }],
+            allow_all_apps: true,
+        })
+        .unwrap();
+        assert!(allow_all.allow_all_apps);
+        assert!(allow_all.allowed_targets.is_empty());
+        assert_eq!(allow_all.allowed_monitor.as_deref(), Some("monitor-1"));
+        assert!(normalize_agent_permissions_strict(&AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: vec![AllowedTarget {
+                process_name: "bad name".to_string(),
+                title: None,
+            }],
+            allow_all_apps: true,
+        })
+        .is_err());
 
         for bad in [
             AgentPermissions {
                 allowed_monitor: Some("bad\nmonitor".to_string()),
                 allowed_targets: vec![],
+                allow_all_apps: false,
             },
             AgentPermissions {
                 allowed_monitor: Some("m".repeat(MAX_ALLOWED_MONITOR_CHARS + 1)),
                 allowed_targets: vec![],
+                allow_all_apps: false,
             },
             AgentPermissions {
                 allowed_monitor: None,
@@ -14493,6 +14813,7 @@ mod tests {
                     process_name: "bad name".to_string(),
                     title: None,
                 }],
+                allow_all_apps: false,
             },
             AgentPermissions {
                 allowed_monitor: None,
@@ -14500,6 +14821,7 @@ mod tests {
                     process_name: "C:\\app.exe".to_string(),
                     title: None,
                 }],
+                allow_all_apps: false,
             },
             AgentPermissions {
                 allowed_monitor: None,
@@ -14507,6 +14829,7 @@ mod tests {
                     process_name: "p".repeat(MAX_ALLOWED_PROCESS_CHARS + 1),
                     title: None,
                 }],
+                allow_all_apps: false,
             },
             AgentPermissions {
                 allowed_monitor: None,
@@ -14514,6 +14837,7 @@ mod tests {
                     process_name: "code.exe".to_string(),
                     title: Some("bad\u{1}title".to_string()),
                 }],
+                allow_all_apps: false,
             },
             AgentPermissions {
                 allowed_monitor: None,
@@ -14521,6 +14845,7 @@ mod tests {
                     process_name: "code.exe".to_string(),
                     title: Some("t".repeat(MAX_ALLOWED_TITLE_CHARS + 1)),
                 }],
+                allow_all_apps: false,
             },
         ] {
             assert!(
@@ -14536,6 +14861,7 @@ mod tests {
                     title: None,
                 })
                 .collect(),
+            allow_all_apps: false,
         };
         assert!(normalize_agent_permissions_strict(&too_many).is_err());
 
@@ -14564,8 +14890,10 @@ mod tests {
                     title: Some("".to_string()),
                 },
             ],
+            allow_all_apps: false,
         });
         assert!(lenient.allowed_monitor.is_none());
+        assert!(!lenient.allow_all_apps);
         assert_eq!(
             lenient.allowed_targets,
             vec![
@@ -14627,17 +14955,98 @@ mod tests {
                 },
             ]
         );
+        assert!(
+            !loaded.permissions.allow_all_apps,
+            "legacy non-empty allowedTargets must infer selected mode"
+        );
         assert!(loaded.auto_replan);
 
         // Persisted settings keep the normalized permissions after a save.
         save_settings_to_path(&path, &loaded).unwrap();
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        let saved_json: Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(saved_json["permissions"]["allowAllApps"], false);
         let reloaded = load_settings_from_path(&path);
         assert_eq!(reloaded.permissions, loaded.permissions);
+
+        // Explicit allow-all roundtrips with empty targets and persists the flag.
+        let allow_all = PersistedSettings {
+            excluded_processes: vec!["notepad.exe".to_string()],
+            auto_replan: true,
+            onboarding_completed: true,
+            permissions: AgentPermissions {
+                allowed_monitor: Some("primary".to_string()),
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "ignored.exe".to_string(),
+                    title: None,
+                }],
+                allow_all_apps: true,
+            },
+            voice: VoiceSettings::default(),
+        };
+        save_settings_to_path(&path, &allow_all).unwrap();
+        let loaded_allow_all = load_settings_from_path(&path);
+        assert!(!loaded_allow_all.permissions.allow_all_apps);
+        assert_eq!(
+            loaded_allow_all.permissions.allowed_targets,
+            vec![AllowedTarget {
+                process_name: "ignored.exe".to_string(),
+                title: None,
+            }],
+            "persisted legacy-shaped allow-all+targets is inferred to selected on load"
+        );
+        let normalized_allow_all = PersistedSettings {
+            permissions: normalize_agent_permissions_strict(&AgentPermissions {
+                allowed_monitor: Some("primary".to_string()),
+                allowed_targets: vec![AllowedTarget {
+                    process_name: "ignored.exe".to_string(),
+                    title: None,
+                }],
+                allow_all_apps: true,
+            })
+            .unwrap(),
+            ..allow_all
+        };
+        save_settings_to_path(&path, &normalized_allow_all).unwrap();
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        let saved_json: Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(saved_json["permissions"]["allowAllApps"], true);
+        assert_eq!(
+            saved_json["permissions"]["allowedTargets"],
+            serde_json::json!([])
+        );
+        let reloaded_allow_all = load_settings_from_path(&path);
+        assert_eq!(
+            reloaded_allow_all.permissions,
+            normalized_allow_all.permissions
+        );
+
+        // Legacy JSON with empty/absent targets defaults to allow-all.
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"allowedTargets":[]},"excludedProcesses":["ok.exe"]}"#,
+        )
+        .unwrap();
+        let legacy_empty_targets = load_settings_from_path(&path);
+        assert!(legacy_empty_targets.permissions.allow_all_apps);
+        assert!(legacy_empty_targets.permissions.allowed_targets.is_empty());
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"allowAllApps":false,"allowedTargets":[]}}"#,
+        )
+        .unwrap();
+        let explicit_selected_empty = load_settings_from_path(&path);
+        assert!(!explicit_selected_empty.permissions.allow_all_apps);
+        assert!(explicit_selected_empty
+            .permissions
+            .allowed_targets
+            .is_empty());
 
         // Legacy JSON without `permissions` defaults to no restrictions.
         std::fs::write(&path, r#"{"excludedProcesses":["ok.exe"]}"#).unwrap();
         let legacy = load_settings_from_path(&path);
         assert_eq!(legacy.permissions, AgentPermissions::default());
+        assert!(legacy.permissions.allow_all_apps);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14658,6 +15067,7 @@ mod tests {
                     title: None,
                 },
             ],
+            allow_all_apps: false,
         };
         assert!(permissions_allow_target("CODE.EXE", "  projeto ", &perms).is_ok());
         assert!(permissions_allow_target("notepad.exe", "Qualquer", &perms).is_ok());
@@ -14698,9 +15108,45 @@ mod tests {
         let target_only = AgentPermissions {
             allowed_monitor: None,
             allowed_targets: perms.allowed_targets.clone(),
+            allow_all_apps: false,
         };
         assert!(ensure_target_permitted_with(&target_only, &code).is_ok());
         assert!(ensure_target_permitted_with(&target_only, &chrome).is_err());
+        // Selected mode with an empty selection denies every target.
+        let selected_empty = AgentPermissions {
+            allowed_monitor: None,
+            allowed_targets: vec![],
+            allow_all_apps: false,
+        };
+        let empty_err = ensure_target_permitted_with(&selected_empty, &code).unwrap_err();
+        assert!(empty_err.contains("Nenhum app permitido"), "{empty_err}");
+        assert!(
+            empty_err.contains("Configuração › Permissões"),
+            "{empty_err}"
+        );
+        assert!(
+            permissions_allow_target("code.exe", "Projeto", &selected_empty)
+                .unwrap_err()
+                .contains("Nenhum app permitido")
+        );
+        // Allow-all permits arbitrary apps and ignores targets, while the
+        // monitor restriction still applies independently.
+        let allow_all = AgentPermissions {
+            allowed_monitor: Some("left".to_string()),
+            allowed_targets: vec![],
+            allow_all_apps: true,
+        };
+        assert!(permissions_allow_target("anything.exe", "Qualquer", &allow_all).is_ok());
+        assert!(
+            permissions_allow_monitor(&allow_all, Some((-1500, 100, -300, 700)), &monitors).is_ok()
+        );
+        let allow_all_blocked_monitor =
+            permissions_allow_monitor(&allow_all, Some((100, 100, 900, 700)), &monitors)
+                .unwrap_err();
+        assert!(
+            allow_all_blocked_monitor.contains("tela não permitida"),
+            "{allow_all_blocked_monitor}"
+        );
 
         assert_eq!(apply_allowed_monitor(None, None).unwrap(), None);
         assert_eq!(
@@ -14729,6 +15175,7 @@ mod tests {
         let left_perms = AgentPermissions {
             allowed_monitor: Some("left".to_string()),
             allowed_targets: vec![],
+            allow_all_apps: true,
         };
         assert_eq!(
             enforce_allowed_plan_monitor(Some(primary.clone()), &monitors, false, &left_perms)
@@ -14740,6 +15187,7 @@ mod tests {
                 AgentPermissions {
                     allowed_monitor: Some("gone".to_string()),
                     allowed_targets: vec![],
+                    allow_all_apps: true,
                 }
             })
             .is_err()
@@ -14760,6 +15208,7 @@ mod tests {
                 process_name: "code.exe".to_string(),
                 title: Some("Projeto".to_string()),
             }],
+            allow_all_apps: false,
         };
         let checker = |permissions: &AgentPermissions, target: &ExternalTarget| {
             permissions_allow_target(
@@ -14770,6 +15219,14 @@ mod tests {
             .is_ok()
         };
         let unrestricted = AgentPermissions::default();
+        let selected_empty = AgentPermissions {
+            allow_all_apps: false,
+            ..AgentPermissions::default()
+        };
+        assert!(
+            observation_blocked_by_permissions(&selected_empty, Some(&code), &[], checker),
+            "selected mode with empty allow-list must block observation"
+        );
         assert!(!observation_blocked_by_permissions(
             &unrestricted,
             Some(&chrome),
@@ -14803,6 +15260,7 @@ mod tests {
         let monitor_only = AgentPermissions {
             allowed_monitor: Some("m1".to_string()),
             allowed_targets: vec![],
+            allow_all_apps: true,
         };
         assert!(observation_blocked_by_permissions(
             &monitor_only,
@@ -14819,12 +15277,18 @@ mod tests {
 
         assert!(capture_target_gate(&unrestricted, None).is_ok());
         assert!(capture_target_gate(&restricted, None).is_err());
+        let selected_empty_err = capture_target_gate(&selected_empty, Some(&code)).unwrap_err();
+        assert!(
+            selected_empty_err.contains("Nenhum app permitido"),
+            "{selected_empty_err}"
+        );
         let err = capture_target_gate(&restricted, Some(&chrome)).unwrap_err();
         assert!(err.contains("permissões do agente"), "{err}");
         assert!(err.contains("Configuração › Permissões"), "{err}");
         assert!(capture_target_gate(&restricted, Some(&code)).is_ok());
 
         assert!(perception_frame_permitted(&unrestricted, "m2", None).is_ok());
+        assert!(perception_frame_permitted(&selected_empty, "m2", Some(&code)).is_err());
         assert!(perception_frame_permitted(&monitor_only, "m1", None).is_ok());
         assert!(perception_frame_permitted(&monitor_only, "m2", None).is_err());
         assert!(perception_frame_permitted(&restricted, "m2", None).is_err());
@@ -14840,12 +15304,32 @@ mod tests {
                 process_name: "code.exe".to_string(),
                 title: Some("Projeto".to_string()),
             }],
+            allow_all_apps: false,
         };
         let value = serde_json::to_value(&permissions).unwrap();
         assert_eq!(value["allowedMonitor"], "primary");
         assert_eq!(value["allowedTargets"][0]["processName"], "code.exe");
         assert_eq!(value["allowedTargets"][0]["title"], "Projeto");
+        assert_eq!(value["allowAllApps"], false);
         assert!(value.get("allowed_monitor").is_none());
+        assert!(value.get("allow_all_apps").is_none());
+
+        // Missing legacy field defaults to allow-all; legacy targets infer selected.
+        let legacy_empty: AgentPermissions =
+            serde_json::from_str(r#"{"allowedTargets":[]}"#).unwrap();
+        assert!(legacy_empty.allow_all_apps);
+        let legacy_targets: AgentPermissions =
+            serde_json::from_str(r#"{"allowedTargets":[{"processName":"code.exe"}]}"#).unwrap();
+        assert!(legacy_targets.allow_all_apps);
+        let normalized_legacy = normalize_agent_permissions_lenient(&legacy_targets);
+        assert!(!normalized_legacy.allow_all_apps);
+        assert_eq!(normalized_legacy.allowed_targets.len(), 1);
+        let explicit_allow_all: AgentPermissions =
+            serde_json::from_str(r#"{"allowAllApps":true,"allowedTargets":[]}"#).unwrap();
+        assert!(explicit_allow_all.allow_all_apps);
+        let explicit_selected: AgentPermissions =
+            serde_json::from_str(r#"{"allowAllApps":false,"allowedTargets":[]}"#).unwrap();
+        assert!(!explicit_selected.allow_all_apps);
 
         let monitor = AgentMonitor {
             id: "primary".to_string(),
@@ -14977,18 +15461,30 @@ mod tests {
                 process_name: "code.exe".to_string(),
                 title: Some("Projeto".to_string()),
             }],
+            allow_all_apps: false,
         };
         let err = capture_target_gate(&restricted, None)
             .expect_err("restricted allowed_targets with no target must fail closed");
         assert!(err.contains("permissões do agente"), "{err}");
         assert!(err.contains("Configuração › Permissões"), "{err}");
+        let selected_empty = AgentPermissions {
+            allow_all_apps: false,
+            ..AgentPermissions::default()
+        };
+        let empty_err = capture_target_gate(&selected_empty, None)
+            .expect_err("selected mode with empty targets must fail closed");
+        assert!(empty_err.contains("Nenhum app permitido"), "{empty_err}");
         // Monitor-only restrictions are handled by enforce_allowed_plan_monitor.
         let monitor_only = AgentPermissions {
             allowed_monitor: Some("m1".to_string()),
             allowed_targets: vec![],
+            allow_all_apps: true,
         };
         assert!(capture_target_gate(&monitor_only, None).is_ok());
         assert!(capture_target_gate(&AgentPermissions::default(), None).is_ok());
+        assert!(
+            permissions_allow_target("code.exe", "Projeto", &AgentPermissions::default()).is_ok()
+        );
     }
 
     #[test]
@@ -15001,6 +15497,7 @@ mod tests {
                 process_name: "code.exe".to_string(),
                 title: Some("Projeto".to_string()),
             }],
+            allow_all_apps: false,
         };
         let checker = |permissions: &AgentPermissions, target: &ExternalTarget| {
             permissions_allow_target(

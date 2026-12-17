@@ -2697,7 +2697,7 @@ textarea::placeholder {
   line-height: 1.35;
 }
 
-.toggle-row span {
+.toggle-row > div > span {
   display: block;
   margin-top: 1px;
   font-size: 10.5px;
@@ -2720,13 +2720,15 @@ textarea::placeholder {
 
 .switch-thumb {
   position: absolute;
-  top: 2px;
+  top: 50%;
   left: 2px;
   width: 14px;
   height: 14px;
+  margin: 0;
   border-radius: 50%;
   background: var(--switch-thumb);
   box-shadow: 0 1px 3px rgba(var(--shadow-rgb), 0.35);
+  transform: translateY(-50%);
   transition: transform 160ms ease, background 160ms ease;
 }
 
@@ -2737,7 +2739,7 @@ textarea::placeholder {
 }
 
 .switch[aria-checked="true"] .switch-thumb {
-  transform: translateX(16px);
+  transform: translate(16px, -50%);
   background: #fff;
 }
 
@@ -4286,7 +4288,7 @@ select.stt-select option {
     font-size: 11px;
   }
 
-  .toggle-row span {
+  .toggle-row > div > span {
     font-size: 10px;
   }
 
@@ -4703,6 +4705,78 @@ select.stt-select option {
   cursor: not-allowed;
 }
 
+.permission-apps-mode {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.permission-mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease, color 150ms ease;
+}
+
+.permission-mode-card strong {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.permission-mode-card span {
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 1.3;
+}
+
+.permission-mode-card:hover:not(:disabled) {
+  background: var(--hover-bg);
+  border-color: var(--hover-border);
+}
+
+.permission-mode-card:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.permission-mode-card.active,
+.permission-mode-card[aria-pressed="true"] {
+  border-color: rgba(var(--primary-rgb), 0.55);
+  background: rgba(var(--primary-rgb), 0.1);
+  box-shadow: 0 0 0 2px rgba(var(--primary-rgb), 0.14);
+}
+
+.permission-mode-card.active span,
+.permission-mode-card[aria-pressed="true"] span {
+  color: var(--info-text);
+}
+
+.permission-mode-card:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.permission-mode-hint {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.permission-mode-hint.warn {
+  color: var(--warning-text);
+}
+
 .permission-windows,
 .permission-allowed {
   display: flex;
@@ -4768,6 +4842,28 @@ select.stt-select option {
   height: 26px;
   padding: 0 8px;
   font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.permission-add-btn.permitted:not(:disabled) {
+  border-color: rgba(var(--primary-rgb), 0.55);
+  background: rgba(var(--primary-rgb), 0.1);
+  color: var(--info-text);
+}
+
+.permission-add-btn.permitted:not(:disabled):hover {
+  border-color: rgba(var(--primary-rgb), 0.7);
+  background: rgba(var(--primary-rgb), 0.16);
+}
+
+.permission-add-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.permission-add-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .permission-empty {
@@ -4796,6 +4892,13 @@ select.stt-select option {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.permission-chip-all {
+  padding: 3px 9px;
+  border-color: rgba(var(--primary-rgb), 0.35);
+  background: rgba(var(--primary-rgb), 0.08);
+  color: var(--info-text);
 }
 
 .permission-chip button {

@@ -6,6 +6,7 @@
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -192,9 +193,25 @@ pub struct ProgramResolution {
     pub found: bool,
 }
 
-pub const OPENCODE_PROGRAM_NAMES: &[&str] =
-    &["opencode.exe", "opencode.cmd", "opencode.bat", "opencode"];
+pub const OPENCODE_PROGRAM_NAMES: &[&str] = &[
+    "opencode.exe",
+    "opencode.cmd",
+    "opencode.bat",
+    "opencode",
+    "opencode-cli.exe",
+    "opencode-cli.cmd",
+    "opencode-cli",
+];
+/// Bundled CLI file names shipped inside an OpenCode Desktop version directory.
+pub const OPENCODE_DESKTOP_CLI_NAMES: &[&str] = &["opencode-cli.exe", "opencode-cli"];
 pub const OCM_PROGRAM_NAMES: &[&str] = &["ocm.exe", "ocm.cmd", "ocm.bat", "ocm"];
+
+const OCM_MANIFEST_FILE: &str = ".ocm-manifest.json";
+const OCM_PLUGIN_MARKER: &str = "opencode-master";
+/// Bounded prefix read from `.ocm-manifest.json` (the marker is near the top).
+const OCM_MANIFEST_MAX_BYTES: u64 = 8 * 1024;
+/// OpenCode config files larger than this are skipped during plugin detection.
+const OCM_CONFIG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const NPM_PROGRAM_NAMES_WINDOWS: &[&str] = &["npm.cmd", "npm.exe", "npm.bat", "npm"];
 pub const NPM_PROGRAM_NAMES_UNIX: &[&str] = &["npm"];
 
@@ -379,19 +396,303 @@ pub fn resolve_npm_program() -> PathBuf {
     resolve_npm_program_detailed().program
 }
 
-pub fn resolve_opencode_program_detailed() -> ProgramResolution {
-    resolve_program_live(
-        &["MDA_OPENCODE_BIN"],
+fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let keys = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let keys = ["HOME", "USERPROFILE"];
+    keys.iter().find_map(|key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+    })
+}
+
+fn parse_leading_u64(raw: &str) -> Option<u64> {
+    let digits: String = raw.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Parse a leading `major.minor.patch` version from a directory name such as
+/// `2.5.1-x64`. Returns `None` when no numeric triplet leads the name.
+fn parse_semver_prefix(name: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = name.split('.');
+    let major = parse_leading_u64(parts.next()?)?;
+    let minor = parse_leading_u64(parts.next()?)?;
+    let patch = parse_leading_u64(parts.next()?)?;
+    Some((major, minor, patch))
+}
+
+/// Pick the bundled OpenCode Desktop CLI from a version-directory root
+/// (e.g. `%APPDATA%\ai.opencode.desktop\cli`). Chooses the highest semver
+/// directory containing `opencode-cli.exe`/`opencode-cli`; ties are broken
+/// deterministically by directory name so the result does not depend on
+/// directory iteration order.
+pub fn select_desktop_cli(cli_root: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(cli_root).ok()?;
+    let mut best: Option<((u64, u64, u64), String, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(name) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(cli) =
+            find_program_in_dirs(std::slice::from_ref(&dir), OPENCODE_DESKTOP_CLI_NAMES)
+        else {
+            continue;
+        };
+        let version = parse_semver_prefix(name).unwrap_or((0, 0, 0));
+        let better = best.as_ref().is_none_or(|(best_version, best_name, _)| {
+            (version, name) > (*best_version, best_name.as_str())
+        });
+        if better {
+            best = Some((version, name.to_string(), cli));
+        }
+    }
+    best.map(|(_, _, cli)| cli)
+}
+
+fn opencode_desktop_cli_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = env_override_value(&["MDA_OPENCODE_DESKTOP_CLI_DIR"]) {
+        dirs.push(PathBuf::from(raw));
+    }
+    #[cfg(windows)]
+    {
+        for key in ["APPDATA", "LOCALAPPDATA"] {
+            if let Some(base) = std::env::var_os(key) {
+                dirs.push(PathBuf::from(base).join("ai.opencode.desktop").join("cli"));
+            }
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        dirs.push(PathBuf::from(xdg).join("ai.opencode.desktop").join("cli"));
+    }
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".config").join("ai.opencode.desktop").join("cli"));
+    }
+    dirs
+}
+
+fn opencode_known_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join("scoop").join("shims"));
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local);
+        dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        dirs.push(
+            local
+                .join("Programs")
+                .join("@opencode-aidesktop")
+                .join("resources"),
+        );
+    }
+    dirs
+}
+
+/// Pure OpenCode resolver with injectable search locations.
+///
+/// Order: non-empty env override (authoritative), then PATH, npm global
+/// prefix, OpenCode Desktop version directories (highest semver bundled CLI)
+/// and finally known install directories; falls back to the bare name.
+pub fn resolve_opencode_with(
+    env_raw: Option<&str>,
+    path_dirs: &[PathBuf],
+    npm_prefix_dir: Option<&Path>,
+    desktop_cli_dirs: &[PathBuf],
+    known_dirs: &[PathBuf],
+    fallback: &str,
+) -> ProgramResolution {
+    if env_raw
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty())
+    {
+        return resolve_program_with(
+            env_raw,
+            path_dirs,
+            npm_prefix_dir,
+            OPENCODE_PROGRAM_NAMES,
+            fallback,
+        );
+    }
+    let base = resolve_program_with(
+        None,
+        path_dirs,
+        npm_prefix_dir,
         OPENCODE_PROGRAM_NAMES,
+        fallback,
+    );
+    if base.found {
+        return base;
+    }
+    for root in desktop_cli_dirs {
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        if let Some(cli) = select_desktop_cli(root) {
+            return ProgramResolution {
+                program: cli,
+                found: true,
+            };
+        }
+    }
+    if let Some(found) = find_program_in_dirs(known_dirs, OPENCODE_PROGRAM_NAMES) {
+        return ProgramResolution {
+            program: found,
+            found: true,
+        };
+    }
+    ProgramResolution {
+        program: PathBuf::from(fallback),
+        found: false,
+    }
+}
+
+pub fn resolve_opencode_program_detailed() -> ProgramResolution {
+    let env_raw = env_override_value(&["MDA_OPENCODE_BIN"]);
+    let dirs = path_dirs();
+    if let Some(raw) = env_raw.as_deref() {
+        let quick =
+            resolve_program_with(Some(raw), &dirs, None, OPENCODE_PROGRAM_NAMES, "opencode");
+        if quick.found || raw.contains('/') || raw.contains('\\') {
+            return quick;
+        }
+    }
+    let npm_dir = npm_global_prefix_dir();
+    let desktop_dirs = opencode_desktop_cli_dirs();
+    let known_dirs = opencode_known_dirs();
+    resolve_opencode_with(
+        env_raw.as_deref(),
+        &dirs,
+        npm_dir.as_deref(),
+        &desktop_dirs,
+        &known_dirs,
         "opencode",
-        true,
     )
 }
 
 /// Resolve the OpenCode CLI program (env `MDA_OPENCODE_BIN`, PATH scan, npm
-/// global prefix scan, else fallback `opencode`).
+/// global prefix scan, bundled OpenCode Desktop CLI, known install dirs, else
+/// fallback `opencode`).
 pub fn resolve_opencode_program() -> PathBuf {
     resolve_opencode_program_detailed().program
+}
+
+fn read_text_prefix_bounded(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut buffer = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buffer).ok()?;
+    Some(String::from_utf8_lossy(&buffer).into_owned())
+}
+
+/// Detect an OCM install provided as OpenCode plugin/config across candidate
+/// OpenCode config directories (first match wins). Reads only bounded prefixes
+/// of small files and never executes anything.
+pub fn detect_ocm_plugin_in(config_dirs: &[PathBuf]) -> Option<String> {
+    for dir in config_dirs {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        let manifest = dir.join(OCM_MANIFEST_FILE);
+        if manifest.is_file() {
+            if let Some(text) = read_text_prefix_bounded(&manifest, OCM_MANIFEST_MAX_BYTES) {
+                if text.contains(OCM_PLUGIN_MARKER) {
+                    return Some(format!(
+                        "plugin opencode-master (manifesto) em {}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+        let plugins_dir = dir.join("plugins");
+        if plugins_dir.join("ocm").is_dir() {
+            return Some(format!(
+                "plugin OCM em {}",
+                plugins_dir.join("ocm").display()
+            ));
+        }
+        if let Ok(entries) = std::fs::read_dir(&plugins_dir) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            names.sort();
+            if let Some(name) = names
+                .iter()
+                .find(|name| name.starts_with("ocm-") && plugins_dir.join(name).is_dir())
+            {
+                return Some(format!(
+                    "plugin OCM em {}",
+                    plugins_dir.join(name).display()
+                ));
+            }
+        }
+        let node_module = dir.join("node_modules").join(OCM_PLUGIN_MARKER);
+        if node_module.is_dir() {
+            return Some(format!(
+                "módulo opencode-master em {}",
+                node_module.display()
+            ));
+        }
+        for config_name in ["opencode.json", "opencode.jsonc"] {
+            let config_path = dir.join(config_name);
+            let Ok(metadata) = std::fs::metadata(&config_path) else {
+                continue;
+            };
+            if !metadata.is_file() || metadata.len() > OCM_CONFIG_MAX_BYTES {
+                continue;
+            }
+            if let Some(text) = read_text_prefix_bounded(&config_path, OCM_CONFIG_MAX_BYTES) {
+                if text.contains(OCM_PLUGIN_MARKER) {
+                    return Some(format!(
+                        "config {config_name} referencia opencode-master em {}",
+                        dir.display()
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Candidate OpenCode config directories for the current user.
+pub fn opencode_config_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        push_unique(PathBuf::from(xdg).join("opencode"));
+    }
+    if let Some(home) = home_dir() {
+        push_unique(home.join(".config").join("opencode"));
+        push_unique(home.join(".opencode"));
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        push_unique(PathBuf::from(appdata).join("opencode"));
+    }
+    dirs
+}
+
+/// Detect OCM installed as an OpenCode plugin in the current user's OpenCode
+/// config directories. Returns a short description (config dir + evidence) or
+/// `None` when no OCM plugin layout is found.
+pub fn detect_ocm_plugin() -> Option<String> {
+    detect_ocm_plugin_in(&opencode_config_dirs())
 }
 
 pub fn resolve_ocm_program_detailed() -> ProgramResolution {
@@ -1771,5 +2072,245 @@ mod tests {
         assert_eq!(explicit.program(), Path::new("C:\\tools\\ocm.exe"));
         let with = OcmBridge::with_program("ocm");
         assert_eq!(with.program(), Path::new("ocm"));
+    }
+
+    #[test]
+    fn parses_semver_prefixes_for_desktop_cli_dirs() {
+        assert_eq!(parse_semver_prefix("2.5.1-x64"), Some((2, 5, 1)));
+        assert_eq!(parse_semver_prefix("2.10.0"), Some((2, 10, 0)));
+        assert_eq!(parse_semver_prefix("10.0.3-beta.1"), Some((10, 0, 3)));
+        assert_eq!(parse_semver_prefix("latest"), None);
+        assert_eq!(parse_semver_prefix("2.5"), None);
+        assert_eq!(parse_semver_prefix("x.2.3"), None);
+    }
+
+    #[test]
+    fn selects_highest_desktop_cli_version_with_temp_dirs() {
+        let base = unique_temp_dir("desktop-cli");
+        let root = base.join("cli");
+        assert_eq!(select_desktop_cli(&root), None);
+
+        // Directory without the bundled CLI is ignored.
+        let old = root.join("2.4.9-x64");
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(select_desktop_cli(&root), None);
+
+        std::fs::write(old.join("opencode-cli.exe"), b"stub").unwrap();
+        assert_eq!(
+            select_desktop_cli(&root),
+            Some(old.join("opencode-cli.exe"))
+        );
+
+        // Numeric semver ordering: 2.10.0 > 2.5.1 > 2.4.9 (not lexicographic).
+        let mid = root.join("2.5.1-x64");
+        let high = root.join("2.10.0-x64");
+        std::fs::create_dir_all(&mid).unwrap();
+        std::fs::create_dir_all(&high).unwrap();
+        std::fs::write(mid.join("opencode-cli.exe"), b"stub").unwrap();
+        std::fs::write(high.join("opencode-cli.exe"), b"stub").unwrap();
+        assert_eq!(
+            select_desktop_cli(&root),
+            Some(high.join("opencode-cli.exe"))
+        );
+
+        // Non-version directory is still picked when it is the only candidate.
+        let custom_root = base.join("custom-cli");
+        let custom = custom_root.join("latest");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("opencode-cli.exe"), b"stub").unwrap();
+        assert_eq!(
+            select_desktop_cli(&custom_root),
+            Some(custom.join("opencode-cli.exe"))
+        );
+
+        // A bare CLI file directly under the root is not a version directory.
+        let flat_root = base.join("flat-cli");
+        std::fs::create_dir_all(&flat_root).unwrap();
+        std::fs::write(flat_root.join("opencode-cli.exe"), b"stub").unwrap();
+        assert_eq!(select_desktop_cli(&flat_root), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_opencode_desktop_cli_and_known_dirs() {
+        let base = unique_temp_dir("resolve-opencode");
+        let path_dir = base.join("path");
+        let npm_dir = base.join("npm");
+        let desktop_root = base.join("cli");
+        let desktop_dir = desktop_root.join("2.5.1-x64");
+        let known_dir = base.join("known");
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::create_dir_all(&npm_dir).unwrap();
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        std::fs::create_dir_all(&known_dir).unwrap();
+        std::fs::write(desktop_dir.join("opencode-cli.exe"), b"stub").unwrap();
+        std::fs::write(known_dir.join("opencode.exe"), b"stub").unwrap();
+
+        // Desktop bundled CLI found when PATH/npm prefix are empty.
+        let resolution = resolve_opencode_with(
+            None,
+            std::slice::from_ref(&path_dir),
+            Some(&npm_dir),
+            std::slice::from_ref(&desktop_root),
+            std::slice::from_ref(&known_dir),
+            "opencode",
+        );
+        assert!(resolution.found, "{resolution:?}");
+        assert_eq!(resolution.program, desktop_dir.join("opencode-cli.exe"));
+
+        // Known install directories are the last fallback before the bare name.
+        let missing_desktop = base.join("missing-cli");
+        let resolution = resolve_opencode_with(
+            None,
+            std::slice::from_ref(&path_dir),
+            Some(&npm_dir),
+            std::slice::from_ref(&missing_desktop),
+            std::slice::from_ref(&known_dir),
+            "opencode",
+        );
+        assert!(resolution.found, "{resolution:?}");
+        assert_eq!(resolution.program, known_dir.join("opencode.exe"));
+
+        // Explicit env override wins over the Desktop bundled CLI.
+        let explicit = base.join("custom-opencode.exe");
+        std::fs::write(&explicit, b"stub").unwrap();
+        let resolution = resolve_opencode_with(
+            Some(&format!("  {}  ", explicit.display())),
+            std::slice::from_ref(&path_dir),
+            Some(&npm_dir),
+            std::slice::from_ref(&desktop_root),
+            std::slice::from_ref(&known_dir),
+            "opencode",
+        );
+        assert!(resolution.found);
+        assert_eq!(resolution.program, explicit);
+
+        // PATH wins over the Desktop bundled CLI.
+        std::fs::write(path_dir.join("opencode.exe"), b"stub").unwrap();
+        let resolution = resolve_opencode_with(
+            None,
+            std::slice::from_ref(&path_dir),
+            Some(&npm_dir),
+            std::slice::from_ref(&desktop_root),
+            std::slice::from_ref(&known_dir),
+            "opencode",
+        );
+        assert!(resolution.found);
+        assert_eq!(resolution.program, path_dir.join("opencode.exe"));
+
+        // npm global prefix (including opencode-cli.*) wins over Desktop too.
+        let empty_path = base.join("empty-path");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::write(npm_dir.join("opencode-cli.cmd"), b"stub").unwrap();
+        let resolution = resolve_opencode_with(
+            None,
+            std::slice::from_ref(&empty_path),
+            Some(&npm_dir),
+            std::slice::from_ref(&desktop_root),
+            std::slice::from_ref(&known_dir),
+            "opencode",
+        );
+        assert!(resolution.found);
+        assert_eq!(resolution.program, npm_dir.join("opencode-cli.cmd"));
+
+        // Nothing found anywhere -> bare fallback, not found.
+        let resolution = resolve_opencode_with(
+            None,
+            std::slice::from_ref(&empty_path),
+            None,
+            &[],
+            &[],
+            "opencode",
+        );
+        assert!(!resolution.found);
+        assert_eq!(resolution.program, PathBuf::from("opencode"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_ocm_plugin_layouts_across_config_dirs() {
+        let base = unique_temp_dir("plugin-detect");
+        let empty = base.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_ocm_plugin_in(&[]), None);
+        assert_eq!(detect_ocm_plugin_in(std::slice::from_ref(&empty)), None);
+
+        // `.ocm-manifest.json` containing the opencode-master tool marker.
+        let manifest_dir = base.join("manifest");
+        std::fs::create_dir_all(&manifest_dir).unwrap();
+        std::fs::write(
+            manifest_dir.join(OCM_MANIFEST_FILE),
+            br#"{"tool":"opencode-master","version":"0.12.0"}"#,
+        )
+        .unwrap();
+        let detected =
+            detect_ocm_plugin_in(&[empty.clone(), manifest_dir.clone()]).expect("manifest match");
+        assert!(detected.contains("opencode-master"), "{detected}");
+        assert!(
+            detected.contains(&manifest_dir.display().to_string()),
+            "{detected}"
+        );
+
+        // Manifest without the marker is ignored.
+        let manifest_other = base.join("manifest-other");
+        std::fs::create_dir_all(&manifest_other).unwrap();
+        std::fs::write(
+            manifest_other.join(OCM_MANIFEST_FILE),
+            br#"{"tool":"something-else"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_ocm_plugin_in(std::slice::from_ref(&manifest_other)),
+            None
+        );
+
+        // `plugins/ocm` directory.
+        let plugin_dir = base.join("plugin-ocm");
+        std::fs::create_dir_all(plugin_dir.join("plugins").join("ocm")).unwrap();
+        let detected =
+            detect_ocm_plugin_in(std::slice::from_ref(&plugin_dir)).expect("plugins/ocm match");
+        assert!(detected.contains("plugins"), "{detected}");
+
+        // `plugins/ocm-*` directory (e.g. ocm-security).
+        let plugin_prefixed = base.join("plugin-prefixed");
+        std::fs::create_dir_all(plugin_prefixed.join("plugins").join("ocm-security")).unwrap();
+        assert!(detect_ocm_plugin_in(std::slice::from_ref(&plugin_prefixed)).is_some());
+
+        // Unrelated plugin directories do not count.
+        let plugin_other = base.join("plugin-other");
+        std::fs::create_dir_all(plugin_other.join("plugins").join("other")).unwrap();
+        assert_eq!(
+            detect_ocm_plugin_in(std::slice::from_ref(&plugin_other)),
+            None
+        );
+
+        // `node_modules/opencode-master` directory.
+        let module_dir = base.join("node-module");
+        std::fs::create_dir_all(module_dir.join("node_modules").join("opencode-master")).unwrap();
+        assert!(detect_ocm_plugin_in(std::slice::from_ref(&module_dir)).is_some());
+
+        // `opencode.jsonc` referencing opencode-master.
+        let config_dir = base.join("config-jsonc");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("opencode.jsonc"),
+            "{\n  // plugins\n  \"plugin\": [\"opencode-master\"]\n}\n",
+        )
+        .unwrap();
+        let detected =
+            detect_ocm_plugin_in(std::slice::from_ref(&config_dir)).expect("jsonc match");
+        assert!(detected.contains("opencode.jsonc"), "{detected}");
+
+        // Huge config files (>2 MiB) are skipped instead of scanned.
+        let huge_dir = base.join("config-huge");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        let mut huge = " ".repeat(OCM_CONFIG_MAX_BYTES as usize + 16);
+        huge.push_str("opencode-master");
+        std::fs::write(huge_dir.join("opencode.json"), huge).unwrap();
+        assert_eq!(detect_ocm_plugin_in(std::slice::from_ref(&huge_dir)), None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

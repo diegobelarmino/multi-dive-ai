@@ -612,9 +612,25 @@
               </div>
               <div>
                 <h2>Permissões do agente</h2>
-                <p>Quando houver permissões listadas, o agente só atua nos alvos escolhidos.</p>
+                <p>Escolha se o agente pode atuar em qualquer app ou apenas nos apps e janelas selecionados.</p>
               </div>
               <button class="ghost-btn permission-refresh-btn" id="permission-refresh-btn" type="button">Atualizar</button>
+            </div>
+            <div class="permission-block">
+              <div class="permission-block-head">
+                <span class="secret-label">Aplicativos permitidos</span>
+              </div>
+              <div class="permission-apps-mode" id="permission-apps-mode" role="group" aria-label="Modo de permissão dos apps">
+                <button class="permission-mode-card" id="permission-allow-all-btn" type="button" aria-pressed="false">
+                  <strong>Permitir tudo</strong>
+                  <span>Todos os apps abertos e qualquer app que o agente abrir ou usar.</span>
+                </button>
+                <button class="permission-mode-card" id="permission-deny-all-btn" type="button" aria-pressed="false">
+                  <strong>Não permitir tudo</strong>
+                  <span>Escolher apps específicos abaixo.</span>
+                </button>
+              </div>
+              <p class="permission-mode-hint" id="permission-mode-hint" aria-live="polite"></p>
             </div>
             <div class="permission-block">
               <div class="permission-block-head">
